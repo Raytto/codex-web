@@ -3,7 +3,7 @@ import { readerRoots, removeReaderResourcesForConversation, restoreReaderVersion
 import {StorageHost} from './storage-host.js';
 
 export type HostStorageOperation = "restore_conversation" | "restore_reader" | "remove_reader" | "collect_records" | "restore_file" | "restore_item" | "restore_native";
-export type HostStorageRequest = { operation: HostStorageOperation; roots: Partial<ReaderColdRoots>; id: string; userId: string; threadId?:string };
+export type HostStorageRequest = { operation: HostStorageOperation; roots: Partial<ReaderColdRoots>; id: string; userId: string; threadId?:string; engineSessionId?:string };
 export type HostStorageResult = { ok: true; removed?: number } | { ok: false; error: string };
 
 // One request per process. The existing synchronous implementations retain
@@ -25,7 +25,7 @@ process.once("message", async (request: HostStorageRequest) => {
       }
       case "restore_conversation": {
         if(process.env.STORAGE_LIFECYCLE_ENABLED==='1'){
-          const host=new StorageHost(roots);try{await host.preheatConversation(request.userId,request.id,request.threadId);}finally{host.close();}
+          const host=new StorageHost(roots);try{await host.preheatConversation(request.userId,request.id,request.threadId,request.engineSessionId);}finally{host.close();}
         }else restoreColdConversation(roots, request.id, request.userId);
         break;
       }

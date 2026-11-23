@@ -50,6 +50,9 @@ test("running requests never accept a queued prompt for a different model or eng
   assert.equal(canRunPendingPromptImmediately("queue", "codex-model", "codex-model"), false);
   assert.equal(canRunPendingPromptImmediately("insert", "antigravity:gemini"), true);
   assert.equal(pendingPromptActionMode(null, "antigravity:gemini"), "insert");
+  assert.equal(pendingPromptActionMode({ status: 'running', agent_model: 'claude:sonnet', reasoning_effort: 'high' }, 'claude:sonnet', 'high'), 'steer');
+  assert.equal(pendingPromptActionMode({ status: 'running', agent_model: 'claude:sonnet', reasoning_effort: 'high' }, 'claude:opus', 'high'), 'queue');
+  assert.equal(pendingPromptActionMode({ status: 'running', agent_model: 'claude:sonnet', reasoning_effort: 'high' }, 'claude:sonnet', 'low'), 'queue');
   assert.equal(pendingPromptActionMode({ status: "running" }, "codex-model"), "queue");
 });
 

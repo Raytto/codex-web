@@ -55,3 +55,8 @@ The compact editor reuses the conversation model/effort menus. Long intervals di
 ## Daily windows and one-time checks
 
 Daily schedules can use multiple fixed times or bounded time windows with intervals. Each definition records its IANA timezone. Preview the next occurrences in the editor before saving. One-time schedules persist an absolute timestamp and fire at most once through the existing project queue. Optional judgment checks share the same queue and deduplication rules; no extra scheduler or model process is installed.
+
+
+## Lazy history and responsive controls
+
+Task metadata loads independently of the model catalog. Save/pause/enable/delete controls stay at the top; pause and enable do not wait for a model lookup. History is collapsed by default and uses seek-based pages of five, with abort-safe loading and a next-page button. `GET /recurring-tasks/:id?includeRuns=false` omits history; `GET /recurring-tasks/:id/runs?limit=5&before=<ISO timestamp>` returns `runs` and `nextCursor`. Pages are owner-scoped; limit must be 1–20. Legacy detail calls retain embedded history.

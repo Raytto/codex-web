@@ -82,3 +82,6 @@ Complete-workflow mutations require account/project ownership, the current revis
 The public instance endpoint and embedded HTML config expose only seven brand/base-path fields. Paths, provider keys, session secrets and capacity policy are not serialized. The optional host process now also requires an explicit HOME and database path; inherited legacy host authority does not enable a public bridge.
 
 Reader cleanup locks use the instance-owned persistent cold-state mount. The initializer rejects symlinked cold-state/lock roots and sets only those directory owners/modes; the application root remains read-only and existing archives are not recursively reassigned.
+
+
+Optional host Claude uses an independently installed root-owned boundary and empty-default settings; see [its prerequisites and limits](CLAUDE_CODE.md). Website authentication remains username/password. Ordinary sessions default to 720 hours unless overridden; existing rows retain their expiry.

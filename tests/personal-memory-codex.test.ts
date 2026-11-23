@@ -121,7 +121,7 @@ test("memory routing keeps tenant identities separate from the host account", as
     hostWorkerClient: { extractPersonalMemory: async (user: string) => { calls.push({ route: "host", user }); return "ok"; } },
     workerClient: { extractPersonalMemory: async (user: string) => { calls.push({ route: "tenant", user }); return "ok"; } },
   } as unknown as CodexRunner;
-  for (const user of ["00000000-0000-4000-8000-000000000010", userId, "acbadaef-0753-4f3d-bc23-c5a727c35ed8"]) {
+  for (const user of ["00000000-0000-4000-8000-000000000010", userId, "00000000-0000-4000-8000-000000000091"]) {
     await CodexRunner.prototype.extractPersonalMemory.call(fake, user, "synthetic", 30000, new AbortController().signal);
   }
   assert.deepEqual(calls.map(call => call.route), ["host", "tenant", "tenant"]);

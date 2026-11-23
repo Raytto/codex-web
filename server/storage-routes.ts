@@ -42,7 +42,7 @@ export function mountStorageAutomation(api:Router,db:AppDatabase,authenticate:(r
     }
     return res.status(typeof args.id==='string' && successors.get(args.id)?409:typeof args.id==='string' && pending.has(args.id)?202:200).json({units:rows.slice(0,100).map(row=>{
       const m=JSON.parse(String(row.manifest_json));return {id:row.id,conversationId:String(row.conversation_id).startsWith('orphan:')?null:row.conversation_id,
-        threadIds:m.lineage.threads.map((t:{id:string})=>t.id),state:successors.get(String(row.id))?'superseded':pending.has(String(row.id))?'restoring':row.state,successorUnitId:successors.get(String(row.id))??null,blockedReason:row.blocked_reason,
+        engine:m.engine??'codex',accountId:m.accountId??null,executorId:m.executorId??null,threadIds:m.nativeIds??m.lineage.threads.map((t:{id:string})=>t.id),state:successors.get(String(row.id))?'superseded':pending.has(String(row.id))?'restoring':row.state,successorUnitId:successors.get(String(row.id))??null,blockedReason:row.blocked_reason,
         progress:storageRestoreProgress(db.sqlite,user,'item',String(row.id))};}),next:rows.length>100?rows[99].id:null,retryAfterSeconds:5});
    }
    if(args.action==='events'){

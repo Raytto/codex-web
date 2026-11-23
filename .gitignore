@@ -24,3 +24,7 @@ outputs/
 uploads/
 
 process-manifests/
+
+# Local Python verification caches
+__pycache__/
+*.pyc

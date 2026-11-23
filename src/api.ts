@@ -1,3 +1,5 @@
+import type { ClaudeAccount, ClaudeAccountsState, ClaudeLogin as ClaudeAccountLogin } from '../server/claude-account-types';
+export type { ClaudeAccount, ClaudeAccountsState, ClaudeLogin as ClaudeAccountLogin } from '../server/claude-account-types';
 import { instance } from "./instance";
 import type { RecurringInput, RecurringTask, RecurringRun, Recurrence, RecurrencePreview } from "./recurring-types";
 import type { FeatureSelection } from "./feature-selection";
@@ -263,7 +265,7 @@ export type AgentModelOption = {
   id: string;
   label: string;
   description: string;
-  engineId?: "codex" | "antigravity";
+  engineId?: "codex" | "antigravity" | "claude";
   providerLabel?: string;
   reasoningEfforts: ReasoningEffort[];
   reasoningEffortOptions?: Array<{ id: ReasoningEffort; label: string }>;
@@ -388,6 +390,8 @@ export type SubagentEventState = {
   summary?: string;
 };
 export type JobEvent = {
+  questions?: Array<{title:string;options:string[]}>;
+  choiceEligible?: boolean;
   seq?: number;
   type?: string;
   created_at?: string;
@@ -410,7 +414,7 @@ export type ConversationDetail = {
   hasUnreadResult: boolean;
   hasPendingWork: boolean;
   rolloutBytes: number | null;
-  contextUsage: { inputTokens: number; modelContextWindow: number | null; updatedAt: string | null; engineId?: "codex" | "antigravity" } | null;
+  contextUsage: { inputTokens: number; modelContextWindow: number | null; updatedAt: string | null; engineId?: "codex" | "antigravity" | "claude" } | null;
   packageQuota: { remainingPercent: number; updatedAt: string } | null;
   agentSelection: AgentSelection;
   messages: Message[];
@@ -586,7 +590,8 @@ export const api = {
   projectScheduledWaits: (id: string) => request<{ waits: Array<{ id: string; label: string; deadline_at: string; conversation_id: string }> }>(`/projects/${encodeURIComponent(id)}/scheduled-waits`),
   previewRecurrence: (schedule: Recurrence) => request<RecurrencePreview>("/recurring-tasks/preview", { method: "POST", body: JSON.stringify({ schedule }) }),
   recurringTasks: () => request<{ tasks: RecurringTask[] }>("/recurring-tasks"),
-  recurringTask: (id: string) => request<{ task: RecurringTask; runs: RecurringRun[] }>(`/recurring-tasks/${encodeURIComponent(id)}`),
+  recurringTask: (id: string, signal?: AbortSignal) => request<{ task: RecurringTask }>(`/recurring-tasks/${encodeURIComponent(id)}?includeRuns=false`, { signal }),
+  recurringRuns: (id: string, before: string | null, signal?: AbortSignal) => request<{ runs: RecurringRun[]; nextCursor: string | null }>(`/recurring-tasks/${encodeURIComponent(id)}/runs?${new URLSearchParams({ limit: "5", ...(before ? { before } : {}) })}`, { signal }),
   createRecurringTask: (projectId: string, input: RecurringInput) => request<{ task: RecurringTask }>(`/projects/${encodeURIComponent(projectId)}/recurring-tasks`, { method: "POST", body: JSON.stringify(input) }),
   updateRecurringTask: (id: string, input: RecurringInput & { revision: number; state: "active" | "paused" }) => request<{ task: RecurringTask }>(`/recurring-tasks/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(input) }),
   deleteRecurringTask: (id: string, revision: number) => request<{ ok: true }>(`/recurring-tasks/${encodeURIComponent(id)}`, { method: "DELETE", body: JSON.stringify({ revision }) }),
@@ -612,6 +617,13 @@ export const api = {
   cancelGeminiAccountLogin: (executorId: string, loginId: string) => request<{ login: GeminiAccountLogin }>(`/gemini-accounts/logins/${encodeURIComponent(loginId)}?executorId=${encodeURIComponent(executorId)}`, { method: "DELETE" }),
   activateGeminiAccount: (executorId: string, accountId: string) => request<GeminiAccountsState>(`/gemini-accounts/${encodeURIComponent(accountId)}/activate`, { method: "POST", body: JSON.stringify({ executorId }) }),
   deleteGeminiAccount: (executorId: string, accountId: string) => request<GeminiAccountsState>(`/gemini-accounts/${encodeURIComponent(accountId)}?executorId=${encodeURIComponent(executorId)}`, { method: "DELETE" }),
+  claudeAccounts: (executorId: string) => request<ClaudeAccountsState>(`/claude-accounts?executorId=${encodeURIComponent(executorId)}`),
+  beginClaudeAccountLogin: (executorId: string, label: string) => request<{ login: ClaudeAccountLogin }>("/claude-accounts/logins", { method: "POST", body: JSON.stringify({ executorId, label }) }),
+  claudeAccountLoginStatus: (executorId: string, loginId: string) => request<{ login: ClaudeAccountLogin }>(`/claude-accounts/logins/${encodeURIComponent(loginId)}?executorId=${encodeURIComponent(executorId)}`),
+  submitClaudeAccountLoginCode: (executorId: string, loginId: string, code: string) => request<{ login: ClaudeAccountLogin }>(`/claude-accounts/logins/${encodeURIComponent(loginId)}/code`, { method: "POST", body: JSON.stringify({ executorId, code }) }),
+  cancelClaudeAccountLogin: (executorId: string, loginId: string) => request<{ login: ClaudeAccountLogin }>(`/claude-accounts/logins/${encodeURIComponent(loginId)}?executorId=${encodeURIComponent(executorId)}`, { method: "DELETE" }),
+  activateClaudeAccount: (executorId: string, accountId: string) => request<ClaudeAccountsState>(`/claude-accounts/${encodeURIComponent(accountId)}/activate`, { method: "POST", body: JSON.stringify({ executorId }) }),
+  deleteClaudeAccount: (executorId: string, accountId: string) => request<ClaudeAccountsState>(`/claude-accounts/${encodeURIComponent(accountId)}?executorId=${encodeURIComponent(executorId)}`, { method: "DELETE" }),
   personalMemory: () => request<PersonalMemoryManagement>("/personal-memory"),
   voiceLexicon: () => request<VoiceLexiconManagement>("/voice-lexicon"),
   setVoiceKeywordDisabled: (termId: string, disabled: boolean) => request<VoiceLexiconManagement>(
@@ -680,12 +692,12 @@ export const api = {
     params.set("offset", String(options.offset ?? 0));
     return request<ConversationPage>(`/conversations/archived?${params}`);
   },
-  agentOptions: (options: { projectId?: string; executorId?: string; conversationId?: string } = {}) => {
+  agentOptions: (options: { projectId?: string; executorId?: string; conversationId?: string } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (options.projectId) params.set("projectId", options.projectId);
     if (options.executorId) params.set("executorId", options.executorId);
     if (options.conversationId) params.set("conversationId", options.conversationId);
-    return request<AgentOptions>(`/agent-options${params.size ? `?${params}` : ""}`);
+    return request<AgentOptions>(`/agent-options${params.size ? `?${params}` : ""}`, { signal });
   },
   updateAgentSelection: (selection: AgentSelection, conversationId?: string, executorId?: string) => request<{ selection: AgentSelection }>(
     conversationId ? `/conversations/${conversationId}/agent-selection` : "/agent-selection",
@@ -839,6 +851,8 @@ export const api = {
   deletePendingPrompt: (conversationId: string, promptId: string) => request<void>(
     `/conversations/${conversationId}/pending-prompts/${promptId}`, { method: "DELETE" }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
   ),
+  choiceSession: (jobId: string) => request<{ token: string; replies: Array<{id:string;content:string}> }>(`/jobs/${jobId}/choice-session`),
+  replyChoice: (jobId: string, seq: number, question: number, option: string, token: string) => request<{ message: Message }>(`/jobs/${jobId}/choice`, { method: "POST", body: JSON.stringify({ seq, question, option, token }) }),
   steerPendingPrompt: (conversationId: string, promptId: string) => request<{ ok: true; mode: "steer" | "insert" | "deferred"; pendingPrompt?: PendingPrompt; turnId?: string; job?: Job }>(
     `/conversations/${conversationId}/pending-prompts/${promptId}/steer`, { method: "POST" }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
   ),

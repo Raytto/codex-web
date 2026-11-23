@@ -1,4 +1,4 @@
-import { engineForModel } from "../remote-worker/src/agent-engine.js";
+import { engineForModel } from "../server/agent-engine.js";
 
 /** A live steer keeps the running turn's model and effort; it cannot switch either. */
 export function liveSteeringUnavailableReason(running: { agent_model?: string | null; reasoning_effort?: string | null }, pending?: { agent_model: string; reasoning_effort?: string | null }): string | null {

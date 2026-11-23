@@ -879,6 +879,23 @@ export class AppDatabase {
           job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
           session_id TEXT NOT NULL REFERENCES agent_engine_sessions(id) ON DELETE CASCADE);`);
     });
+    this.applyMigration(2026111901, "claude-engine-sessions", () => {
+      // Rebuild both related tables atomically; preserve every existing binding.
+      this.sqlite.exec(`CREATE TEMP TABLE saved_engine_sessions AS SELECT * FROM agent_engine_sessions;
+        CREATE TEMP TABLE saved_job_sessions AS SELECT * FROM agent_job_sessions;
+        DROP TABLE agent_job_sessions; DROP TABLE agent_engine_sessions;
+        CREATE TABLE agent_engine_sessions (
+          id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+          engine_id TEXT NOT NULL CHECK(engine_id IN ('codex','antigravity','claude')), executor_id TEXT NOT NULL,
+          account_id TEXT NOT NULL, native_id TEXT, created_at TEXT NOT NULL);
+        CREATE INDEX agent_engine_sessions_conversation ON agent_engine_sessions(conversation_id,created_at);
+        CREATE UNIQUE INDEX agent_engine_native ON agent_engine_sessions(conversation_id,engine_id,executor_id,account_id,native_id) WHERE native_id IS NOT NULL;
+        CREATE TABLE agent_job_sessions (job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+          session_id TEXT NOT NULL REFERENCES agent_engine_sessions(id) ON DELETE CASCADE);
+        INSERT INTO agent_engine_sessions SELECT * FROM saved_engine_sessions;
+        INSERT INTO agent_job_sessions SELECT * FROM saved_job_sessions;
+        DROP TABLE saved_job_sessions; DROP TABLE saved_engine_sessions;`);
+    });
     WorkflowStore.normalizeLegacyMigration(this.sqlite);
     this.applyMigration(2026110702, "job-event-sequence-retention", () => migrateJobEventSequence(this.sqlite));
     this.applyMigration(2026110703, "storage-lifecycle-v1", () => migrateStorageLifecycle(this.sqlite));
@@ -5768,16 +5785,24 @@ export class AppDatabase {
       WHERE pending.status='queued' AND conversation.deleted_at IS NULL AND conversation.external_status<>'running'
         AND NOT EXISTS (SELECT 1 FROM voice_submissions voice JOIN pending_prompts blocked ON blocked.id=voice.pending_prompt_id
           WHERE blocked.conversation_id=pending.conversation_id AND blocked.status IN ('queued','editing')
-          AND blocked.position<=pending.position AND (voice.state<>'completed' OR voice.steer_state IS NOT NULL))
+          AND blocked.position<=pending.position AND (voice.state<>'completed' OR voice.steer_state IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM conversation_voice_operations v WHERE v.pending_id=pending.id AND v.source_seq>0))
         AND NOT EXISTS (
           SELECT 1 FROM jobs active
           WHERE active.conversation_id=pending.conversation_id AND active.status IN ('queued','running')
+          AND (active.status='running'
+            OR NOT EXISTS (SELECT 1 FROM conversation_voice_operations v WHERE v.pending_id=pending.id AND v.source_seq>0)
+            OR EXISTS (SELECT 1 FROM conversation_voice_operations v WHERE v.job_id=active.id AND v.source_seq>0))
         )
-        AND NOT EXISTS (
+        AND (NOT EXISTS (
           SELECT 1 FROM wake_plans wake
           WHERE wake.conversation_id=pending.conversation_id AND wake.state='armed'
-        )
-      ORDER BY pending.position,pending.created_at,pending.id
+        ) OR EXISTS (
+          SELECT 1 FROM conversation_voice_operations voice
+          WHERE voice.conversation_id=pending.conversation_id AND voice.pending_id=pending.id
+        ))
+      ORDER BY EXISTS (SELECT 1 FROM conversation_voice_operations v WHERE v.pending_id=pending.id AND v.source_seq>0) DESC,
+        pending.position,pending.created_at,pending.id
       LIMIT ?
     `).all(Math.max(1, Math.min(500, limit))) as PendingPromptRow[];
     return prompts.map((prompt) => this.getPendingPrompt(prompt.id)!).filter(Boolean);
@@ -5820,9 +5845,10 @@ export class AppDatabase {
     return this.getJob(jobId);
   }
 
-  materializeSteeredPrompt(pendingId: string, messageId: string, delivery?: {jobId:string;turnId:string}): MessageRow | undefined {
+  materializeSteeredPrompt(pendingId: string, messageId: string, delivery?: {jobId:string;turnId:string;claimedUpdatedAt?:string}): MessageRow | undefined {
     const prompt = this.getPendingPrompt(pendingId);
-    if (!prompt || prompt.status !== "queued" || !this.pendingVoiceReady(pendingId)) return undefined;
+    if (!prompt || !this.pendingVoiceReady(pendingId)) return undefined;
+    if (delivery?.claimedUpdatedAt ? prompt.status !== 'editing' || prompt.updated_at !== delivery.claimedUpdatedAt : prompt.status !== 'queued') return undefined;
     const now = new Date().toISOString();
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
@@ -6181,17 +6207,20 @@ export class AppDatabase {
 
   listRunnableQueuedJobs(limit = 100): JobRow[] {
     return this.sqlite.prepare(`
-      SELECT queued.* FROM jobs queued JOIN conversations conversation ON conversation.id=queued.conversation_id
+      WITH prioritized AS (SELECT j.*, EXISTS (SELECT 1 FROM conversation_voice_operations v WHERE v.job_id=j.id AND v.source_seq>0) AS voice_priority
+        FROM jobs j WHERE j.status='queued')
+      SELECT queued.* FROM prioritized queued JOIN conversations conversation ON conversation.id=queued.conversation_id
       WHERE queued.status='queued'
         AND NOT EXISTS (SELECT 1 FROM job_attempt_state attempt WHERE attempt.job_id=queued.id
           AND attempt.next_attempt_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-        AND NOT EXISTS (SELECT 1 FROM jobs earlier WHERE earlier.conversation_id=queued.conversation_id
-          AND earlier.status='queued' AND earlier.queue_seq<queued.queue_seq) AND conversation.deleted_at IS NULL AND conversation.external_status<>'running'
+        AND NOT EXISTS (SELECT 1 FROM prioritized earlier WHERE earlier.conversation_id=queued.conversation_id
+          AND (earlier.voice_priority>queued.voice_priority OR (earlier.voice_priority=queued.voice_priority AND earlier.queue_seq<queued.queue_seq)))
+        AND conversation.deleted_at IS NULL AND conversation.external_status<>'running'
         AND NOT EXISTS (
           SELECT 1 FROM jobs running
           WHERE running.conversation_id=queued.conversation_id AND running.status='running'
         )
-      ORDER BY queued.queue_seq
+      ORDER BY queued.voice_priority DESC,queued.queue_seq
       LIMIT ?
     `).all(Math.max(1, Math.min(500, limit))) as JobRow[];
   }

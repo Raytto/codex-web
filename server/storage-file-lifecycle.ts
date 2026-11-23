@@ -49,7 +49,7 @@ export function assertFileNotOpen(file:string):void {
   }
 }
 
-function settleStandaloneSqlite(file:string):void{
+export function settleStandaloneSqlite(file:string):void{
  const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW),magic=Buffer.alloc(16);
  let sqlite=false;try{sqlite=fs.readSync(fd,magic,0,16,0)===16 && magic.toString()==='SQLite format 3\0';}finally{fs.closeSync(fd);}
  if(!sqlite)return;
@@ -83,12 +83,14 @@ export class StorageFileLifecycle {
       || m.sha256!==version.sha256 || m.bytes!==version.logical_bytes)throw new Error('storage_manifest_identity');
     return m;
   }
-  async archive(userId:string,itemId:string,options:{cachePressure?:boolean}={}):Promise<StorageReplica> {
+  async archive(userId:string,itemId:string,options:{cachePressure?:boolean;expectedVersion?:string}={}):Promise<StorageReplica> {
     let item=this.catalog.item(userId,itemId);const release=this.lock(item);
     try{
       const eligible=(value:StorageItem)=>this.catalog.due(value) || Boolean(options.cachePressure && value.usage_not_before<=this.catalog.now() && value.current_version
         && this.catalog.version(userId,value.current_version).restored_at && value.last_used_at+15*60_000<=this.catalog.now());
       item=this.catalog.item(userId,itemId);if(!eligible(item))throw new Error('storage_not_due');
+      const expected=options.expectedVersion?this.catalog.version(userId,options.expectedVersion):null;
+      if(expected && (expected.item_id!==item.id || item.current_version!==expected.id || !expected.verified_at))throw new Error('storage_source_changed_since_verification');
       const cached=options.cachePressure && item.current_version?this.catalog.version(userId,item.current_version):null;
       const source=this.source(item);
       // Resume a process exit after rename without requiring the source to exist.
@@ -103,8 +105,13 @@ export class StorageFileLifecycle {
       }
       this.guard(item,source);
       settleStandaloneSqlite(source);
+      // A native family has already published an immutable recovery manifest.
+      // SQLite may fold a newly committed WAL here; never isolate that newer
+      // generation under the family's earlier cloud proof.
+      if(expected && (fileFingerprint(fs.lstatSync(source))!==expected.source_fingerprint || sha256Path(source)!==expected.sha256))throw new Error('storage_source_changed_since_verification');
       const before=fs.lstatSync(source),accessRevision=item.revision;
       const archived=await this.chunks.archiveFile(userId,source,{firstSeenAt:item.enrolled_at});
+      if(expected && (archived.fingerprint!==expected.source_fingerprint || archived.sha256!==expected.sha256))throw new Error('storage_source_changed_since_verification');
       if(cached && (cached.sha256!==archived.sha256 || cached.logical_bytes!==archived.bytes))throw new Error('storage_cache_copy_changed');
       // Reads and writers can proceed during upload; any real use aborts eviction.
       item=this.catalog.item(userId,itemId);

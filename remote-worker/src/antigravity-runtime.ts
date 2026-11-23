@@ -139,7 +139,22 @@ export function antigravityLaunch(args: string[], env: NodeJS.ProcessEnv = proce
   const command = executable || findAntigravityExecutable(env);
   if (!command) throw new Error("当前节点未安装 Antigravity CLI（agy），请先安装后添加 Gemini 账号。");
   // JS launchers are useful for managed wrappers and deterministic integration tests.
-  return /\.[cm]?js$/i.test(command) ? { command: process.execPath, args: [command, ...args] } : { command, args };
+  let launch = /\.[cm]?js$/i.test(command) ? { command: process.execPath, args: [command, ...args] } : { command, args };
+  const home=env.PPAGENT_NATIVE_LIFECYCLE_HOME;
+  if(home && process.platform==='linux'){
+    if(!path.isAbsolute(home)||!fs.existsSync(home)||fs.realpathSync(home)!==path.resolve(home))throw new Error('AGY native profile is unavailable');
+    const lock=path.join(home,'.pp-agent-agy.lock');const fd=fs.openSync(lock,fs.constants.O_CREAT|fs.constants.O_RDWR|fs.constants.O_NOFOLLOW,0o600);fs.closeSync(fd);
+    const index=args.indexOf('--conversation'),id=index>=0?args[index+1]:null;
+    if(id){
+      if(!/^[a-f0-9-]{36}$/i.test(id))throw new Error('AGY native identity is invalid');
+      const file=path.join(home,'.gemini','antigravity-cli','conversations',id+'.db');
+      // Check AFTER acquiring the shared lock: missing cold originals may never
+      // be silently recreated by the CLI as a new native conversation.
+      launch={command:'/bin/sh',args:['-c','test -f "$1" || { echo "AGY native restore required" >&2; exit 74; }; shift; exec "$@"','agy-native-check',file,launch.command,...launch.args]};
+    }
+    launch={command:'flock',args:['--shared','--nonblock','--no-fork',lock,launch.command,...launch.args]};
+  }
+  return launch;
 }
 
 export async function runAntigravityCommand(args: string[], options: AntigravityCommandOptions = {}): Promise<{ code: number | null; stdout: string; stderr: string }> {

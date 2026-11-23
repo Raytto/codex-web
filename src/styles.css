@@ -1101,7 +1101,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 .pending-drag-handle { width: 22px; height: 28px; display: grid; place-items: center; padding: 0; border: 0; color: #a2a6b5; background: transparent; cursor: grab; touch-action: none; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 .pending-drag-handle:active { cursor: grabbing; }
 .pending-queue-copy { min-width: 0; display: flex; align-items: center; gap: 6px; }
-.pending-queue-copy > span { min-width: 0; overflow: hidden; color: #2d3246; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.pending-queue-title { min-width: 0; display: flex; align-items: center; font-size: 11px; }
+.pending-queue-label { min-width: 0; overflow: hidden; color: #2d3246; text-overflow: ellipsis; white-space: nowrap; }
 .pending-queue-copy small { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 3px; color: #9296a5; white-space: nowrap; font-size: 9px; }
 .pending-queue-actions { grid-column: 3; grid-row: 1; display: flex; align-items: center; gap: 1px; }
 .pending-queue-actions button { min-width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center; gap: 3px; padding: 0 4px; border: 0; border-radius: 6px; color: #74798a; background: transparent; cursor: pointer; font-size: 10px; }
@@ -1144,7 +1145,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 .mic-button { width: 36px; height: 36px; flex: 0 0 36px; display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 10px; color: #343a51; background: transparent; cursor: pointer; }
 .mic-button:hover:not(:disabled) { color: var(--indigo); background: var(--indigo-pale); }
 .mic-button:disabled { color: #b4b7c2; cursor: default; }
-.pending-voice-status { grid-column: 2 / -1; grid-row: 2; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding-bottom: 4px; color: var(--muted); font-size: 11px; }
+.pending-voice-status { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11px; }
+.pending-voice-caption { display: inline-flex; align-items: center; gap: 2px; white-space: nowrap; }
+.pending-voice-status.failed { min-width: 0; flex: 0 1 auto; flex-wrap: wrap; }
 .pending-voice-status.failed { color: var(--danger, #a43b46); }
 .pending-voice-status button { border: 1px solid var(--line); border-radius: 6px; padding: 4px 7px; color: var(--indigo); background: transparent; cursor: pointer; }
 .pending-voice-status button:disabled { opacity: .38; cursor: default; }
@@ -1153,6 +1156,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 .voice-panel canvas { min-width: 90px; height: 26px; flex: 1 1 auto; }
 .voice-panel time { flex: 0 0 auto; color: #5f6476; font-variant-numeric: tabular-nums; font-size: 11px; }
 .voice-panel.transcribing { justify-content: center; color: var(--indigo); font-size: 11px; }
+.voice-panel.transcribing > svg { flex: 0 0 auto; }
+.voice-panel.transcribing > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .voice-cancel, .voice-stop { width: 29px; height: 29px; flex: 0 0 29px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; cursor: pointer; }
 .voice-cancel { color: #7c8090; background: transparent; }
 .voice-cancel:hover { color: #33394d; background: #e8eaf1; }
@@ -1923,7 +1928,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 :root[data-theme="dark"] .pending-queue-item:hover { background: rgba(61, 63, 71, .7); }
 :root[data-theme="dark"] .pending-queue-item.drag-target { background: rgba(70, 74, 91, .9); }
 :root[data-theme="dark"] .pending-drag-handle { color: #999ba4; }
-:root[data-theme="dark"] .pending-queue-copy > span { color: #e2e3e7; }
+:root[data-theme="dark"] .pending-queue-label { color: #e2e3e7; }
 :root[data-theme="dark"] .pending-queue-copy small { color: #999ba3; }
 :root[data-theme="dark"] .pending-queue-actions button { color: #b0b2ba; }
 :root[data-theme="dark"] .pending-queue-actions button:hover:not(:disabled) { color: #dbe0ff; background: #363947; }
@@ -2395,3 +2400,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 .codex-auto-reset-setting label { display:flex; align-items:center; gap:10px; min-height:44px; cursor:pointer; font-size:var(--dialog-font-control); font-weight:600; }
 .codex-auto-reset-setting input[type="checkbox"] { flex:0 0 20px; width:20px; height:20px; min-height:20px; margin:0; accent-color:var(--indigo); }
 .codex-auto-reset-setting p { margin:4px 0 0; }
+
+.process-choice-buttons { display: flex; flex-direction: column; align-items: stretch; gap: 8px; margin: 8px 0; }
+.process-choice-buttons button { text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 44px; padding: 10px 12px; line-height: 1.5; font: inherit; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: inherit; cursor: pointer; }
+.process-choice-buttons button:hover { border-color: var(--indigo); }
+.process-choice-buttons button:disabled { opacity: .65; cursor: default; }
+.process-choice-error { font-size: .9em; }

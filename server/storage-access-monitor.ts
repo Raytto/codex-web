@@ -123,6 +123,10 @@ export class StorageAccessMonitor{
       try{const locator=JSON.parse(item.locator_json);if(locator.root==='native-snapshots')continue;
         const file=safeStorageMember(storageRoot(this.catalog,this.roots,item.user_id,locator.root),locator.path);
         if(fs.existsSync(file) && fs.lstatSync(file).isFile())files.push({id:item.id,userId:item.user_id,path:file});
+        // WAL writes are usage of the same native unit, never separate files
+        // eligible for deletion. SHM is coordination state and stays with SQLite.
+        if(locator.root.startsWith('agy:') && locator.path.endsWith('.db') && fs.existsSync(file+'-wal') && fs.lstatSync(file+'-wal').isFile())
+          files.push({id:item.id,userId:item.user_id,path:file+'-wal'});
         reconcileStorageUsageMarker(this.catalog,this.markerRoot,item);
       }catch(e){this.catalog.issue('access-monitor',item.id,item.user_id,e instanceof Error?e.message:'storage_watch_failed');}
     }

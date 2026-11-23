@@ -21,6 +21,7 @@ export function ConversationCallControl({conversationId,disabled=false}:{convers
 export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,workspaceVisible,onOpen,onActivityChange,children}:{conversationId:string|null;enabled:boolean;recordingBusy:boolean;workspaceVisible:boolean;onOpen:(id:string)=>void;onActivityChange:(active:boolean)=>void;children:ReactNode}){
   const [availability,setAvailability]=useState<Availability|null>(null),[permissionDenied,setPermissionDenied]=useState(false),[callOwner,setCallOwner]=useState<Owner|null>(null),[error,setError]=useState(''),[state,setState]=useState('ended'),[muted,setMuted]=useState(false),[callControls,setCallControls]=useState(false),[busy,setBusy]=useState(false),[inputLevel,setInputLevel]=useState(0),[outputLevel,setOutputLevel]=useState(0),[buffering,setBuffering]=useState(false),[waiting,setWaiting]=useState(false),[execution,setExecution]=useState('');
   const callConversation=useRef<Owner|null>(null),busyRef=useRef(false),permissionCleanup=useRef<(()=>void)|null>(null),ringback=useRef<(()=>void)|null>(null);
+  const [holdingFloor,setHoldingFloor]=useState(false);
     const generation = useRef(0);
     const dialogueId = useRef(crypto.randomUUID());
     const socket = useRef<WebSocket | null>(null), ctx = useRef<AudioContext | null>(null), stream = useRef<MediaStream | null>(null), capture = useRef<AudioWorkletNode | null>(null), playback = useRef<AudioWorkletNode | null>(null), intentional = useRef(false), retry = useRef(0), reconnect = useRef<ReturnType<typeof setTimeout> | null>(null), alive = useRef(true), activeCall = useRef(false), currentMuted = useRef(false), ready = useRef(false);
@@ -33,7 +34,7 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
     function clearAudio() { playback.current?.port.postMessage({type:'clear'}); }
     function stopRingback() {ringback.current?.();ringback.current=null;}
     function playRingback() {if(!ringback.current&&ctx.current?.state==='running'){try{ringback.current=startCallRingback(ctx.current);}catch{/* Optional local feedback must not prevent a call. */}}}
-    function cleanupAudio() {if(transportTimer.current)clearInterval(transportTimer.current);transportTimer.current=null;recoveryState.current?.disconnected();recoveryState.current=null;stopRingback();setInputLevel(0);setOutputLevel(0);setBuffering(false);ready.current = false; activeCall.current = false; clearAudio(); playback.current?.disconnect(); playback.current=null; capture.current?.disconnect(); capture.current = null; stream.current?.getTracks().forEach(t => t.stop()); stream.current = null; void ctx.current?.close(); ctx.current = null; }
+    function cleanupAudio() {if(transportTimer.current)clearInterval(transportTimer.current);transportTimer.current=null;recoveryState.current?.disconnected();recoveryState.current=null;stopRingback();setInputLevel(0);setOutputLevel(0);setBuffering(false);setHoldingFloor(false);ready.current = false; activeCall.current = false; clearAudio(); playback.current?.disconnect(); playback.current=null; capture.current?.disconnect(); capture.current = null; stream.current?.getTracks().forEach(t => t.stop()); stream.current = null; void ctx.current?.close(); ctx.current = null; }
     function send(v: unknown) { if (socket.current?.readyState === WebSocket.OPEN)
         socket.current.send(JSON.stringify(v)); }
     function play(delta: string, seq: number, callId:string, recoveryId:number) {
@@ -71,6 +72,7 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
                     retry.current = 0;
                     if (event.callId && recoveryState.current?.bind(event.callId,event.recoveryId)) {
                         ready.current = true;setError('');
+                        setHoldingFloor(false);
                         playback.current?.port.postMessage({type:'bind',callId:event.callId,recoveryId:event.recoveryId});
                         send({ type: 'mute', muted: currentMuted.current });
                     }
@@ -85,19 +87,21 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
                 }
             }
             if(event.type==='pong'&&event.at===pendingPing.current){
-                const delayed=performance.now()-pendingPing.current>1800;pendingPing.current=0;
-                if(delayed){recoveryState.current?.freeze();playback.current?.port.postMessage({type:'invalidate',reason:'transport_delay'});}
+                const rtt=performance.now()-pendingPing.current;pendingPing.current=0;
+                if(rtt>1800)send({type:'diagnostic',reason:'delayed_pong',rttMs:rtt});
             }
             if(event.type==='resync_required'){recoveryState.current?.freeze();playback.current?.port.postMessage({type:'invalidate',reason:event.reason});}
+            if(event.type==='confirm_barge'&&recoveryState.current?.accepts(event.callId,event.recoveryId))playback.current?.port.postMessage(event);
+            if(event.type==='release_barge'&&recoveryState.current?.accepts(event.callId,event.recoveryId))playback.current?.port.postMessage(event);
             if(event.type==='playback_ready'&&event.mediaFence&&recoveryState.current?.resumePlayback(event.callId,event.recoveryId)){
                 playback.current?.port.postMessage({type:'resume',callId:event.callId,recoveryId:event.recoveryId,mediaFence:event.mediaFence});setError('');setState(currentMuted.current?'muted':'listening');
             }
             if(event.type==='recovery_ready')recoveryState.current?.recoveryReady(event.recoveryId);
             if (event.type === 'audio'&&recoveryState.current?.accepts(event.callId,event.recoveryId)){
-                if(pendingPing.current&&performance.now()-pendingPing.current>1800){recoveryState.current?.freeze();playback.current?.port.postMessage({type:'invalidate',reason:'transport_delay'});return;}
                 stopRingback();play(event.delta,event.seq,event.callId,event.recoveryId);
             }
             if(event.type==='execution')setExecution(event.message);
+            if(event.type==='caller_floor'&&event.callId===recoveryState.current?.callId)setHoldingFloor(event.holding===true);
             if (event.type === 'clear_audio' && event.recoveryId===recoveryState.current?.recoveryId)clearAudio();
             if (event.type === 'transcript'&&event.role==='user'&&event.callId===recoveryState.current?.callId&&!recoveryState.current?.blocked)setWaiting(true);
             if (event.type === 'error') {
@@ -152,6 +156,8 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
                 send({type:'diagnostic',reason:data.reason,source:'worklet',contextState:audio.state,visibility:document.visibilityState});
             }
             if(data.type==='played'&&transport.accepts(data.callId,data.recoveryId))send(data);
+            if(data.type==='playback_activity'&&transport.accepts(data.callId,data.recoveryId))send(data);
+            if(data.type==='barge_candidate'&&transport.accepts(data.callId,data.recoveryId))send(data);
             if(data.type==='level'&&data.recoveryId===transport.recoveryId){setOutputLevel(data.rms);if(data.rms>.006)setWaiting(false);setBuffering(data.buffering&&data.queuedMs>0);}
         };
         const node = new AudioWorkletNode(audio, 'pp-dot-capture');
@@ -173,7 +179,6 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
             if(socket.current.bufferedAmount>256000){transport.freeze();output.port.postMessage({type:'invalidate',reason:'input_congestion'});return;}
             const now=performance.now();
             if(pendingPing.current&&now-pendingPing.current>15000){transport.freeze();output.port.postMessage({type:'invalidate',reason:'upstream_unresponsive'});return;}
-            if(pendingPing.current&&now-pendingPing.current>1800){transport.freeze();output.port.postMessage({type:'invalidate',reason:'transport_delay'});}
             if(!pendingPing.current){pendingPing.current=now;send({type:'ping',at:now});}
             if(!currentMuted.current)transport.drain(audio.currentTime);
             if(transport.accepts(transport.callId,transport.recoveryId))setState(transport.synchronizing?'resynchronizing':currentMuted.current?'muted':'listening');
@@ -193,7 +198,7 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
     function hangup(paused=false) {generation.current++;busyRef.current=false;setBusy(false); intentional.current = true;if(reconnect.current)clearTimeout(reconnect.current);send({type:'hangup'});socket.current?.close();socket.current=null;cleanupAudio();setState(paused?'paused':'ended');if(!paused){onActivityChange(false);setCallControls(false);setCallOwner(null);callConversation.current=null;}}
     function toggleMute(){const v=!currentMuted.current;currentMuted.current=v;setMuted(v);stream.current?.getAudioTracks().forEach(t=>t.enabled=!v);if(v)setInputLevel(0);playback.current?.port.postMessage({type:'mute',muted:v});send({type:'mute',muted:v});}
     const connected=['connecting','listening','muted','reconnecting','resynchronizing','output_stopped'].includes(state);
-    const labels:Record<string,string>={connecting:'正在连接',reconnecting:'正在恢复连接',resynchronizing:inputLevel>0.01?'正在听你说 · 同步中':'正在同步最新发言',output_stopped:'播报已停止 · 可以继续说',listening:outputLevel>0.006?'正在说话':buffering?'正在准备回答':inputLevel>0.01?'正在听你说':waiting?'正在思考':'正在倾听',muted:outputLevel>0.006?'正在说话 · 麦克风已静音':'麦克风已静音',paused:'通话已暂停',failed:'连接失败',ended:'通话已结束'};
+    const labels:Record<string,string>={connecting:'正在连接',reconnecting:'正在恢复连接',resynchronizing:inputLevel>0.01?'正在听你说 · 同步中':'正在同步最新发言',output_stopped:'播报已停止 · 可以继续说',listening:inputLevel>0.01?(outputLevel>0.006?'正在听与回应':'正在听你说'):outputLevel>0.006?'正在说话':holdingFloor?'正在倾听 · 等你说完':buffering?'正在准备回答':waiting?'正在思考':'正在倾听',muted:outputLevel>0.006?'正在说话 · 麦克风已静音':'麦克风已静音',paused:'通话已暂停',failed:'连接失败',ended:'通话已结束'};
     const status=labels[state]??state;
     const value:Controls={selectedId:conversationId,owner:callOwner,available:Boolean(enabled&&!recordingBusy&&availability?.available&&availability.conversationId===conversationId&&!permissionDenied&&typeof navigator.mediaDevices?.getUserMedia==='function'&&typeof window.AudioWorkletNode==='function'),connected,state,body:Boolean(callOwner?.id===conversationId&&callControls),status,error,busy,muted,inputLevel,outputLevel,execution,start:()=>void start(),takeover:()=>void start(true,true),resume:()=>void start(false,true),pause:()=>hangup(true),end:()=>hangup(),mute:toggleMute,stop:()=>{setOutputLevel(0);playback.current?.port.postMessage({type:'invalidate',reason:'stop_audio'});},chat:()=>setCallControls(false),show:()=>{setCallControls(true);if(ctx.current?.state==='suspended')void ctx.current.resume().then(()=>setError('')).catch(()=>setError('无法恢复麦克风，请暂停后继续。'));}};
     const elsewhere=Boolean(callOwner&&(!workspaceVisible||callOwner.id!==conversationId));

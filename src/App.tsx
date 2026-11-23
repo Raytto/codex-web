@@ -1,8 +1,9 @@
 import { browserStorage } from "./browser-storage";
+import { ProcessChoices } from "./ProcessChoices";
 import { instance, BrandIcon } from "./instance";
 import {ConversationVoiceProvider,ConversationVoiceWorkspace,ConversationCallControl,useConversationCallActive} from './conversation-voice';
 import { DotEntry, DotProvider, DotLedgerMenuItem } from "./dot";
-import { canRunPendingPromptImmediately, hasMultipleEngines, modelMenuOptions, modelReasoningOptions, pendingPromptActionMode, reasoningForModel } from "./agent-model-options";
+import { canRunPendingPromptImmediately, contextUsageForModel, hasMultipleEngines, modelMenuOptions, modelReasoningOptions, pendingPromptActionMode, reasoningForModel } from "./agent-model-options";
 import { AntigravityUsagePanel } from "./antigravity-usage-panel";
 import { TransientNotice, useNoticeState } from "./transient-notice";
 import { JudgmentWorkspace, JudgmentSidebar } from "./judgments";
@@ -2005,7 +2006,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     let disposed = false;
     browserStorage.removeItem("codex-web:model");
     browserStorage.removeItem("codex-web:reasoning");
-    void api.agentOptions(activeProjectId ? { projectId: activeProjectId } : {}).then((options) => {
+    void api.agentOptions(selectedId ? { conversationId: selectedId } : activeProjectId ? { projectId: activeProjectId } : {}).then((options) => {
       if (disposed) return;
       setAgentOptions(options);
       if (!selectedIdRef.current) {
@@ -2014,7 +2015,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       }
     }).catch((reason) => { if (!disposed) setError(reason instanceof Error ? reason.message : "模型选项加载失败"); });
     return () => { disposed = true; };
-  }, [activeProjectId, executorCatalogEpoch, projectsLoaded]);
+  }, [activeProjectId, selectedId, executorCatalogEpoch, projectsLoaded]);
   useLayoutEffect(() => {
     if (!conversationSelectionReady) return;
     if (conversationPollRef.current !== null) window.clearTimeout(conversationPollRef.current);
@@ -3730,6 +3731,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       void reconcile(id);
     } catch (reason) {
       if (selectedIdRef.current === id) setError(reason instanceof Error ? reason.message : `${action}失败`);
+      void reconcile(id);
     } finally { steeringRef.current.delete(id); setSteering(false); }
   }
 
@@ -3939,7 +3941,8 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const filtered = conversations;
   const currentDetail = detail?.conversation.id === selectedId ? detail : null;
   const showingGeminiMetrics = Boolean((job?.status === "running" ? job.agent_model : selectedModel)?.startsWith("antigravity:"));
-  const displayedContextUsage = showingGeminiMetrics === (currentDetail?.contextUsage?.engineId === "antigravity") ? currentDetail?.contextUsage : null;
+  const showingClaudeMetrics = Boolean((job?.status === "running" ? job.agent_model : selectedModel)?.startsWith("claude:"));
+  const displayedContextUsage = contextUsageForModel(job?.status === "running" ? job.agent_model : selectedModel, currentDetail?.contextUsage);
   const currentProject = currentDetail ? projects.find((project) => project.id === currentDetail.conversation.project_id) : undefined;
   const remoteFileFetchEnabled = Boolean(currentProject?.executor_id.startsWith("remote:"));
   const restoringConversationSelection = !conversationSelectionReady;
@@ -4321,13 +4324,13 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
                 </>}</div>
               <div className="conversation-menu-separator" role="separator" />
               <div className="conversation-menu-info" role="group" aria-label="会话容量信息">
-                {!showingGeminiMetrics && <div className="conversation-menu-info-row" title="Codex 在磁盘上维护的当前会话记录文件大小">
+                {!showingGeminiMetrics && !showingClaudeMetrics && <div className="conversation-menu-info-row" title="Codex 在磁盘上维护的当前会话记录文件大小">
                   <HardDrive size={16} /><span><small>Rollout 文件</small><strong>{currentDetail ? currentDetail.rolloutBytes === null ? "暂无数据" : formatRolloutBytes(currentDetail.rolloutBytes) : "读取中…"}</strong></span>
                 </div>}
                 <div className="conversation-menu-info-row" title="最近一次请求使用的输入上下文 / 当前模型上下文窗口">
-                  <Bot size={16} /><span><small>{showingGeminiMetrics ? "Antigravity 上下文" : "Codex 上下文"}</small><strong>{currentDetail ? displayedContextUsage ? formatContextUsage(displayedContextUsage.inputTokens, displayedContextUsage.modelContextWindow) : "暂无数据" : "读取中…"}</strong></span>
+                  <Bot size={16} /><span><small>{showingClaudeMetrics ? "Claude Code 上下文" : showingGeminiMetrics ? "Antigravity 上下文" : "Codex 上下文"}</small><strong>{currentDetail ? displayedContextUsage ? formatContextUsage(displayedContextUsage.inputTokens, displayedContextUsage.modelContextWindow) : "暂无数据" : "读取中…"}</strong></span>
                 </div>
-                {!showingGeminiMetrics && <div className="conversation-menu-info-row" title="当前 Codex 套餐周期的剩余额度">
+                {!showingGeminiMetrics && !showingClaudeMetrics && <div className="conversation-menu-info-row" title="当前 Codex 套餐周期的剩余额度">
                   <Gauge size={16} /><span><small>套餐额度</small><strong>{currentDetail ? currentDetail.packageQuota ? `${Math.round(currentDetail.packageQuota.remainingPercent)}%` : "暂无数据" : "读取中…"}</strong></span>
                 </div>}
                 {showingGeminiMetrics && conversationMenuOpen && currentProject?.executor_id && <AntigravityUsagePanel key={currentProject.executor_id} executorId={currentProject.executor_id} />}
@@ -4338,10 +4341,10 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
 
           <button className="icon-button context-round-button context-new" onClick={() => void newConversation()} aria-label="新建会话" title="新建会话"><SquarePen size={19} /></button>
         </div>
-        {(maintenancePhase !== "idle" || maintenanceStatus?.deployment || (currentDetail && !showingGeminiMetrics && shouldWarnAboutRollout(currentDetail.rolloutBytes))) && <div className="workspace-header-statuses">
+        {(maintenancePhase !== "idle" || maintenanceStatus?.deployment || (currentDetail && !showingGeminiMetrics && !showingClaudeMetrics && shouldWarnAboutRollout(currentDetail.rolloutBytes))) && <div className="workspace-header-statuses">
           {maintenancePhase !== "idle" && <span className="maintenance-state" role="status" aria-live="polite" title={maintenanceStatus?.message ?? undefined}><LoaderCircle className="spin" size={13} /><span>{maintenanceStatusLabel(maintenancePhase, maintenanceStatus)}</span></span>}
           {maintenanceStatus?.deployment && <details className={`deployment-status deployment-status-${deploymentStatusTone(maintenanceStatus.deployment)}`} role="status"><summary title={maintenanceStatus.deployment.message}><span className="deployment-status-dot" aria-hidden="true" /><span className="deployment-status-copy"><strong>发布 {deploymentStageNumber(maintenanceStatus.deployment.phase)}/{DEPLOYMENT_STAGES.length}</strong><small>{deploymentPhaseLabel(maintenanceStatus.deployment)}</small></span>{deploymentStatusTone(maintenanceStatus.deployment) === "active" && <LoaderCircle className="spin" size={13} />}{maintenanceStatus.deployment.requestId !== null && <span className="deployment-request">#{maintenanceStatus.deployment.requestId}</span>}</summary><div className="deployment-status-panel"><div className="deployment-status-heading"><strong>{maintenanceStatus.deployment.message}</strong>{maintenanceStatus.deployment.targetSha && <code title={maintenanceStatus.deployment.targetSha}>{maintenanceStatus.deployment.targetSha.slice(0, 7)}</code>}</div><ol>{DEPLOYMENT_STAGES.map((stage, index) => { const current = deploymentStageNumber(maintenanceStatus.deployment!.phase); const history = maintenanceStatus.deployment!.phaseHistory ?? []; const visited = history.some((entry) => entry.phase === stage.phase); const done = maintenanceStatus.deployment!.phase === "deployed" || index + 1 < current || (visited && stage.phase !== maintenanceStatus.deployment!.phase); const failed = !done && ["failed", "conflict", "deferred"].includes(maintenanceStatus.deployment!.phase) && index + 1 === current; return <li key={stage.phase} className={`${done ? "done" : ""} ${failed ? "failed" : ""} ${!done && !failed && index + 1 === current ? "current" : ""}`}><span aria-hidden="true" />{stage.label}</li>; })}</ol><DeploymentDetails status={maintenanceStatus.deployment} />{maintenanceStatus.deployment.errorSummary && <p className="deployment-status-error">{maintenanceStatus.deployment.errorSummary}</p>}</div></details>}
-          {currentDetail && !showingGeminiMetrics && shouldWarnAboutRollout(currentDetail.rolloutBytes) && <details className="rollout-warning" key={currentDetail.conversation.id} ref={rolloutWarningRef}>
+          {currentDetail && !showingGeminiMetrics && !showingClaudeMetrics && shouldWarnAboutRollout(currentDetail.rolloutBytes) && <details className="rollout-warning" key={currentDetail.conversation.id} ref={rolloutWarningRef}>
             <summary className="icon-button" aria-label={`rollout 容量提醒：${formatRolloutBytes(currentDetail.rolloutBytes!)}`} title="rollout 容量提醒"><HardDrive size={17} /><span /></summary>
             <div className="rollout-warning-panel" role="status">
               <strong>rollout 已达到 {formatRolloutBytes(currentDetail.rolloutBytes!)}</strong>
@@ -5242,7 +5245,7 @@ function Chat({ detail, activities, activitiesLoading, sending, loadingOlderMess
           <div className="message-avatar"><CircleAlert size={16} /></div>
           <div className="message-body"><div className="message-meta"><span className="message-name">任务错误</span>{detail.latestJob?.updated_at && <time dateTime={detail.latestJob.updated_at} title={formatFullDateTime(detail.latestJob.updated_at)}>{formatMessageDateTime(detail.latestJob.updated_at)}</time>}</div><ErrorBubble content={latestJobError} /></div>
         </article>}
-        {(sending || workflow) && <article className="message assistant running"><div className="message-avatar"><BrandIcon size={15} /></div><div className="message-body"><div className="message-meta"><span className="message-name">{instance.productName}</span><span className="live-label">{sending ? "实时进度" : "任务状态"}</span></div><ProcessPanel key={`${detail.conversation.id}:${detail.remoteTurnId ?? "job"}`} activities={activities} loading={activitiesLoading} runningModel={detail.activeJob?.agent_model} workflow={workflow} activeAttempt={sending} /></div></article>}
+        {(sending || workflow) && <article className="message assistant running"><div className="message-avatar"><BrandIcon size={15} /></div><div className="message-body"><div className="message-meta"><span className="message-name">{instance.productName}</span><span className="live-label">{sending ? "实时进度" : "任务状态"}</span></div><ProcessPanel key={`${detail.conversation.id}:${detail.remoteTurnId ?? "job"}`} activities={activities} loading={activitiesLoading} jobId={detail.activeJob?.status === "running" ? detail.activeJob.id : undefined} messages={detail.messages} runningModel={detail.activeJob?.agent_model} workflow={workflow} activeAttempt={sending} /></div></article>}
         {detail.wakePlan && <WakePlanCard plan={detail.wakePlan} onCancel={onCancelWake} onPostpone={onPostponeWake} onTrigger={onTriggerWake} onEdit={onEditWake} />}
         <div />
       </>}
@@ -5256,19 +5259,22 @@ function PendingVoiceStatus({ prompt, disabled, onRetry }: { prompt: PendingProm
   const voice = prompt.voiceSubmission!;
   const failed = voice.state === "failed" || voice.steer_state === "failed";
   const action = voice.steer_action === "insert" ? "发送" : "引导";
-  const status = voice.steer_state === "failed" ? `自动${action}未完成，请核对后重试或编辑`
+  const detail = voice.steer_state === "failed" ? `自动${action}未完成，请核对后重试或编辑`
     : voice.steer_state === "sending" || (voice.state === "completed" && voice.steer_state === "requested") ? `正在自动${action}…`
     : voice.state === "failed" ? `识别失败，音频和附件已保留${voice.steer_state === "requested" ? `；重试识别完成后会自动${action}` : ""}`
     : `正在进行语音识别…${voice.steer_state === "requested" ? `语音识别完成后会自动${action}` : ""}`;
-  return <div className={`pending-voice-status ${failed ? "failed" : ""}`} role="status" aria-live="polite">
-    {failed ? <CircleAlert size={13} /> : <LoaderCircle className="spin" size={13} />}
-    <span>{status}</span>
+  const status = voice.steer_state === "failed" ? `自动${action}未完成`
+    : voice.steer_state === "sending" || (voice.state === "completed" && voice.steer_state === "requested") ? `正在自动${action}…`
+    : voice.state === "failed" ? "识别失败"
+    : voice.steer_state === "requested" ? `识别后自动${action}` : "正在识别…";
+  return <span className={`pending-voice-status ${failed ? "failed" : ""}`} role="status" aria-live="polite" aria-label={detail}>
+    <span className="pending-voice-caption" title={detail}>（{failed ? <CircleAlert size={12} /> : <LoaderCircle className="spin" size={12} />}{status}）</span>
     {voice.state === "failed" && <button type="button" disabled={disabled || retrying} onClick={() => {
       setRetrying(true); setError("");
       void onRetry(prompt).catch(reason => setError(reason instanceof Error ? reason.message : "重试失败")).finally(() => setRetrying(false));
     }}>重试识别</button>}
     {(error || voice.steer_error || (failed && voice.error)) && <span className="pending-voice-error">{error || voice.steer_error || voice.error}</span>}
-  </div>;
+  </span>;
 }
 
 function WakePlanCard({ plan, onCancel, onPostpone, onTrigger, onEdit }: { plan: WakePlan; onCancel: (plan: WakePlan) => Promise<void>; onPostpone: (plan: WakePlan) => Promise<void>; onTrigger: (plan: WakePlan) => Promise<void>; onEdit: () => void }) {
@@ -5286,7 +5292,7 @@ function WakePlanCard({ plan, onCancel, onPostpone, onTrigger, onEdit }: { plan:
   </article>;
 }
 
-function ProcessPanel({ activities, loading, runningModel, workflow, activeAttempt }: { activities: JobEvent[]; loading: boolean; runningModel?: string; workflow?: ConversationDetail["workflow"]; activeAttempt: boolean }) {
+function ProcessPanel({ activities, loading, runningModel, workflow, activeAttempt, jobId, messages }: { jobId?: string; messages: ConversationDetail["messages"]; activities: JobEvent[]; loading: boolean; runningModel?: string; workflow?: ConversationDetail["workflow"]; activeAttempt: boolean }) {
   if (loading && activeAttempt && !workflow) return <div className="activity-card activity-loading" role="status" aria-live="polite" aria-busy="true">
     <div className="activity-title"><LoaderCircle className="spin" size={17} /><strong>正在加载运行记录</strong><span>正在恢复完整上下文，加载完成后显示实时进度</span></div>
   </div>;
@@ -5304,14 +5310,14 @@ function ProcessPanel({ activities, loading, runningModel, workflow, activeAttem
   const workflowHint = exitUnverified ? (workflow?.reason || "先核验旧执行退出，再恢复原任务；名额继续保留") : pendingAcceptance ? "发布已登记，仍需真实验收和收尾" : waitingForWorkflow ? (workflow?.waitingFor || (queueStatus?.label?.includes("完整修改任务") ? "前项验收收尾后自动开始" : queueStatus?.label || "排队中，获准后自动开始")) : workflow?.state === "closing" ? "确认执行结束后继续下一项" : workflow?.state === "blocked" ? (workflow.reason || workflow.phase || "本项尚未收尾，后续任务继续排队") : idleWorkflow ? "本项完成前，后续任务继续排队" : workflow && workflow.phase !== "执行中" ? workflow.phase : undefined;
 
   return <div className={`activity-card${compact ? " activity-compact" : ""}`} role="status" aria-live="polite">
-    <div className="activity-title">{waitingForWorkflow || idleWorkflow ? <Clock size={17} /> : <LoaderCircle className="spin" size={17} />}<strong>{workflowTitle ?? (queued ? "正在排队" : retrying ? "正在自动重试" : "正在处理")}</strong><span title={workflow?.waitingFor || workflow?.reason || undefined}>{workflowHint ?? (queued ? (queueStatus?.label || (queueStatus?.jobsAhead ? `前面还有 ${queueStatus.jobsAhead} 个任务，完成后自动开始` : "即将自动开始")) : retrying ? latestStatus?.label : starting ? "正在准备执行" : (runningModel?.startsWith("antigravity:") ? "阶段说明和具体操作会在下方实时更新" : runningModel ? "完成前持续保留，可随时引导" : "完成前持续保留，补充消息可加入队列"))}</span></div>
+    <div className="activity-title">{waitingForWorkflow || idleWorkflow ? <Clock size={17} /> : <LoaderCircle className="spin" size={17} />}<strong>{workflowTitle ?? (queued ? "正在排队" : retrying ? "正在自动重试" : "正在处理")}</strong><span title={workflow?.waitingFor || workflow?.reason || undefined}>{workflowHint ?? (queued ? (queueStatus?.label || (queueStatus?.jobsAhead ? `前面还有 ${queueStatus.jobsAhead} 个任务，完成后自动开始` : "即将自动开始")) : retrying ? latestStatus?.label : starting ? "正在准备执行" : (runningModel?.startsWith("claude:") ? "可引导或排队；引导在当前工具完成后处理" : runningModel?.startsWith("antigravity:") ? "阶段说明和具体操作会在下方实时更新" : runningModel ? "完成前持续保留，可随时引导" : "完成前持续保留，补充消息可加入队列"))}</span></div>
     {!idleWorkflow && plan?.items && <div className="process-plan"><div className="process-section-title"><strong>执行计划</strong><span>{completedPlanItems}/{plan.items.length}</span></div><ul>
       {plan.items.map((item, index) => <li className={item.completed ? "completed" : index === completedPlanItems ? "current" : ""} key={`${item.text}-${index}`}><span>{item.completed ? <Check size={12} /> : index === completedPlanItems ? <LoaderCircle className="spin" size={12} /> : index + 1}</span><p>{item.text}</p></li>)}
     </ul></div>}
     {!idleWorkflow && subagents.agents.length > 0 && <SubagentPanel summary={subagents} />}
     {!compact && <><div className="process-section-title"><strong>工作记录</strong><span>{journal.length ? `${journal.length} 条 · 阶段反馈保留上限 5 条` : "实时更新"}</span></div>
     <div className="process-journal">{journal.length ? journal.map((activity, index) => isNarrativeActivity(activity)
-      ? <ProcessJournalNote activity={activity} key={activity.seq ?? `${activity.kind}-${index}`} />
+      ? <ProcessJournalNote activity={activity} jobId={activeAttempt ? jobId : undefined} messages={messages} key={activity.seq ?? `${activity.kind}-${index}`} />
       : <div className="activity-line" key={activity.seq ?? `${activity.label}-${index}`}>
           {activity.kind === "error" ? <CircleAlert size={14} /> : activity.kind === "retry" ? <Clock size={14} /> : activity.label?.startsWith("正在") ? <LoaderCircle className="spin" size={14} /> : <Check size={14} />}
           <div><span>{activity.label}</span>{activity.created_at && <time dateTime={activity.created_at}>{formatActivityTime(activity.created_at)}</time>}
@@ -5352,14 +5358,14 @@ function SubagentGroup({ label, agents }: { label: "Active" | "Done"; agents: Su
   </ul></section>;
 }
 
-function ProcessJournalNote({ activity }: { activity: JobEvent }) {
+function ProcessJournalNote({ activity, jobId, messages }: { activity: JobEvent; jobId?: string; messages: ConversationDetail["messages"] }) {
   const math = useAsyncMarkdownMath(activity.detail ?? "");
   return <section className="process-journal-note">
     <header><Bot size={14} /><strong>{activity.kind === "reasoning" ? "重要思路" : "阶段反馈"}</strong>{activity.created_at && <time dateTime={activity.created_at}>{formatActivityTime(activity.created_at)}</time>}</header>
-    <div className="process-note-content" aria-busy={math.loading || undefined}><ReactMarkdown
+    <div className="process-note-content" aria-busy={math.loading || undefined}><ProcessChoices key={`${jobId ?? "inactive"}:${activity.seq}`} activity={activity} jobId={jobId} messages={messages} markdown={content => <ReactMarkdown
       remarkPlugins={math.plugins ? [remarkGfm, math.plugins.remarkMath] : [remarkGfm]}
       rehypePlugins={math.plugins ? [[math.plugins.rehypeKatex, { throwOnError: false, strict: "ignore", trust: false }]] : []}
-    >{math.content}</ReactMarkdown></div>
+    >{content === activity.detail ? math.content : content}</ReactMarkdown>} /></div>
   </section>;
 }
 
@@ -5569,13 +5575,15 @@ function PendingQueue({ prompts, busy, actionMode, runningModel, runningEffort, 
           onPointerUp={endTouchDrag} onPointerCancel={cancelTouchDrag}
           title="按住并上下拖动调整顺序" aria-label="按住并上下拖动调整顺序" aria-grabbed={draggingId === prompt.id}><GripVertical size={17} /></button>
         <div className="pending-queue-copy" title={prompt.content || prompt.quote_excerpt || prompt.files.map((file) => file.original_name).join("、")}>
-          <span>{prompt.content || prompt.quote_excerpt || prompt.files.map((file) => file.original_name).join("、") || (prompt.voiceSubmission ? "语音消息" : "附件任务")}</span>
+          <div className="pending-queue-title">
+            <span className="pending-queue-label">{prompt.content || prompt.quote_excerpt || prompt.files.map((file) => file.original_name).join("、") || (prompt.voiceSubmission ? "语音消息" : "附件任务")}</span>
+            {prompt.voiceSubmission && (prompt.voiceSubmission.state !== "completed" || prompt.voiceSubmission.steer_state) && <PendingVoiceStatus prompt={prompt} disabled={busy} onRetry={onRetryVoice} />}
+          </div>
           {prompt.quote_excerpt && <small><CornerUpLeft size={11} />含引用</small>}
           {prompt.files.length > 0 && <small><Paperclip size={11} />{prompt.files.length} 个附件</small>}
         </div>
-        {prompt.voiceSubmission && (prompt.voiceSubmission.state !== "completed" || prompt.voiceSubmission.steer_state) && <PendingVoiceStatus prompt={prompt} disabled={busy} onRetry={onRetryVoice} />}
         <div className="pending-queue-actions">
-          {(prompt.voiceSubmission?.steer_state || canRunPendingPromptImmediately(actionMode, prompt.agent_model, runningModel, prompt.reasoning_effort, runningEffort)) && <button type="button" className="steer-action" disabled={busy || prompt.voiceSubmission?.state === "failed" || prompt.voiceSubmission?.state === "cancelled" || prompt.voiceSubmission?.steer_state === "requested" || prompt.voiceSubmission?.steer_state === "sending"} onClick={() => onSteer(prompt)} title={prompt.voiceSubmission?.steer_state === "requested" ? `语音识别完成后会自动${prompt.voiceSubmission.steer_action === "insert" ? "发送" : "引导"}` : actionMode === "steer" ? "立即引导当前任务" : "立即插入并发送这项任务"}><CornerUpLeft size={14} /><span>{actionLabel}</span></button>}
+          {(prompt.voiceSubmission?.steer_state || canRunPendingPromptImmediately(actionMode, prompt.agent_model, runningModel, prompt.reasoning_effort, runningEffort)) && <button type="button" className="steer-action" disabled={busy || prompt.voiceSubmission?.state === "failed" || prompt.voiceSubmission?.state === "cancelled" || prompt.voiceSubmission?.steer_state === "requested" || prompt.voiceSubmission?.steer_state === "sending"} onClick={() => onSteer(prompt)} title={prompt.voiceSubmission?.steer_state === "requested" ? `语音识别完成后会自动${prompt.voiceSubmission.steer_action === "insert" ? "发送" : "引导"}` : actionMode === "steer" ? (runningModel?.startsWith("claude:") ? "当前工具完成后处理引导" : "立即引导当前任务") : "立即插入并发送这项任务"}><CornerUpLeft size={14} /><span>{actionLabel}</span></button>}
           <button type="button" disabled={busy || prompt.voiceDelegation || Boolean(prompt.voiceSubmission && (prompt.voiceSubmission.state !== "completed" || prompt.voiceSubmission.steer_state === "requested" || prompt.voiceSubmission.steer_state === "sending"))} onClick={() => onEdit(prompt)} title="编辑"><Pencil size={14} /></button>
           <button type="button" disabled={busy || prompt.voiceSubmission?.steer_state === "sending"} onClick={() => onDelete(prompt)} title="删除"><Trash2 size={14} /></button>
         </div>
@@ -5836,7 +5844,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
     : draftSaveState === "saved" || draftFiles.length > 0 ? "草稿已保存到服务器"
     : "";
   const pendingQueueGuidance = pendingActionMode === "steer"
-    ? "任务运行中，新内容会先进入待发送队列；也可选择“引导”立即调整当前任务。"
+    ? (runningModel?.startsWith('claude:') ? "新内容会先排队；选择“引导”后，Claude 将在当前工具完成后处理补充。" : "任务运行中，新内容会先进入待发送队列；也可选择“引导”立即调整当前任务。")
     : pendingActionMode === "queue"
     ? (runningModel?.startsWith("antigravity:") ? "Antigravity 不支持运行中引导；补充消息将在当前任务完成后依次发送。" : "任务运行中，新内容会按所选模型和思考深度排队，当前任务完成后依次发送。")
     : waitingForWake
@@ -5872,6 +5880,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
     <ConversationVoicePanel voice={voice} />
     <div className="composer-actions"><div className="composer-primary-actions"><button type="button" className="attach-button" onClick={() => fileInput.current?.click()} disabled={submitting} title="添加文件" aria-label="添加文件"><Paperclip size={17} /><span>添加文件</span></button><input ref={fileInput} type="file" multiple hidden onChange={(e) => { addFiles(e.target.files); e.currentTarget.value = ""; }} />
       <SettingMenu className="model" label="模型" value={selectedModel} options={modelOptions} placeholder="加载中" unavailableValueLabel={agentOptions ? `${selectedModel}（当前不可用）` : undefined} title={selectedModelOption?.description || "选择任务使用的模型"} disabled={submitting || selectionSaving || !agentOptions} open={openSettingMenu === "model"} onOpenIntent={() => setSettingMenuIntent(true)} onOpenIntentCancel={() => setSettingMenuIntent(false)} onOpenChange={(open) => {
+        if (open) window.dispatchEvent(new Event("pp-agent-models-changed"));
         setOpenSettingMenu((current) => open ? "model" : current === "model" ? null : current);
       }} onChange={onModelChange} />
       <SettingMenu className="effort" label="思考" value={reasoningEffort} options={effortOptions} placeholder="加载中" title="选择模型的思考深度" disabled={submitting || selectionSaving || effortOptions.length === 0} open={openSettingMenu === "effort"} onOpenIntent={() => setSettingMenuIntent(true)} onOpenIntentCancel={() => setSettingMenuIntent(false)} onOpenChange={(open) => {
@@ -5887,7 +5896,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
       </div>
     </div>
   </div>
-    {openSettingMenu === "model" && hasMultipleEngines(agentOptions) && <p className="composer-note engine-switch-note">可在同一会话切换 Codex 与 Antigravity。切换从下一条请求生效，交接最近 20 条消息（最多约 24,000 字符）并共用项目文件；更早历史请先生成交接摘要。</p>}
+    {openSettingMenu === "model" && hasMultipleEngines(agentOptions) && <p className="composer-note engine-switch-note">可在同一会话切换当前可用的引擎。切换从下一条请求生效，交接最近 20 条消息（最多约 24,000 字符）并共用项目文件；更早历史请先生成交接摘要。</p>}
     {composerExpanded && <p className="composer-note"><span>{draftStatusLabel || pendingQueueGuidance}</span>{hasUnsentDraft && conversationId && <button type="button" onClick={onClearDraft} disabled={submitting || draftUploads.length > 0}>清空草稿</button>}</p>}</div>;
 }
 

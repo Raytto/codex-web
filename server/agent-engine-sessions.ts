@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { AgentEngineId } from "../remote-worker/src/agent-engine.js";
+import type { AgentEngineId } from "./agent-engine.js";
 
 export type EngineSession = { id: string; conversation_id: string; engine_id: AgentEngineId; executor_id: string; account_id: string; native_id: string | null; created_at: string };
 

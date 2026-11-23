@@ -766,8 +766,8 @@ test("conversation menu separates actions from read-only capacity and quota info
   assert.match(appSource, /conversation-menu-actions[\s\S]*conversation-menu-separator[\s\S]*conversation-menu-info/);
   assert.match(appSource, /Rollout 文件[\s\S]*Codex 上下文[\s\S]*套餐额度/);
   assert.match(appSource, /formatContextUsage\(displayedContextUsage\.inputTokens, displayedContextUsage\.modelContextWindow\)/);
-  assert.match(appSource, /showingGeminiMetrics === \(currentDetail\?\.contextUsage\?\.engineId === "antigravity"\)/);
-  assert.match(appSource, /!showingGeminiMetrics && <div className="conversation-menu-info-row" title="当前 Codex 套餐周期的剩余额度"/);
+  assert.match(appSource, /contextUsageForModel\(job\?\.status/);
+  assert.match(appSource, /!showingGeminiMetrics && !showingClaudeMetrics && <div className="conversation-menu-info-row" title="当前 Codex 套餐周期的剩余额度"/);
   assert.match(appSource, /Math\.round\(currentDetail\.packageQuota\.remainingPercent\).*%/);
   assert.match(appSource, /executor_quota[\s\S]*codex-web-executor-quota-changed/);
   assert.match(appSource, /codex-web-executor-quota-changed[\s\S]*refreshDetail\(selected\)/);

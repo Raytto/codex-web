@@ -30,7 +30,7 @@ test('Dot real HTTP/WS routes enforce owner, CSRF, Origin, live coordinator toke
   process.env.CODEX_WEB_LIVE_ENDPOINT='wss://voice.example.invalid/live'; process.env.CODEX_WEB_LIVE_MODEL='fixture-live';
   fs.writeFileSync(process.env.CODEX_WEB_LIVE_API_KEY_FILE,'synthetic-no-network-credential');
   for(const url of ['/api/dot/call','/api/conversations/'+cid+'/voice']){
-   for(const protocolVersion of [undefined,null,1,'2',3]){
+   for(const protocolVersion of [undefined,null,1,2,'3',4]){
     const denied=await a.post(url).set('X-CSRF-Token',csrf).send({protocolVersion,takeover:true}).expect(409);assert.match(denied.body.error,/刷新/);
    }
   }

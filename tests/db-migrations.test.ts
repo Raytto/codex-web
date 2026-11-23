@@ -103,6 +103,7 @@ test("new cross-layer schema changes are versioned and idempotent", (context) =>
     { version: 2026110903, name: "voice-deferred-steering" },
     { version: 2026111001, name: "durable-remote-controlled-turns" },
     { version: 2026111101, name: "storage-file-chunk-layout" },
+    { version: 2026111901, name: "claude-engine-sessions" },
   ]);
   assert.deepEqual((first.sqlite.prepare("PRAGMA table_info(personal_memory_runs)").all() as Array<{name:string}>).filter(column => ["provider", "reasoning_effort", "runtime_verified"].includes(column.name)).map(column => column.name), ["provider", "reasoning_effort", "runtime_verified"]);
   const chunkEpoch=first.sqlite.prepare("SELECT updated_at FROM storage_scan_state WHERE name='file-chunk-policy-v2'").get()!.updated_at;

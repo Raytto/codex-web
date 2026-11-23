@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { engineForModel } from "../remote-worker/src/agent-engine.js";
+import { engineForModel } from "./agent-engine.js";
 export type ModelReasoningEffort = string;
 import type { AppConfig } from "./config.js";
 
@@ -8,7 +8,7 @@ export type AgentModelOption = {
   id: string;
   label: string;
   description: string;
-  engineId?: "codex" | "antigravity";
+  engineId?: "codex" | "antigravity" | "claude";
   providerLabel?: string;
   reasoningEffortOptions?: Array<{ id: string; label: string }>;
   defaultReasoningEffort?: string;
@@ -236,12 +236,12 @@ export function repairAgentSelection(options: AgentOptions, rawModel: unknown, r
   const modelId = typeof rawModel === "string" ? rawModel.trim() : "";
   const model = options.models.find((candidate) => candidate.id === modelId);
   // Never silently route a saved Gemini request to Codex after logout/offline.
-  if (!model && engineForModel(modelId) === "antigravity") {
+  if (!model && engineForModel(modelId) !== "codex") {
     return { model: modelId, reasoningEffort: typeof rawEffort === "string" ? rawEffort : "" };
   }
   if (!model) return { ...options.defaults };
   const effort = typeof rawEffort === "string" ? rawEffort.trim() as ModelReasoningEffort : undefined;
-  if (engineForModel(model.id) === "antigravity" && effort) return { model: model.id, reasoningEffort: effort };
+  if (engineForModel(model.id) !== "codex" && effort) return { model: model.id, reasoningEffort: effort };
   return {
     model: model.id,
     reasoningEffort: effort && model.reasoningEfforts.includes(effort)
@@ -267,12 +267,13 @@ export function availableAgentSelection(options: AgentOptions, rawModel: unknown
 }
 
 /** Gemini is supplied only by an authenticated execution node, never fallback data. */
-export function mergeEngineOptions(codex: AgentOptions, gemini: AgentOptions | null | undefined): AgentOptions {
+export function mergeEngineOptions(codex: AgentOptions, gemini: AgentOptions | null | undefined, claude?: AgentOptions | null): AgentOptions {
   const codexModels = codex.models.filter(model => engineForModel(model.id) === "codex");
   const extra = (gemini?.models ?? []).filter(model => engineForModel(model.id) === "antigravity" && model.reasoningEfforts.length > 0);
-  const models = [...codexModels, ...extra];
+  const claudeModels = (claude?.models ?? []).filter(model => engineForModel(model.id) === "claude");
+  const models = [...codexModels, ...extra, ...claudeModels];
   const ids = new Set<string>();
-  const reasoning = [...codex.reasoningEfforts, ...(gemini?.reasoningEfforts ?? [])].filter(option => {
+  const reasoning = [...codex.reasoningEfforts, ...(gemini?.reasoningEfforts ?? []), ...(claude?.reasoningEfforts ?? [])].filter(option => {
     if (ids.has(option.id)) return false; ids.add(option.id); return true;
   });
   return { models, reasoningEfforts: reasoning, defaults: codex.defaults };

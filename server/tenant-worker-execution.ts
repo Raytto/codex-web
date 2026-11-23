@@ -1,4 +1,4 @@
-import { engineForModel } from "../remote-worker/src/agent-engine.js";
+import { engineForModel } from "./agent-engine.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ThreadEvent } from "@openai/codex-sdk";

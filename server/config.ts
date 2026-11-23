@@ -119,7 +119,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     passwordHash: overrides.passwordHash ?? process.env.APP_PASSWORD_HASH ?? "",
     deployStatusFile: overrides.deployStatusFile ?? (process.env.CODEX_WEB_DEPLOY_STATUS_FILE || path.join(projectRoot, "deploy-status", "status.json")),
     sessionSecret: overrides.sessionSecret ?? process.env.SESSION_SECRET ?? "",
-    sessionTtlHours: overrides.sessionTtlHours ?? Number(process.env.SESSION_TTL_HOURS ?? 336),
+    sessionTtlHours: overrides.sessionTtlHours ?? Number(process.env.SESSION_TTL_HOURS ?? 720),
     projectRoot,
     dataRoot: overrides.dataRoot ?? roots.dataRoot,
     tenantRoot: overrides.tenantRoot ?? roots.tenantRoot,

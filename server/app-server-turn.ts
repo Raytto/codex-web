@@ -1,3 +1,4 @@
+import { choiceMetadata } from "../remote-worker/src/conversation-choices.js";
 import {STORAGE_TOOL_NAME,STORAGE_TOOL_SPEC,callStorageTool} from './storage-tool.js';
 import { DOT_TOOL_NAME, DOT_TOOL_SPEC, callDotTool } from "./dot-tool.js";
 import { WORKFLOW_TOOL_NAME, WORKFLOW_TOOL_SPEC, callWorkflowTool } from "../remote-worker/src/workflow-tool.js";
@@ -605,7 +606,7 @@ export function summarizeAppServerItem(item: JsonObject, completed: boolean): un
   if (item.type === "plan") return { kind: "update", label: "任务计划已更新", detail: String(item.text ?? "") };
   if (item.type === "agentMessage" && completed) {
     const detail = sanitizeAgentMarkdown(String(item.text ?? "")).trim();
-    return detail ? { kind: "update", label: "阶段反馈", detail } : null;
+    return detail ? { kind: "update", label: "阶段反馈", detail, ...choiceMetadata(item) } : null;
   }
   return null;
 }

@@ -121,3 +121,8 @@ PP Dot 已包含在公开源码中：固定总管会话、跨项目委派、任�
 PP Dot 的任务预览、分类与节点目录检查已包含；公开默认使用目标节点当前选择，安装者可通过 `CODEX_WEB_DOT_ROUTING_POLICY` 配置类型/难度到模型和深度的映射，见[选型说明](DOT_ROUTING.md)。没有内置私人偏好。
 
 Current upgrade and verification checklist: [voice, execution ownership and build update](UPGRADE_20261114.md).
+
+
+## 2026-11-23 update / 更新
+
+See [upgrade and verification](UPGRADE_20261123.md) for voice preparation, paginated recurring history, native choice replies and managed AGY archives. [Claude Code](CLAUDE_CODE.md) is a separately configured host-only integration; the base installation requires none of its prerequisites. Keep optional provider, model and account settings empty until explicitly configured.

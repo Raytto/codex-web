@@ -1,6 +1,7 @@
 import { personalMemoryConfigured } from "./personal-memory.js";
 import { availableHostMemory, memoryDispatchBlock, TASK_MEMORY_POLL_MS, MEMORY_WAIT_MESSAGE, MEMORY_GUARD_MESSAGE } from "./task-memory.js";
-import { isVoicePending, publicVoicePending } from './voice-presentation.js';
+import { ConversationChoiceReplies } from './conversation-choices.js';
+import { isVoicePending, publicVoicePending, realtimeVoicePriority } from './voice-presentation.js';
 import { guardedCallback, isSqliteBusy, startupSqliteRetry } from './sqlite-contention.js';
 import { routeDotTask } from './dot-task-routing.js';
 import { publicInstanceConfig, renderInstanceHtml } from './instance-config.js';
@@ -8,8 +9,9 @@ import { DotError, DotStore, DOT_INSTRUCTIONS } from "./dot-store.js";
 import { DotLiveGateway } from "./dot-live.js";
 import { mountDotRoutes, mountDotAutomation } from "./dot-routes.js";
 import { validateCompletionEvidence } from "./workflow-store.js";
-import { engineForModel } from "../remote-worker/src/agent-engine.js";
+import { engineForModel } from "./agent-engine.js";
 import { liveSteeringUnavailableReason } from "../src/agent-steering-capability.js";
+import { deliverClaudeSteer } from './claude-steering-delivery.js';
 import { AUTO_RESET_INTERVAL_MS, CodexResetAutoUse } from "./codex-reset-auto-use.js";
 import { OpportunityVoiceService } from './opportunity-voice.js';
 import { createColdRestoreScheduler } from "./cold-restore-scheduler.js";
@@ -196,9 +198,11 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   }
 
   const geminiCatalogs = new Map<string, AgentOptions | null>();
+  const claudeCatalogs = new Map<string, AgentOptions | null>();
   function optionsForExecutor(userId: string, executorId?: string | null): AgentOptions {
-    if (!isHostRootUser(userId) || !executorId) return optionsForUser(userId);
-    return mergeEngineOptions(withPreferredAgentDefaults(db.getExecutorRuntime(executorId)?.agentOptions ?? optionsForUser(userId)), geminiCatalogs.get(executorId));
+    if (!isHostRootUser(userId)) return optionsForUser(userId);
+    executorId ||= HOST_EXECUTOR_ID;
+    return mergeEngineOptions(withPreferredAgentDefaults(db.getExecutorRuntime(executorId)?.agentOptions ?? optionsForUser(userId)), geminiCatalogs.get(executorId), claudeCatalogs.get(executorId));
   }
 
   function optionsForConversation(conversation: ConversationRow): AgentOptions {
@@ -316,7 +320,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   dotStore.routeTask = (user, executor, intent) => {
     // Do not route from fallback/static Codex models when the node has no catalog.
     const codex = db.getExecutorRuntime(executor)?.agentOptions;
-    const models = codex ? mergeEngineOptions(codex, geminiCatalogs.get(executor)).models : geminiCatalogs.get(executor)?.models ?? [];
+    const models = codex ? mergeEngineOptions(codex, geminiCatalogs.get(executor), claudeCatalogs.get(executor)).models : geminiCatalogs.get(executor)?.models ?? [];
     return routeDotTask(intent, { status: executorView(executor)?.status ?? 'unknown', models, defaultSelection: newConversationAgentSelection(user, optionsForExecutor(user, executor)), geminiUnavailableReason: dotCatalogIssues.get(executor) });
   };
   const dotLive = new DotLiveGateway(dotStore, config, dotChanged);
@@ -328,7 +332,10 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       if (prior) return {mode:prior.state, message:prior.state==='delivered'?'本次引导已送达，没有重复投递。':'引导送达状态不确定，请查看目标任务；没有自动重复投递。'};
       const pending = db.getPendingPrompt(pendingId);
       const running = pending && db.listActiveJobsForConversation(pending.conversation_id).find(j=>j.status==='running');
-      if (!pending || !running || liveSteeringUnavailableReason(running,pending)) return {mode:'queued_next_turn',message:'补充保留在原目标会话的下一轮队列。AGY 不支持运行中引导。'};
+      if (!pending) return {mode:'not_pending',message:'此项已离开待执行队列，请以实际任务回执为准。'};
+      if (!running) return {mode:'queued_next_turn',message:'已交原会话 Agent 排队执行；未来定时计划不阻塞本次语音要求。'};
+      const unavailable = liveSteeringUnavailableReason(running,pending);
+      if (unavailable) return {mode:'queued_next_turn',message:`补充保留在原会话下一轮队列：${unavailable}`};
       // Consume the pending item durably before external delivery. An ambiguous
       // delivery is never automatically replayed as a second turn after restart.
       db.sqlite.exec('BEGIN IMMEDIATE');
@@ -353,6 +360,12 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   dotLive.hooks = {
     ...dotHooks,
     coldMetadataAvailable: Boolean(config.storageLifecycleEnabled),
+    async projectContext(c) {
+      const p = c.project_id && db.getActiveProjectForUser(c.project_id, c.user_id);
+      if (!p) throw new Error('语音项目不可用。');
+      if (p.executor_id !== HOST_EXECUTOR_ID) return { status: 'unsupported', sources: [] };
+      return transferHost.voiceProjectContext(c.user_id, c.id, p.id);
+    },
     cancelPending(id) {const p=db.getPendingPrompt(id);if(p){removePendingPromptFiles(p,db.getConversation(p.conversation_id)!.user_id);db.deletePendingPrompt(id);}},
     eligibility(c) {
       if(deletingConversations.has(c.id))return '会话正在删除。';
@@ -1243,11 +1256,11 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     return null;
   }
 
-  function fairDispatchOrder<T extends { conversation_id: string; created_at: string }>(candidates: T[]): T[] {
+  function fairDispatchOrder<T extends { id: string; conversation_id: string; created_at: string }>(candidates: T[]): T[] {
     return candidates.map((candidate, originalIndex) => {
       const userId = db.getConversation(candidate.conversation_id)?.user_id ?? "";
-      return { candidate, originalIndex, running: userId ? db.countRunningJobsForUser(userId) : Number.MAX_SAFE_INTEGER };
-    }).sort((left, right) => left.running - right.running || left.originalIndex - right.originalIndex)
+      return { candidate, originalIndex, priority: realtimeVoicePriority(db,candidate.id), running: userId ? db.countRunningJobsForUser(userId) : Number.MAX_SAFE_INTEGER };
+    }).sort((left, right) => right.priority - left.priority || left.running - right.running || left.originalIndex - right.originalIndex)
       .map(({ candidate }) => candidate);
   }
 
@@ -1349,8 +1362,8 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
           break;
         }
         let job = fairDispatchOrder(db.listRunnableQueuedJobs()).find((candidate) => !dispatchBlock(candidate.conversation_id));
-        if (!job) {
-          const pending = fairDispatchOrder(db.listDispatchablePendingPrompts()).find((candidate) => !dispatchBlock(candidate.conversation_id));
+        const pending = fairDispatchOrder(db.listDispatchablePendingPrompts()).find((candidate) => !dispatchBlock(candidate.conversation_id));
+        if (!job || (pending && realtimeVoicePriority(db,pending.id)>realtimeVoicePriority(db,job.id))) {
           if (pending) {
             job = db.materializePendingPrompt(pending.id, newId(), newId());
             if (!job) continue;
@@ -2586,6 +2599,57 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "Gemini 账号删除失败。" }); }
   });
 
+  const claudeAccountLoginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 6,
+    standardHeaders: "draft-8", legacyHeaders: false, message: { error: "Claude Code 账号登录发起过于频繁，请稍后再试。" } });
+  function claudeAccountContext(req: Request, res: Response): { userId: string; executorId: string } | null {
+    const session = res.locals.session as SessionRow;
+    if (!isHostRootUser(session.user_id)) { res.status(403).json({ error: "当前账号不能管理 Claude Code 账号。" }); return null; }
+    res.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate");
+    const executorId = typeof req.body?.executorId === "string" ? req.body.executorId : typeof req.query.executorId === "string" ? req.query.executorId : HOST_EXECUTOR_ID;
+    const executor = remoteWorkers.executor(executorId);
+    if (!executor) { res.status(404).json({ error: "执行机器不存在。" }); return null; }
+    if (executor.status !== "online") { res.status(409).json({ error: `${executor.machineName} 当前离线。` }); return null; }
+    if (req.method !== "GET") claudeCatalogs.delete(executorId);
+    return { userId: session.user_id, executorId };
+  }
+  api.get("/claude-accounts", async (req, res) => {
+    const context = claudeAccountContext(req, res); if (!context) return;
+    try { const result = await runner.claudeAccounts(context.userId, { action: "list" }, context.executorId); return res.json(result.state); }
+    catch (error) { return res.status(400).json({ error: error instanceof Error ? error.message : "Claude Code 账号读取失败。" }); }
+  });
+  api.post("/claude-accounts/logins", claudeAccountLoginLimiter, async (req, res) => {
+    const context = claudeAccountContext(req, res); if (!context) return;
+    try { return res.status(201).json(await runner.claudeAccounts(context.userId, { action: "login_start", label: typeof req.body?.label === "string" ? req.body.label : "" }, context.executorId)); }
+    catch (error) { return res.status(400).json({ error: error instanceof Error ? error.message : "Claude Code 账号登录无法发起。" }); }
+  });
+  api.get("/claude-accounts/logins/:loginId", async (req, res) => {
+    const context = claudeAccountContext(req, res); if (!context) return;
+    try { return res.json(await runner.claudeAccounts(context.userId, { action: "login_status", loginId: String(req.params.loginId) }, context.executorId)); }
+    catch (error) { return res.status(404).json({ error: error instanceof Error ? error.message : "登录验证不存在。" }); }
+  });
+  api.delete("/claude-accounts/logins/:loginId", async (req, res) => {
+    const context = claudeAccountContext(req, res); if (!context) return;
+    try { return res.json(await runner.claudeAccounts(context.userId, { action: "login_cancel", loginId: String(req.params.loginId) }, context.executorId)); }
+    catch (error) { return res.status(404).json({ error: error instanceof Error ? error.message : "登录验证不存在。" }); }
+  });
+  api.post("/claude-accounts/logins/:loginId/code", async (req, res) => {
+    const context = claudeAccountContext(req, res); if (!context) return;
+    const code = req.body?.code;
+    if (typeof code !== "string" || !code.trim() || code.length > 4_096 || /[\r\n\0]/.test(code)) return res.status(400).json({ error: "请粘贴有效的 Claude 授权码。" });
+    try { return res.json(await runner.claudeAccounts(context.userId, { action: "login_code", loginId: String(req.params.loginId), code }, context.executorId)); }
+    catch (error) { return res.status(400).json({ error: error instanceof Error ? error.message : "Claude 授权码提交失败。" }); }
+  });
+  api.post("/claude-accounts/:accountId/activate", async (req, res) => {
+    const context = claudeAccountContext(req, res); if (!context) return;
+    try { const result = await runner.claudeAccounts(context.userId, { action: "activate", accountId: String(req.params.accountId) }, context.executorId); return res.json(result.state); }
+    catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "Claude Code 账号切换失败。" }); }
+  });
+  api.delete("/claude-accounts/:accountId", async (req, res) => {
+    const context = claudeAccountContext(req, res); if (!context) return;
+    try { const result = await runner.claudeAccounts(context.userId, { action: "delete", accountId: String(req.params.accountId) }, context.executorId); return res.json(result.state); }
+    catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "Claude Code 账号删除失败。" }); }
+  });
+
   api.get("/personal-memory/status", (_req, res) => {
     const session = res.locals.session as SessionRow;
     const tenant = ensureTenant(config.tenantRoot, session.user_id);
@@ -3073,12 +3137,14 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       : undefined;
     const requestedExecutor = isHostRootUser(session.user_id) && typeof req.query.executorId === "string"
       ? req.query.executorId
-      : requestedProject?.executor_id ?? conversationProject?.executor_id;
+      : requestedProject?.executor_id ?? conversationProject?.executor_id ?? (isHostRootUser(session.user_id) ? HOST_EXECUTOR_ID : undefined);
     if (isHostRootUser(session.user_id) && requestedExecutor) {
       try { const result = await runner.geminiAccounts(session.user_id, { action: "catalog" }, requestedExecutor); geminiCatalogs.set(requestedExecutor, result.catalog ?? null); }
       catch { geminiCatalogs.delete(requestedExecutor); }
+      if(requestedExecutor===HOST_EXECUTOR_ID){try { const result=await runner.claudeAccounts(session.user_id,{action:'catalog'},requestedExecutor);claudeCatalogs.set(requestedExecutor,result.catalog??null); }catch{claudeCatalogs.delete(requestedExecutor);}}
     }
     const options = optionsForExecutor(session.user_id, requestedExecutor);
+    res.setHeader("Cache-Control", "no-store");
     return res.json({
       ...options,
       selection: requestedConversation
@@ -3306,7 +3372,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       contextUsage: conversation.context_input_tokens === null
         ? null
         : {
-          engineId: (db.sqlite.prepare("SELECT engine_id FROM agent_engine_sessions WHERE conversation_id=? ORDER BY rowid DESC LIMIT 1").get(conversation.id) as { engine_id: "codex" | "antigravity" } | undefined)?.engine_id ?? "codex",
+          engineId: (db.sqlite.prepare("SELECT engine_id FROM agent_engine_sessions WHERE conversation_id=? ORDER BY rowid DESC LIMIT 1").get(conversation.id) as { engine_id: "codex" | "antigravity" | "claude" } | undefined)?.engine_id ?? "codex",
           inputTokens: conversation.context_input_tokens,
           modelContextWindow: conversation.context_window_tokens,
           updatedAt: conversation.context_usage_updated_at,
@@ -4087,6 +4153,16 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "调整顺序失败。" }); }
   });
 
+  const claudeSteersInFlight = new Set<string>();
+  api.use('/conversations/:id/pending-prompts/:promptId', (req, res, next) => {
+    const session = res.locals.session as SessionRow;
+    const id = String(req.params.promptId);
+    if (claudeSteersInFlight.has(id) && db.getPendingPromptForUser(id, session.user_id)) {
+      return res.status(409).json({ error: '正在发送 Claude 引导，请等待发送结果后再编辑或重发。' });
+    }
+    next();
+  });
+
   api.post("/conversations/:id/pending-prompts/:promptId/edit", (req, res) => {
     const session = res.locals.session as SessionRow;
     const conversation = db.getConversationForUser(String(req.params.id), session.user_id);
@@ -4199,6 +4275,19 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     }
     const unavailable = liveSteeringUnavailableReason(running, pending);
     if (unavailable) throw new Error(unavailable);
+    if (engineForModel(running.agent_model) === 'claude' && !pending.voiceSubmission) {
+      if (claudeSteersInFlight.has(pending.id)) throw new Error('正在发送 Claude 引导，请等待发送结果。');
+      claudeSteersInFlight.add(pending.id);
+      try {
+        const { turnId, message } = await deliverClaudeSteer(db, pending, running.id,
+          () => runner.steer(running.id, agentPrompt(pending.content, pending.quote_excerpt), pending.files));
+        return { ok: true, mode: 'steer', turnId, message };
+      } finally {
+        claudeSteersInFlight.delete(pending.id);
+        publishConversationChanged(db.getConversation(pending.conversation_id)!);
+        publishQueuePositions();
+      }
+    }
     const turnId = await runner.steer(running.id, agentPrompt(pending.content, pending.quote_excerpt), pending.files);
     const message = db.materializeSteeredPrompt(pending.id, newId(), {jobId:running.id,turnId});
     if (!message) throw new Error("引导已送达，但本地记录队列发生变化，请刷新确认。");
@@ -4206,6 +4295,17 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     publishQueuePositions();
     return { ok: true, mode: "steer", turnId, message: message.is_internal ? {id:message.id} : message };
   }
+
+  const choiceReplies = new ConversationChoiceReplies(db, (jobId, text) => runner.steer(jobId, text, []), id => publishConversationChanged(db.getConversation(id)!));
+  api.get('/jobs/:id/choice-session', (req, res) => {
+    res.setHeader('Cache-Control','private, no-store');
+    try { return res.json(choiceReplies.session((res.locals.session as SessionRow).user_id, String(req.params.id))); }
+    catch (error) { return res.status(409).json({error:error instanceof Error ? error.message : '选项不可用。'}); }
+  });
+  api.post('/jobs/:id/choice', async (req, res) => {
+    try { return res.json({message:await choiceReplies.reply((res.locals.session as SessionRow).user_id, String(req.params.id), req.body ?? {})}); }
+    catch (error) { return res.status(409).json({error:error instanceof Error ? error.message : '发送结果未确认，请核对当前任务；不会自动重发。'}); }
+  });
 
   api.post("/conversations/:id/pending-prompts/:promptId/steer", async (req, res) => {
     const session = res.locals.session as SessionRow;

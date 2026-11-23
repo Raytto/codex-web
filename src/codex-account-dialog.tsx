@@ -1,3 +1,4 @@
+import { ClaudeAccountList, ClaudeLoginFlow, useClaudeAccounts } from './claude-account-panel';
 import { instance } from "./instance";
 import { CodexAutoResetHistory } from "./codex-auto-reset-history";
 import { CodexResetCreditDetails } from "./codex-reset-credits";
@@ -15,9 +16,10 @@ export function CodexAccountDialog({ onClose }: { onClose: () => void }) {
   const [login, setLogin] = useState<CodexAccountLogin | null>(null);
   const [label, setLabel] = useState("");
   const [adding, setAdding] = useState(false);
-  const [accountType, setAccountType] = useState<"codex" | "gemini">("codex");
+  const [accountType, setAccountType] = useState<"codex" | "gemini" | "claude">("codex");
   const accountTypeSelect = useRef<HTMLSelectElement>(null);
   const gemini = useGeminiAccounts(executorId, () => setAdding(false));
+  const claude = useClaudeAccounts(executorId, () => setAdding(false));
   useEffect(() => { if (adding) accountTypeSelect.current?.focus(); }, [adding]);
   const [busyId, setBusyId] = useState("");
   const [error, setError] = useState("");
@@ -115,6 +117,7 @@ export function CodexAccountDialog({ onClose }: { onClose: () => void }) {
       try { await api.cancelCodexAccountLogin(executorId, login.id); } catch { /* Server expiry also cleans the isolated login home. */ }
     }
     await gemini.cancel();
+    await claude.cancel();
     onClose();
   }
 
@@ -239,7 +242,7 @@ export function CodexAccountDialog({ onClose }: { onClose: () => void }) {
     }
   }
 
-  const loginActive = Boolean(login && ["starting", "waiting_for_user"].includes(login.status)) || gemini.active;
+  const loginActive = Boolean(login && ["starting", "waiting_for_user"].includes(login.status)) || gemini.active || claude.active;
   const selectedExecutor = executors.find((executor) => executor.id === executorId) ?? null;
   const remote = selectedExecutor?.kind === "remote_worker";
   const workerVersion = selectedExecutor?.worker?.installedVersion?.split(".").map(Number) ?? [];
@@ -258,13 +261,13 @@ export function CodexAccountDialog({ onClose }: { onClose: () => void }) {
   return <div className="codex-account-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) void close(); }}>
     <section className="codex-account-dialog ui-dialog" role="dialog" aria-modal="true" aria-labelledby="codex-account-title">
       <header>
-        <div><ShieldCheck size={20} /><div><h2 id="codex-account-title" className="dialog-title">账号管理</h2><p className="dialog-description">选择机器，管理 Codex 和 Gemini 账号</p></div></div>
+        <div><ShieldCheck size={20} /><div><h2 id="codex-account-title" className="dialog-title">账号管理</h2><p className="dialog-description">选择机器，管理 Codex、Gemini 和 Claude Code 账号</p></div></div>
         <button ref={closeButton} type="button" aria-label="关闭账号管理" onClick={() => void close()}><X size={20} /></button>
       </header>
 
       <div className="codex-account-body">
         <label className="codex-account-executor">目标机器
-          <select aria-label="目标机器" value={executorId} disabled={loginActive || Boolean(busyId) || Boolean(gemini.busy)} onChange={(event) => void chooseExecutor(event.target.value)}>
+          <select aria-label="目标机器" value={executorId} disabled={loginActive || Boolean(busyId) || Boolean(gemini.busy) || Boolean(claude.busy)} onChange={(event) => void chooseExecutor(event.target.value)}>
             {executors.map((executor) => <option key={executor.id} value={executor.id} disabled={executor.status !== "online" || !executor.codexAccountManagementCapable}>
               {executor.machineName} · {executor.status === "online" ? executor.codexAccountManagementCapable ? "可管理" : "需升级 Worker" : "离线"}
             </option>)}
@@ -279,7 +282,7 @@ export function CodexAccountDialog({ onClose }: { onClose: () => void }) {
           <ShieldCheck size={16} /><p>登录凭据仅保存在所选机器，不会返回浏览器或传到其他机器。</p>
         </div>
         <div className="codex-account-toolbar account-add-toolbar">
-          <button type="button" className="codex-account-add" onClick={() => { setAdding(true); setLogin(null); gemini.resetLogin(); setError(""); setNotice(""); }} disabled={loginActive || Boolean(busyId) || Boolean(gemini.busy) || !selectedExecutor?.codexAccountManagementCapable}><Plus size={16} />新增账号</button>
+          <button type="button" className="codex-account-add" onClick={() => { setAdding(true); setLogin(null); gemini.resetLogin(); claude.resetLogin(); setError(""); setNotice(""); }} disabled={loginActive || Boolean(busyId) || Boolean(gemini.busy) || Boolean(claude.busy) || !selectedExecutor?.codexAccountManagementCapable}><Plus size={16} />新增账号</button>
         </div>
 
         {error && <div className="codex-account-alert error" role="alert">{error}</div>}
@@ -337,15 +340,18 @@ export function CodexAccountDialog({ onClose }: { onClose: () => void }) {
 
         <GeminiAccountList management={gemini} disabled={Boolean(busyId) || Boolean(login && ["starting", "waiting_for_user"].includes(login.status))} />
 
+        <ClaudeAccountList management={claude} disabled={Boolean(busyId) || gemini.active || Boolean(login && ["starting", "waiting_for_user"].includes(login.status))} />
+
         {adding && <section className="codex-login-panel" aria-label="新增账号">
-          <div className="codex-login-heading"><div><h3 className="dialog-section-heading">新增账号</h3><p className="dialog-description">{accountType === "codex" ? "使用设备码在你自己的浏览器中完成 ChatGPT 登录" : "在 Google 官方页面登录用于 Gemini 的账号"}</p></div>{!loginActive && <button type="button" aria-label="收起新增账号" disabled={Boolean(busyId) || Boolean(gemini.busy)} onClick={() => setAdding(false)}><X size={18} /></button>}</div>
-          <label>账号类型<select ref={accountTypeSelect} aria-label="账号类型" value={accountType} disabled={loginActive || Boolean(busyId) || Boolean(gemini.busy)} onChange={(event) => { setAccountType(event.target.value as "codex" | "gemini"); setLogin(null); gemini.resetLogin(); }}><option value="codex">Codex · ChatGPT 账号</option><option value="gemini">Gemini · Google 账号</option></select></label>
-          {!login && !gemini.login && <>
+          <div className="codex-login-heading"><div><h3 className="dialog-section-heading">新增账号</h3><p className="dialog-description">{accountType === "codex" ? "使用设备码在你自己的浏览器中完成 ChatGPT 登录" : accountType === "claude" ? "在 Claude 官方页面授权，凭据仅保存在所选机器" : "在 Google 官方页面登录用于 Gemini 的账号"}</p></div>{!loginActive && <button type="button" aria-label="收起新增账号" disabled={Boolean(busyId) || Boolean(gemini.busy) || Boolean(claude.busy)} onClick={() => setAdding(false)}><X size={18} /></button>}</div>
+          <label>账号类型<select ref={accountTypeSelect} aria-label="账号类型" value={accountType} disabled={loginActive || Boolean(busyId) || Boolean(gemini.busy) || Boolean(claude.busy)} onChange={(event) => { setAccountType(event.target.value as "codex" | "gemini" | "claude"); setLogin(null); gemini.resetLogin(); claude.resetLogin(); }}><option value="codex">Codex · ChatGPT 账号</option><option value="gemini">Gemini · Google 账号</option><option value="claude">Claude Code · Claude 官方账号</option></select></label>
+          {!login && !gemini.login && !claude.login && <>
             <label>账号备注（可选）<input value={label} maxLength={60} placeholder="例如：个人 Plus、公司账号" onChange={(event) => setLabel(event.target.value)} /></label>
             {accountType === "gemini" && gemini.state && !gemini.state.runtimeAvailable && <p className="dialog-description">{gemini.state.loginAvailable ? "首次登录会在当前机器自动准备 Gemini 服务，可能需要稍等片刻。" : gemini.state.error || "这台机器暂未准备好 Gemini 登录服务。"}</p>}
-            <button type="button" className="codex-login-start" disabled={Boolean(busyId) || Boolean(gemini.busy) || (accountType === "gemini" && !gemini.state?.runtimeAvailable && !gemini.state?.loginAvailable)} onClick={() => accountType === "codex" ? void beginLogin() : void gemini.begin(label)}>{busyId === "login" || gemini.busy === "login" ? <LoaderCircle className="spin" size={16} /> : <ExternalLink size={16} />}{accountType === "codex" ? "生成登录验证链接" : gemini.busy === "login" ? "正在准备 Google 登录…" : "生成 Google 登录链接"}</button>
+            <button type="button" className="codex-login-start" disabled={Boolean(busyId) || Boolean(gemini.busy) || Boolean(claude.busy) || (accountType === "gemini" && !gemini.state?.runtimeAvailable && !gemini.state?.loginAvailable) || (accountType === "claude" && !claude.state?.loginAvailable)} onClick={() => accountType === "codex" ? void beginLogin() : accountType === "claude" ? void claude.begin(label) : void gemini.begin(label)}>{busyId === "login" || gemini.busy === "login" ? <LoaderCircle className="spin" size={16} /> : <ExternalLink size={16} />}{accountType === "codex" ? "生成登录验证链接" : accountType === "claude" ? "生成 Claude 官方登录链接" : gemini.busy === "login" ? "正在准备 Google 登录…" : "生成 Google 登录链接"}</button>
           </>}
           {accountType === "gemini" && <GeminiLoginFlow management={gemini} />}
+          {accountType === "claude" && <ClaudeLoginFlow management={claude} />}
           {accountType === "codex" && login && <div className="codex-login-flow">
             <ol>
               <li className={login.verificationUrl ? "done" : "current"}><span>1</span><div><strong>生成验证信息</strong><small>{login.verificationUrl ? "已准备" : "正在连接登录服务…"}</small></div></li>

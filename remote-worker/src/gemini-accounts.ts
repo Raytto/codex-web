@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { ANTIGRAVITY_VERIFIED_VERSION, runAntigravityCommand, ensureAntigravityInstalled, managedAntigravityExecutable, readAntigravityModels } from "./antigravity-runtime.js";
 import { launchWindowsGeminiTerminal, windowsGeminiTerminalAvailable } from "./gemini-login-terminal.js";
 import type { AgentOptions } from "./protocol.js";
@@ -13,7 +13,8 @@ export type GeminiRuntime = { home: string; executable: string; accountId: strin
 type Entry = Omit<GeminiAccountView, "active" | "authenticated">;
 type Registry = { version: 1; activeAccountId: string | null; accounts: Entry[] };
 type Login = GeminiAccountLoginView & { home: string; child: ChildProcess | null; output: string; selectedGoogle: boolean; codeSubmitted: boolean; checking: boolean; finishing: boolean; timer: ReturnType<typeof setTimeout> };
-type Options = { installRuntime?: () => Promise<string>; root: string; assertSwitchAllowed(): void; executable?: () => string | null; now?: () => Date;
+type Options = {
+  lifecycleLock?: boolean; installRuntime?: () => Promise<string>; root: string; assertSwitchAllowed(): void; executable?: () => string | null; now?: () => Date;
   readModels?: (runtime: GeminiRuntime) => Promise<AgentOptions | null>;
   readUsage?: (runtime: GeminiRuntime, previous?: AntigravityUsage) => Promise<AntigravityUsage>;
   launchLogin?: (runtime: GeminiRuntime) => ChildProcess;
@@ -60,7 +61,7 @@ export class GeminiAccountManager {
   }
 
   private runtime(home: string, accountId: string, executable: string): GeminiRuntime {
-    return { home, accountId, executable, env: geminiProfileEnvironment(home) };
+    return { home, accountId, executable, env: { ...geminiProfileEnvironment(home), ...(this.options.lifecycleLock ? { PPAGENT_NATIVE_LIFECYCLE_HOME: home } : {}) } };
   }
 
   private models(runtime: GeminiRuntime): Promise<AgentOptions | null> {
@@ -290,11 +291,19 @@ export class GeminiAccountManager {
     if (this.usageReads.has(id)) throw new Error("正在读取此账号用量，请查询完成后再删除。");
     const registry = this.readRegistry();
     if (!registry.accounts.some(entry => entry.id === id)) throw new Error("Gemini 账号不存在。");
-    registry.accounts = registry.accounts.filter(entry => entry.id !== id);
-    if (registry.activeAccountId === id) registry.activeAccountId = null;
-    this.writeRegistry(registry);
-    fs.rmSync(this.profile(id), { recursive: true, force: true });
-    this.usageCache.delete(id);
+    let lock: number | undefined;
+    try {
+      if(this.options.lifecycleLock && process.platform==='linux') {
+        lock=fs.openSync(path.join(this.profile(id),'.pp-agent-agy.lock'),fs.constants.O_CREAT|fs.constants.O_RDWR|fs.constants.O_NOFOLLOW,0o600);
+        try {execFileSync('flock',['--exclusive','--nonblock','3'],{stdio:['ignore','ignore','pipe',lock]});}
+        catch {throw new Error('此账号正在归档、恢复或运行，完成后可移除账号。');}
+      }
+      registry.accounts = registry.accounts.filter(entry => entry.id !== id);
+      if (registry.activeAccountId === id) registry.activeAccountId = null;
+      this.writeRegistry(registry);
+      fs.rmSync(this.profile(id), { recursive: true, force: true });
+      this.usageCache.delete(id);
+    } finally {if(lock!==undefined)fs.closeSync(lock);}
     return this.listAccounts();
   }
 

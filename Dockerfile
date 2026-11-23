@@ -35,7 +35,8 @@ RUN mkdir -p /etc/ssl/certs \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends acl age ffmpeg git python3 sqlite3 zip util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && npm --prefix remote-worker ci \
-    && npm run lint && node tests/run-app-tests.mjs && npm run test:worker && npm run test:storage-tools
+    && npm run lint && node tests/run-app-tests.mjs && npm run test:worker && npm run test:storage-tools \
+    && python3 deploy/claude-code/test_boundary.py
 
 FROM compiled AS build
 RUN node scripts/process-manifests.mjs --prune
@@ -62,7 +63,7 @@ RUN mkdir -p /etc/ssl/certs \
     && remote-worker/scripts/build-release-package.sh /app/worker-release "$WORKER_RELEASE_COMMIT"
 
 FROM ${NODE_IMAGE} AS codex-baked
-ARG CODEX_CLI_VERSION=0.167.1
+ARG CODEX_CLI_VERSION=0.171.0
 RUN npm install --global --prefix /opt/codex-baked "@openai/codex@${CODEX_CLI_VERSION}" \
     && /opt/codex-baked/bin/codex --version \
     && npm cache clean --force

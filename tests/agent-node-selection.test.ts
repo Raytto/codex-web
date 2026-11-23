@@ -34,6 +34,11 @@ test("new-node defaults stay available without erasing Google preferences or exi
     assert.ok([HOST_EXECUTOR_ID, remoteExecutor].includes(executorId));
     return { catalog: executorId === HOST_EXECUTOR_ID && hostAuthenticated ? googleCatalog : null };
   });
+  t.mock.method(instance.runner, "claudeAccounts", async (_userId: string, operation: { action: string }, executorId: string) => {
+    assert.equal(operation.action, "catalog");
+    assert.equal(executorId, HOST_EXECUTOR_ID);
+    return { catalog: hostAuthenticated ? { ...googleCatalog, models: [{ ...googleCatalog.models[0], id: "claude:sonnet", engineId: "claude" }] } : null };
+  });
   const runCalls = t.mock.method(instance.runner, "run", async () => { throw new Error("Queue must remain paused"); });
   const owner = request.agent(instance.app);
   const login = await owner.post("/api/auth/login").send({ username: "host", password: "Host-Test-2026!" }).expect(200);
@@ -42,6 +47,10 @@ test("new-node defaults stay available without erasing Google preferences or exi
   assert.equal(hostProject.executor_id, HOST_EXECUTOR_ID);
   const hostQuery = `/api/agent-options?projectId=${hostProject.id}`;
   const remoteQuery = `/api/agent-options?projectId=${remoteProject.id}`;
+  const defaultOptions = await owner.get("/api/agent-options").expect(200);
+  assert.match(defaultOptions.headers["cache-control"], /no-store/);
+  assert.ok(defaultOptions.body.models.some((m: { id: string }) => m.id === googleSelection.model), "server account catalog is included before a project is chosen");
+  assert.ok(defaultOptions.body.models.some((m: { id: string }) => m.id === "claude:sonnet"));
   await owner.get(hostQuery).expect(200);
   await owner.put("/api/agent-selection").set("X-CSRF-Token", csrf).send({ ...googleSelection, executorId: HOST_EXECUTOR_ID }).expect(200);
   const create = (projectId: string) => owner.post("/api/conversations").set("X-CSRF-Token", csrf).send({ projectId, reuseEmpty: false });
@@ -54,6 +63,7 @@ test("new-node defaults stay available without erasing Google preferences or exi
     };
     const remoteOptions = (await owner.get(remoteQuery).expect(200)).body;
     assert.ok(remoteOptions.models.every((model: { id: string }) => !model.id.startsWith("antigravity:")));
+    assert.ok(remoteOptions.models.every((model: { id: string }) => !model.id.startsWith("claude:")), "host accounts must not leak into a remote node catalog");
     assert.deepEqual(remoteOptions.selection, remoteOptions.defaults, "a Google preference cannot select an unavailable model on Windows");
     const remote = (await create(remoteProject.id).expect(201)).body;
     assert.deepEqual(remote.agentSelection, remoteOptions.defaults);
@@ -82,4 +92,7 @@ test("new-node defaults stay available without erasing Google preferences or exi
   assert.deepEqual(instance.db.getAgentSelectionPreference(HOST_ROOT_USER_ID), googleSelection);
   assert.deepEqual(instance.db.getNewConversationAgentSelection(HOST_ROOT_USER_ID), googleSelection);
   assert.equal(runCalls.mock.callCount(), 0);
+  const tenant = request.agent(instance.app);
+  await tenant.post("/api/auth/login").send({ username: "tenant", password: "Tenant-Test-2026!" }).expect(200);
+  assert.ok((await tenant.get("/api/agent-options").expect(200)).body.models.every((m: { id: string }) => !/^(antigravity|claude):/.test(m.id)), "ordinary tenant options never inherit server accounts");
 });

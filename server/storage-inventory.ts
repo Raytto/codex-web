@@ -1,3 +1,4 @@
+import { agyRoot } from './storage-antigravity-paths.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { StorageCatalog, type StorageItem } from './storage-catalog.js';
@@ -5,6 +6,7 @@ import { safeStorageMember, type FileLocator } from './storage-file-lifecycle.js
 import { isPersistedDeliverablePath } from './paths.js';
 import type { StorageKind } from './storage-lifecycle-policy.js';
 import {storageMetadataRows} from './storage-scan.js';
+import {isSqliteBusy} from './sqlite-contention.js';
 
 export type StorageRoots = { dataRoot:string; tenantRoot:string; hostRootCodexHome:string; hostUserId:string; lifecycleRoot?:string };
 const uuid=/^[0-9a-f-]{36}$/i;
@@ -15,6 +17,7 @@ const timestamp=(value:unknown)=>typeof value==='string' && Number.isFinite(Date
  * checked against business records before granting access to a shared root. */
 export function storageRoot(catalog:StorageCatalog,roots:StorageRoots,userId:string,key:string):string {
   if(!uuid.test(userId) || !catalog.db.prepare('SELECT 1 FROM users WHERE id=?').get(userId))throw new Error('storage_owner_unknown');
+  if(key.startsWith('agy:'))return agyRoot(catalog,roots,userId,key.slice(4));
   if(key==='library')return path.join(roots.tenantRoot,userId,'library');
   if(key==='native')return userId===roots.hostUserId?roots.hostRootCodexHome:path.join(roots.tenantRoot,userId,'codex-home');
   if(key==='native-images')return path.join(storageRoot(catalog,roots,userId,'native'),'generated_images');
@@ -50,6 +53,28 @@ export function fileStorageLocator(file:{id:string;kind:string;relative_path:str
     return {root:`deliverable:${file.id}`,path:file.relative_path.slice(prefix.length)};
   }
   return {root:`conversation:${file.conversation_id}`,path:file.relative_path};
+}
+
+/** Business deletion deliberately does not cascade into immutable recovery
+ * records. Reconcile their roots as blocked metadata, never resurrect a file,
+ * grant access from the old catalogue alone, or discard its cloud references.
+ * Materialize metadata before writing so concurrent deletion/observer commits
+ * cannot promote a stale WAL read cursor into a writer. Every I/O still checks
+ * storageRoot again; this inventory is not an authorization cache. */
+export function reconcileStorageRoots(catalog:StorageCatalog,roots:StorageRoots):{checked:number;blocked:number} {
+  const result={checked:0,blocked:0};
+  const unresolved=new Set(catalog.db.prepare("SELECT source_key FROM storage_issues WHERE scope='inventory-root' AND resolved_at IS NULL").all().map(row=>String(row.source_key)));
+  const rows=catalog.db.prepare(`SELECT DISTINCT user_id,CASE WHEN json_valid(locator_json) THEN json_extract(locator_json,'$.root') END AS root
+    FROM storage_items WHERE scope!='backup-material'`).all();
+  for(const row of rows){
+    const user=String(row.user_id),root=String(row.root),key=`${user}:${root}`;result.checked++;
+    try{storageRoot(catalog,roots,user,root);if(unresolved.has(key))catalog.resolveIssue('inventory-root',key);}
+    catch(error){
+      if(isSqliteBusy(error))throw error;
+      catalog.issue('inventory-root',key,user,error instanceof Error?error.message:'storage_root_reconciliation_failed');result.blocked++;
+    }
+  }
+  return result;
 }
 
 /** Migration uses known business upper bounds once. Later sidebar activity,
@@ -118,7 +143,13 @@ export function enrollVoiceFiles(catalog:StorageCatalog):number {
  * start at migration T0; a later scan cannot renew that deadline. */
 export function enrollTree(catalog:StorageCatalog,roots:StorageRoots,input:{userId:string;root:string;kind:StorageKind;
   conversationId?:string;knownUpperBound?:number;maxEntries?:number}):{visited:number;enrolled:number;blocked:number} {
-  const base=storageRoot(catalog,roots,input.userId,input.root),result={visited:0,enrolled:0,blocked:0};
+  const result={visited:0,enrolled:0,blocked:0};let base:string;
+  // A business record can disappear after its inventory page was read.
+  try{base=storageRoot(catalog,roots,input.userId,input.root);}
+  catch(error){
+    if(isSqliteBusy(error))throw error;
+    catalog.issue('tree',`${input.userId}:${input.root}`,input.userId,error instanceof Error?error.message:'storage_tree_root_failed');result.blocked++;return result;
+  }
   if(!fs.existsSync(base))return result;
   let localNavigationBytes=0;
   const walk=(relative:string)=>{

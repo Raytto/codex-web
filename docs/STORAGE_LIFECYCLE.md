@@ -103,3 +103,8 @@ Whole-site backup and object recovery are separate verification scopes. The cata
 For an explicitly reviewed normal-mode service, set `STORAGE_MAINTENANCE_MODE=normal` in its own private host environment only after an independent object restore and key-recovery check. Retain the configured isolation grace plus version, reference, lease and active-process protections. This does not authorize deleting the cloud recovery chain, turning on whole-site backup/compaction or installing another instance's production timers. The public distribution keeps host scheduling opt-in; no private deployment installer or identity manifest is included.
 
 仅启用对象归档与本地回收时，仍须先验证独立对象恢复、密钥保管、目录发布回读和descriptorProof。后台保持既定隔离期及所有保护；不因此开启整站大备份、数据库压缩或删除云端索引。
+
+
+## Managed AGY native units
+
+The optional host lifecycle can inventory only registered local AGY accounts and native IDs established by engine/job bindings. SQLite native units are checked against their supported schema and identity before archive or restore. Account/runtime locks prevent launching or deleting the same profile during lifecycle operations. Active jobs, open files, references, leases, verified cloud presence and the real quarantine duration continue to block unsafe release. Restoring keeps the same account and native conversation identity; missing cold originals cannot silently start an empty conversation. Unmanaged or unsupported records fail closed. This code capability and its synthetic tests do not establish real cloud restoration or natural three-day physical reclamation for a fresh installation.

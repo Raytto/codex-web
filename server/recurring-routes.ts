@@ -36,7 +36,19 @@ export function mountRecurringRoutes(api: Router, db: AppDatabase, select: (user
   }));
   api.get("/recurring-tasks/:id", handle((req, res) => {
     const task = store.get(owner(res), String(req.params.id));
-    return task ? res.json({ task, runs: store.runs(owner(res), task.id) }) : res.status(404).json({ error: "周期任务不存在。" });
+    if (!task) return res.status(404).json({ error: "周期任务不存在。" });
+    // Older clients retain their embedded history; the editor only needs
+    // metadata until the reader explicitly expands the separate history.
+    return res.json(req.query.includeRuns === "false" ? { task } : { task, runs: store.runs(owner(res), task.id) });
+  }));
+  api.get("/recurring-tasks/:id/runs", handle((req, res) => {
+    const user = owner(res), task = store.get(user, String(req.params.id));
+    if (!task) return res.status(404).json({ error: "周期任务不存在。" });
+    const limit = req.query.limit === undefined ? 5 : typeof req.query.limit === "string" && /^\d+$/.test(req.query.limit) ? Number(req.query.limit) : NaN;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error("每页记录数须为 1 至 20。");
+    const before = req.query.before;
+    if (before !== undefined && (typeof before !== "string" || !Number.isFinite(Date.parse(before)) || new Date(before).toISOString() !== before)) throw new Error("记录分页位置无效。");
+    return res.json(store.runPage(user, task.id, limit, before as string | undefined));
   }));
   api.patch("/recurring-tasks/:id", handle((req, res) => {
     const user = owner(res), task = store.get(user, String(req.params.id));

@@ -9,7 +9,7 @@ import { applyCodexProxyEnvironment, selectCodexEgress } from "./codex-egress.js
 import { extractTitleRequestText } from "./title-request.js";
 export { extractTitleRequestText } from "./title-request.js";
 
-import type { AgentEngineId } from "../remote-worker/src/agent-engine.js";
+import type { AgentEngineId } from "./agent-engine.js";
 export { ANTIGRAVITY_TITLE_MODEL, ANTIGRAVITY_TITLE_EFFORT } from "../remote-worker/src/antigravity-title.js";
 
 export const CONVERSATION_TITLE_CODEX_MODEL = "gpt-5.6-luna";

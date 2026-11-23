@@ -15,6 +15,7 @@ import {verifyPortableVersion,verifyPortableLegacy,verifyPortableNative,resetPor
 import {enforceWarmCacheBudget} from './storage-cache.js';
 import {collectNativeRebuildable} from './storage-local-gc.js';
 import {acquireCodexLifecycleLock,assertNoUnmanagedCodexRuntime} from './codex-lifecycle-lock.js';
+import {isSqliteBusy} from './sqlite-contention.js';
 
 export type MaintenanceReceipt={startedAt:number;finishedAt:number;inventory:unknown;legacyImported:number;filesIsolated:number;nativeUnits:number;blockedCount:number;
   eventRowsArchived:number;releasedBytes:number;blocked:Array<{scope:string;id:string;reason:string}>;deadlineReached:boolean;operationsAttempted:number;yieldedToUser:boolean;conservative:boolean};
@@ -123,7 +124,7 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
         if(item.current_version && host.catalog.version(item.user_id,item.current_version).verified_at){host.db.prepare('UPDATE storage_items SET next_attempt_at=? WHERE id=?').run(Date.now()+STORAGE_DAY,item.id);continue;}
         throw new Error('storage_original_missing_archive_mapping_required');
       }
-      await host.files.archive(item.user_id,item.id);result.filesIsolated++;
+      if(JSON.parse(item.locator_json).root.startsWith('agy:'))await host.agy.archiveLog(item);else await host.files.archive(item.user_id,item.id);result.filesIsolated++;
       for(const link of host.db.prepare("SELECT subject_id FROM storage_item_links WHERE item_id=? AND kind='checkpoint'").all(item.id))host.catalog.reference(item.user_id,host.catalog.item(item.user_id,item.id).current_version!,'checkpoint',String(link.subject_id));
       host.writeIndex(item.user_id,JSON.parse(item.locator_json).root);
       host.db.prepare('UPDATE storage_items SET blocked_reason=NULL,failures=0,next_attempt_at=? WHERE id=?').run(Date.now()+STORAGE_DAY,item.id);host.catalog.resolveIssue('archive',item.id);
@@ -172,11 +173,19 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
     catch(e){blocked('native-archive',`${cid}:${threadId}`,user,e);}
   }
    }},
+   {name:'agy-native',run:async()=>{
+    if(!options.conservative)for(const candidate of host.agy.candidates()){
+      if(!attempt())break;
+      try{if(await host.agy.archive(candidate.account,candidate.nativeId))result.nativeUnits++;host.catalog.resolveIssue('agy-archive',`${candidate.account}:${candidate.nativeId}`);}
+      catch(e){blocked('agy-archive',`${candidate.account}:${candidate.nativeId}`,host.roots.hostUserId,e);}
+    }
+   }},
    {name:'native-purge',run:async()=>{
   for(const raw of options.conservative?[]:host.db.prepare(`SELECT * FROM storage_native_units n WHERE state IN ('isolated','evicting') AND isolated_at<=?
     ORDER BY COALESCE((SELECT last_seen_at FROM storage_issues WHERE scope='native-purge' AND source_key=n.id AND resolved_at IS NULL),0),isolated_at LIMIT ?`).all(Date.now()-host.policy.graceMs,max)){
     if(!attempt())break;
     try{
+      if(JSON.parse(String(raw.manifest_json)).format==='pp-agy-native-unit-v1'){result.releasedBytes+=await host.agy.purge(String(raw.id),requireAvailable);host.catalog.resolveIssue('native-purge',String(raw.id));continue;}
       await verifyPortableNative(host,String(raw.id),String(raw.user_id),String(raw.manifest_sha256));
       const m=JSON.parse(String(raw.manifest_json));for(const part of [...m.parts,...m.rollouts])await verifyVersionPresent(host,String(raw.user_id),part.versionId);
       requireAvailable();host.native.purgeHistory(raw as unknown as Parameters<typeof host.native.purgeHistory>[0]);host.catalog.resolveIssue('native-purge',String(raw.id));
@@ -188,7 +197,9 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
     ORDER BY COALESCE((SELECT last_seen_at FROM storage_issues WHERE scope='replica-purge' AND source_key=r.id AND resolved_at IS NULL),0),isolated_at LIMIT ?`).all(Date.now()-host.policy.graceMs,max) as StorageReplica[]){
     if(!attempt())break;
     try{await verifyVersionPresent(host,replica.user_id,replica.version_id);const version=host.catalog.version(replica.user_id,replica.version_id),item=host.catalog.item(replica.user_id,version.item_id);
-      requireAvailable();result.releasedBytes+=(item.kind==='native-history'?host.native.files:host.files).purge(replica);host.catalog.resolveIssue('replica-purge',replica.id);
+      requireAvailable();
+      if(JSON.parse(item.locator_json).root.startsWith('agy:'))result.releasedBytes+=await host.agy.purgeReplica(replica,requireAvailable);
+      else result.releasedBytes+=(item.kind==='native-history'?host.native.files:host.files).purge(replica);host.catalog.resolveIssue('replica-purge',replica.id);
     }catch(e){blocked('replica-purge',replica.id,replica.user_id,e);}
   }
    }},
@@ -210,6 +221,7 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
    {name:'cache',run:async()=>{
   if(!options.conservative && within()){
    const cache=await enforceWarmCacheBudget(host,max-result.operationsAttempted,attempt);host.catalog.audit('__shared__',null,null,'warm_cache_budget',0,cache);
+   for(const issue of cache.blocked){result.blockedCount++;if(result.blocked.length<256)result.blocked.push({scope:'cache',id:issue.itemId,reason:issue.reason});}
   }
    }},
    {name:'cloud-gc',run:async()=>{
@@ -227,8 +239,17 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
   const begin=options.conservative?0:Math.max(0,phases.findIndex(p=>p.name===after));
   for(let offset=0;offset<phases.length&&within();offset++){
    const index=(begin+offset)%phases.length,phase=phases[index],prior=result.operationsAttempted;
-   await phase.run();
-   if(result.operationsAttempted>prior)host.db.prepare("INSERT INTO storage_scan_state VALUES('maintenance-phase',?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at")
+   let failed=false;
+   try{await phase.run();host.catalog.resolveIssue('maintenance-phase',phase.name);}
+   catch(error){
+    // Preserve infrastructure failures as failures. A diagnosable phase-local
+    // fault consumes at most the remaining operation and advances the cursor,
+    // so it cannot permanently monopolise the five-minute maintenance entry.
+    if(isSqliteBusy(error))throw error;
+    blocked('maintenance-phase',phase.name,null,error);failed=true;
+    if(result.operationsAttempted===prior)result.operationsAttempted++;
+   }
+   if(failed || result.operationsAttempted>prior)host.db.prepare("INSERT INTO storage_scan_state VALUES('maintenance-phase',?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at")
     .run(JSON.stringify({next:phases[(index+1)%phases.length].name}),Date.now());
   }
   return result;

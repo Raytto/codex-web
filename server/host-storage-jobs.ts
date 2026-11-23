@@ -29,7 +29,7 @@ export class HostStorageJobs {
 
   run(request: HostStorageRequest): Promise<number | undefined> {
     if (this.stopped) return Promise.reject(new Error("宿主存储服务正在停止，可稍后重试"));
-    const key = JSON.stringify([request.operation, request.userId, request.id, request.threadId??null]);
+    const key = JSON.stringify([request.operation, request.userId, request.id, request.threadId??null,request.engineSessionId??null]);
     const existing = this.entries.get(key);
     if (existing) return existing.promise;
     if (this.entries.size >= (this.options.maxPending ?? 32)) {

@@ -92,3 +92,8 @@ Current continuous voice includes stale-playback suppression, physical connectio
 PP Dot now includes read-only task preview and fresh node-catalog checks. Public defaults follow the target node selection; [optional routing policy](DOT_ROUTING.md) can map task types/difficulty to explicit model/effort pairs. No personal model preference ships.
 
 Current upgrade and verification checklist: [voice, execution ownership and build update](UPGRADE_20261114.md).
+
+
+## 2026-11-23 update / 更新
+
+See [upgrade and verification](UPGRADE_20261123.md) for voice preparation, paginated recurring history, native choice replies and managed AGY archives. [Claude Code](CLAUDE_CODE.md) is a separately configured host-only integration; the base installation requires none of its prerequisites. Keep optional provider, model and account settings empty until explicitly configured.

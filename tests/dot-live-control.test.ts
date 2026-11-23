@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { DotCall } from '../server/dot-live.js';
+import { CONVERSATION_VOICE_INTERRUPTION_INSTRUCTIONS } from '../server/conversation-voice.js';
 import { VoiceTranscripts } from '../server/voice-transcripts.js';
 import { VoiceRecovery } from '../src/voice-recovery.js';
 import { getEncoding } from 'js-tiktoken';
@@ -9,7 +10,7 @@ import { getEncoding } from 'js-tiktoken';
 const calls:any[]=[];test.afterEach(()=>{for(const c of calls.splice(0)){c.ended=true;clearInterval(c.outputTimer);clearInterval(c.inputTimer);clearTimeout(c.textTimer);for(const t of c.delegationTimers)clearTimeout(t);}});
 function fixture() {
   const browser=new EventEmitter(),sent:any[]=[],upstream:any[]=[],records:any[]=[],writes:any[]=[];
-  const scope={playback:()=>{},fragment:()=>true,record:(...v:any[])=>records.push(v),event:()=>{},checkpoint:()=>({}),callTable:'calls'};
+  const scope={playback:()=>{},fragment:()=>true,record:(...v:any[])=>records.push(v),event:()=>{},checkpoint:()=>({}),spokenResult:()=>undefined,callTable:'calls'};
   const gateway={scope:()=>scope,store:{sql:{prepare:()=>({run:(...v:any[])=>writes.push(v)})}},allCalls:new Set(),limits:{maxDurationMs:1200000}};
   const call=new DotCall(gateway as any,{} as any,browser as any),c=call as any;calls.push(c);
   let closed=false,startCount=0;
@@ -20,6 +21,25 @@ function fixture() {
   call.start=async()=>{assert.ok(closed,'old transport must be closed before replacement');startCount++;Object.assign(c,{callId:'new',upstreamGeneration:2});c.event({type:'session.started'});};
   return {call,c,sent,records,writes,upstream,ws,startCount:()=>startCount,receive:(m:any)=>browser.emit('message',JSON.stringify(m)),event:(e:any)=>c.event(e),finish:()=>c.event({type:'session.closed',usage:{}})};
 }
+
+test('prepared dialogue instructions stay on ordinary interruptions without replacing Dot or stop behavior',()=>{
+ const ordinary=fixture(),dot=fixture(),stopped=fixture();
+ ordinary.c.scope.dot=false;dot.c.scope.dot=true;stopped.c.scope.dot=false;
+ for(const f of [ordinary,dot])f.receive({type:'interrupt',recoveryId:1,reason:'interruption'});
+ stopped.receive({type:'interrupt',recoveryId:1,reason:'stop_audio'});
+ const instruction=(f:ReturnType<typeof fixture>)=>f.upstream.find(e=>e.type==='session.instructions.append').content;
+ assert.equal(instruction(ordinary),CONVERSATION_VOICE_INTERRUPTION_INSTRUCTIONS);
+ assert.ok(getEncoding('o200k_base').encode(instruction(ordinary)).length<=480);
+ assert.doesNotMatch(instruction(dot),/prepared documents/);
+ assert.match(instruction(dot),/application receipt/);
+ assert.match(instruction(stopped),/Listen for a new request/);
+ assert.doesNotMatch(instruction(stopped),/prepared question/);
+ for(const f of [ordinary,dot,stopped]){
+  assert.equal(f.upstream.filter(e=>e.type==='session.output_audio.fixture.play').length,1);
+  assert.equal(f.c.suppressed,true);assert.equal(f.c.inputHeld,true);
+  assert.equal(f.startCount(),0,'instruction selection must not replace the physical call');
+ }
+});
 
 test('stop fences the stream immediately, but only new credible speech opens the verified boundary',()=>{
   const f=fixture();f.receive({type:'interrupt',recoveryId:1,reason:'stop_audio'});
@@ -111,7 +131,7 @@ test('events from a physically replaced socket and old async callback are ignore
   f.receive({type:'resync',recoveryId:1,reason:'transport_lost'});f.finish();await new Promise(r=>setImmediate(r));f.receive({type:'resume_audio',recoveryId:1});
   resolve({mode:'accepted',message:'old result'});await new Promise(r=>setImmediate(r));
   const n=f.sent.length;f.c.event({type:'session.output_audio.delta',delta:'old physical PCM'},1);f.c.event({type:'session.input_transcript.delta',delta:'old physical caption'},1);f.c.event({type:'session.closed'},1);
-  assert.equal(f.sent.length,n);assert.equal(f.sent.filter(e=>e.type==='execution').length,0);assert.equal(f.c.callId,'new');
+  assert.equal(f.sent.length,n);assert.ok(f.sent.filter(e=>e.type==='execution').every(e=>!String(e.message).includes('old result')));assert.equal(f.c.callId,'new');
 });
 test('recovery input is paced in real time and long waiting silence does not overflow the saved utterance',()=>{
  const sent:any[]=[],c=new VoiceRecovery(e=>sent.push(e),()=>{});c.bind('old',0);c.activity(true,0,0);c.capture({seq:1,at:0,audio:'first'},0);c.invalidate(1,'transport_lost',.1,0);
@@ -201,4 +221,204 @@ test('long multilingual background context fits the Live append budget and retai
  f.c.tick();const sent=f.upstream.filter(e=>e.type==='session.thinking.append');assert.equal(sent.length,1);
  assert.ok(getEncoding('o200k_base').encode(sent[0].content).length<=480);
  assert.match(sent[0].content,/message_assistant/);assert.match(sent[0].content,/owned-result/);
+});
+
+test('verified voice result speaks once for its original delegation after a duplicate, with all quiet guards intact',async()=>{
+ const f=fixture();f.c.gateway.store.db={getSession:()=>({})};f.c.scope.reconcile=()=>{};
+ f.c.scope.delegate=async(id:string)=>({mode:id==='original'?'queued_next_turn':'no_new_input'});
+ f.event({type:'session.delegation.created',delegation:{id:'original'}});
+ f.event({type:'session.delegation.created',delegation:{id:'duplicate'}});
+ await new Promise(r=>setTimeout(r,1450));
+ assert.deepEqual(f.upstream.filter(e=>['session.thinking.append','session.commentary.append'].includes(e.type)).map(e=>[e.type,e.delegation_id]),[['session.commentary.append','original'],['session.thinking.append','duplicate']]);
+ f.upstream.length=0;
+ f.c.scope.events=(after:number)=>after<1?[{seq:1,kind:'message_assistant',source_id:'result',content:JSON.stringify({historical:false,content:'verified'})}]:[];
+ f.c.scope.spokenResult=(id:string)=>id==='result'?{delegationId:'original',content:'ORCHID-73 '+('已核实的文件结果。'.repeat(400))}:undefined;
+ for(const flag of ['speechActive','inputHeld','localBlocked','waitForSpeech','retiring','rotating']){
+  f.c[flag]=true;f.c.tick();assert.equal(f.c.lastSeq,0,flag);assert.equal(f.upstream.length,0);f.c[flag]=false;
+ }
+ f.c.queuedDelegations.add('pending-correction');f.c.tick();assert.equal(f.c.lastSeq,0,'resolve a new delegation before deciding whether an older result is current');f.c.queuedDelegations.clear();
+ f.c.speechEndSeq=20;f.c.lastForwardedSeq=10;f.c.tick();assert.equal(f.c.lastSeq,0);
+ f.c.lastForwardedSeq=20;
+ for(const key of ['speechChangedAt','latestInputAt','latestOutputAt']){f.c[key]=Date.now();f.c.tick();assert.equal(f.c.lastSeq,0,key);f.c[key]=0;}
+ f.c.tick();f.c.tick();
+ const spoken=f.upstream.filter(e=>e.type==='session.commentary.append');assert.equal(spoken.length,1);assert.equal(spoken[0].delegation_id,'original');
+ assert.match(spoken[0].content,/ORCHID-73/);assert.ok(getEncoding('o200k_base').encode(spoken[0].content).length<=480);
+ assert.equal(f.upstream.filter(e=>e.type==='session.thinking.append').length,0);
+});
+test('a rejected prepared-context lookup returns a direct reply cue rather than a false work receipt',async()=>{
+ const f=fixture();f.c.scope.delegate=async()=>({mode:'prepared_context',message:'已准备本会话接续资料，可直接回顾。'});
+ f.event({type:'session.delegation.created',delegation:{id:'recall'}});
+ await new Promise(r=>setTimeout(r,1450));
+ const reply=f.upstream.find(e=>e.type==='session.commentary.append');assert.equal(reply?.delegation_id,'recall');
+ assert.match(reply.content,/No backend request was sent/);assert.doesNotMatch(reply.content,/still pending/);
+ assert.equal(f.sent.find(e=>e.type==='execution'&&e.mode==='prepared_context')?.message,'已准备本会话接续资料，可直接回顾。');
+});
+test('caller no-work rejection continues direct dialogue without a false queue receipt and stays quiet when muted',async()=>{
+ const open=fixture(),muted=fixture();muted.c.muted=true;
+ for(const f of [open,muted]){f.c.scope.delegate=async()=>({mode:'conversation_only',message:'当前要求不创建后台工作，继续直接对话；已有任务不受影响。'});f.event({type:'session.delegation.created',delegation:{id:'conversation-only'}});}
+ await new Promise(r=>setTimeout(r,1450));
+ const reply=open.upstream.find(e=>e.type==='session.commentary.append');assert.equal(reply?.delegation_id,'conversation-only');assert.match(reply.content,/No backend request was sent/);assert.match(reply.content,/Existing accepted work is unaffected/);assert.doesNotMatch(reply.content,/Application receipt only/);assert.ok(getEncoding('o200k_base').encode(reply.content).length<=480);
+ assert.ok(open.sent.some(e=>e.type==='execution'&&e.mode==='conversation_only'));assert.equal(muted.upstream.filter(e=>e.type==='session.commentary.append').length,0);assert.ok(muted.upstream.some(e=>e.type==='session.thinking.append'));
+});
+test('results from a previous physical session use general context, while progress and legacy data stay quiet',()=>{
+ const f=fixture();f.c.gateway.store.db={getSession:()=>({})};f.c.scope.reconcile=()=>{};
+ f.c.delegationGenerations.set('old-request',0);f.c.delegation='unrelated-latest';
+ const events=[{seq:1,kind:'message_assistant',source_id:'result',content:JSON.stringify({historical:false})},{seq:2,kind:'message_assistant',source_id:'stale',content:JSON.stringify({historical:true})},{seq:3,kind:'job_state',source_id:'progress',content:JSON.stringify({historical:false,status:'running'})},{seq:4,kind:'message_assistant',source_id:'legacy',content:'unverified legacy data'}];
+ f.c.scope.events=(after:number)=>events.filter(e=>e.seq>after);
+ f.c.scope.spokenResult=(id:string)=>id==='result'?{delegationId:'old-request',content:'Verified current result'}:undefined;
+ f.c.tick();f.c.tick();
+ const spoken=f.upstream.filter(e=>e.type==='session.commentary.append');assert.equal(spoken.length,1);assert.equal(spoken[0].delegation_id,null);
+ const quiet=f.upstream.filter(e=>e.type==='session.thinking.append');assert.equal(quiet.length,2);assert.ok(quiet.every(e=>e.delegation_id===null));
+});
+
+test('pending backend work does not time out the silent caller before returning its result',()=>{
+ const f=fixture();f.c.lastInput=Date.now()-130000;f.c.scope.hasPendingVoiceWork=()=>true;let closed='';f.call.close=async r=>{closed=r;};
+ f.c.scope.reconcile=()=>{};f.c.scope.events=()=>[];f.c.gateway.store.db={getSession:()=>true};f.c.tick();assert.equal(closed,'');
+ f.c.scope.hasPendingVoiceWork=()=>false;f.c.tick();assert.equal(closed,'idle_timeout');
+});
+
+test('a technical playback delay permits continuation without pretending the caller requested silence',()=>{
+ const f=fixture();f.receive({type:'interrupt',recoveryId:1,reason:'output_age'});
+ const instruction=f.upstream.find(e=>e.type==='session.instructions.append').content;
+ assert.match(instruction,/not a request from the caller to stop/);assert.match(instruction,/resume the unfinished thought/);
+ assert.equal(f.c.waitForSpeech,false);const fence=f.c.fence;
+ f.event({type:'session.output_audio.fixture.played',client_event_id:fence.fixtureId});
+ f.event({type:'session.output_audio.delta',delta:Buffer.concat([fence.marker,Buffer.from('continuation')]).toString('base64')});
+ assert.equal(f.sent.filter(e=>e.type==='playback_ready').length,1);assert.ok(f.sent.some(e=>e.type==='audio'));
+});
+
+function openProvisional(f:ReturnType<typeof fixture>){
+ const active=f.c.speechActive;f.c.speechActive=true;f.c.speechEndSeq=0;f.c.lastForwardedSeq=0;
+ f.receive({type:'barge_candidate',callId:'old',recoveryId:0});f.receive({type:'interrupt',recoveryId:1,reason:'speech_candidate'});
+ const fence=f.c.fence;f.event({type:'session.output_audio.fixture.played',client_event_id:fence.fixtureId});
+ f.event({type:'session.output_audio.delta',delta:fence.marker.toString('base64')});
+ f.c.speechActive=active;
+}
+test('the final captured frame starts recovery immediately without a later output poll or an input burst',()=>{
+ const f=fixture();f.receive({type:'speech',callId:'old',active:true});
+ f.receive({type:'audio',callId:'old',recoveryId:0,captureSeq:0,audio:'AAAAAA=='});
+ f.receive({type:'barge_candidate',callId:'old',recoveryId:0});f.receive({type:'interrupt',recoveryId:1,reason:'speech_candidate'});
+ for(const seq of [1,2])f.receive({type:'audio',callId:'old',recoveryId:1,captureSeq:seq,audio:'AAAAAA=='});
+ const first=f.c.fence;
+ f.event({type:'session.output_audio.fixture.played',client_event_id:first.fixtureId});
+ f.event({type:'session.output_audio.delta',delta:first.marker.toString('base64')});
+ f.receive({type:'speech',callId:'old',active:false,endCaptureSeq:2});
+ assert.equal(f.c.fence,first);f.c.drainInput();assert.equal(f.c.fence,first);
+ assert.equal(f.upstream.filter(e=>e.type==='session.input_audio.append').length,2);
+ f.c.drainInput();assert.notEqual(f.c.fence,first,'the completed watermark advances the gate immediately');
+ assert.equal(f.upstream.filter(e=>e.type==='session.input_audio.append').length,3);
+ assert.equal(f.upstream.filter(e=>e.type==='session.commentary.append').length,0);
+ assert.equal(f.sent.filter(e=>e.type==='playback_ready').length,0);
+});
+for(const last of ['marker','played','speech-end'])test(`provisional recovery advances when ${last} is the final confirmed prerequisite`,()=>{
+ const f=fixture();f.receive({type:'speech',callId:'old',active:true});
+ f.receive({type:'audio',callId:'old',recoveryId:0,captureSeq:0,audio:'AAAAAA=='});
+ f.receive({type:'barge_candidate',callId:'old',recoveryId:0});f.receive({type:'interrupt',recoveryId:1,reason:'speech_candidate'});
+ const first=f.c.fence,events={marker:()=>f.event({type:'session.output_audio.delta',delta:Buffer.concat([first.marker,Buffer.from('withheld-old-audio')]).toString('base64')}),played:()=>f.event({type:'session.output_audio.fixture.played',client_event_id:first.fixtureId}),'speech-end':()=>f.receive({type:'speech',callId:'old',active:false,endCaptureSeq:0})};
+ for(const key of ['marker','played','speech-end'].filter(k=>k!==last)){events[key as keyof typeof events]();assert.equal(f.c.fence,first);}
+ events[last as keyof typeof events]();assert.notEqual(f.c.fence,first);
+ assert.equal(f.upstream.filter(e=>e.type==='session.output_audio.fixture.play').length,2);
+ assert.equal(f.upstream.filter(e=>e.type==='session.instructions.append').length,1);
+ assert.equal(f.upstream.filter(e=>e.type==='session.commentary.append').length,0);
+ assert.equal(f.sent.filter(e=>e.type==='audio'||e.type==='playback_ready').length,0);
+});
+test('an absent caller-end watermark cannot resume a provisional interruption',()=>{
+ const f=fixture();f.receive({type:'barge_candidate',callId:'old',recoveryId:0});f.receive({type:'interrupt',recoveryId:1,reason:'speech_candidate'});
+ const first=f.c.fence;f.event({type:'session.output_audio.fixture.played',client_event_id:first.fixtureId});f.event({type:'session.output_audio.delta',delta:first.marker.toString('base64')});
+ f.c.continueOutput();assert.equal(f.c.fence,first);assert.equal(f.upstream.filter(e=>e.type==='session.commentary.append').length,0);
+});
+test('a transcribed acknowledgment remains an acknowledgment after delayed transport and processing',()=>{
+ const f=fixture();openProvisional(f);f.c.bargeInputText='Mm';f.c.bargeStartedAt=Date.now()-5000;f.c.continueOutput();
+ assert.equal(f.c.bargeMode,'ack');const last=f.c.fence;
+ f.event({type:'session.output_audio.fixture.played',client_event_id:last.fixtureId});f.event({type:'session.output_audio.delta',delta:last.marker.toString('base64')});
+ const cue=f.upstream.find(e=>e.type==='session.commentary.append').content;
+ assert.match(cue,/Continue YOUR unfinished sentence/);assert.match(cue,/do not mirror the acknowledgment/);
+ assert.equal(f.upstream.filter(e=>e.type==='session.commentary.append').length,1);
+});
+test('provisional interruption holds all output through input drain and then opens a new verified boundary',()=>{
+ const f=fixture();f.c.speechActive=true;openProvisional(f);
+ f.event({type:'session.input_transcript.delta',delta:'Please say green'});
+ assert.equal(f.sent.filter(e=>e.type==='playback_ready').length,0);
+ f.event({type:'session.output_audio.delta',delta:Buffer.from('old late words').toString('base64')});assert.equal(f.sent.filter(e=>e.type==='audio').length,0);
+ f.c.speechActive=false;f.c.speechEndSeq=10;f.c.lastForwardedSeq=9;f.c.continueOutput();assert.equal(f.sent.filter(e=>e.type==='playback_ready').length,0);
+ f.c.lastForwardedSeq=10;f.c.continueOutput();const fresh=f.c.fence;assert.ok(fresh);
+ assert.equal(f.upstream.filter(e=>e.type==='session.instructions.append').length,1,'do not ask for a new answer before interrupting inference with its fixture');
+ assert.equal(f.upstream.filter(e=>e.type==='session.commentary.append').length,0);
+ f.event({type:'session.output_audio.delta',delta:fresh.marker.toString('base64')});
+ assert.equal(f.upstream.filter(e=>e.type==='session.commentary.append').length,0,'the marker alone does not prove mixer drain');
+ f.event({type:'session.output_audio.fixture.played',client_event_id:fresh.fixtureId});
+ assert.equal(f.sent.filter(e=>e.type==='playback_ready').length,1);f.c.continueOutput();f.c.continueOutput();
+ const resumed=f.upstream.filter(e=>e.type==='session.commentary.append');assert.equal(resumed.length,1);assert.match(resumed[0].content,/latest complete microphone intent/);
+ assert.equal(f.c.recoveryId,1);assert.equal(f.startCount(),0);
+});
+test('physical session binding drops stale continuation anchors',()=>{
+ const f=fixture();f.c.assistantTail='OLD_PHYSICAL_REPLY';f.c.bargeResumeAnchor='OLD_PHYSICAL_REPLY';f.c.bargeReplyEpoch=5;
+ f.event({type:'session.started'});assert.equal(f.c.assistantTail,'');assert.equal(f.c.bargeResumeAnchor,'');assert.equal(f.c.bargeReplyEpoch,-1);
+});
+test('the verified recovery cue does not recur when output audio starts',()=>{
+ const f=fixture();openProvisional(f);f.c.continueOutput();const gate=f.c.fence;
+ f.event({type:'session.output_audio.fixture.played',client_event_id:gate.fixtureId});f.event({type:'session.output_audio.delta',delta:gate.marker.toString('base64')});
+ assert.equal(f.upstream.filter(e=>e.type==='session.commentary.append').length,1);
+ f.event({type:'session.output_audio.delta',delta:Buffer.alloc(4800,80).toString('base64')});
+ f.c.continueOutput();assert.equal(f.upstream.filter(e=>e.type==='session.commentary.append').length,1);
+});
+test('a reply caption cannot open playback or cause another control while its PCM is still pending',()=>{
+ const f=fixture();openProvisional(f);f.c.continueOutput();const gate=f.c.fence;
+ f.event({type:'session.output_transcript.delta',delta:'withheld'});
+ assert.equal(f.sent.filter(e=>e.type==='playback_ready').length,0,'a caption cannot bypass the media boundary');
+ f.event({type:'session.output_audio.fixture.played',client_event_id:gate.fixtureId});f.event({type:'session.output_audio.delta',delta:gate.marker.toString('base64')});
+ assert.equal(f.upstream.filter(e=>e.type==='session.commentary.append').length,1);
+ f.event({type:'session.output_transcript.delta',delta:'I'});
+ for(let i=0;i<20;i++)f.c.continueOutput();
+ assert.equal(f.upstream.filter(e=>e.type==='session.commentary.append').length,1,'do not cut the first word with another cue before its audio arrives');
+ f.event({type:'session.output_transcript.delta',delta:' choose the color green.'});f.event({type:'session.output_audio.delta',delta:Buffer.alloc(4800,80).toString('base64')});
+ assert.equal(f.sent.filter(e=>e.type==='audio').length,1);assert.equal(f.startCount(),0);
+});
+test('a replacement request does not inherit the old answer or an unconditional silence instruction',()=>{
+ const f=fixture();f.c.speechActive=true;openProvisional(f);f.c.bargeResumeAnchor='OBSOLETE_STORY';
+ f.event({type:'session.input_transcript.delta',delta:'Stop the old story and answer my new question.'});
+ f.c.speechActive=false;f.c.continueOutput();
+ const gate=f.c.fence;f.event({type:'session.output_audio.fixture.played',client_event_id:gate.fixtureId});f.event({type:'session.output_audio.delta',delta:gate.marker.toString('base64')});
+ const update=f.upstream.find(e=>e.type==='session.commentary.append').content;
+ assert.match(update,/fulfill the new request/);assert.match(update,/silence without a replacement request/);assert.doesNotMatch(update,/OBSOLETE_STORY|explicit request to stop means remain quiet/i);
+ assert.equal(f.c.waitForSpeech,false);assert.equal(f.startCount(),0);
+});
+test('new caller speech during the final fixture cannot trigger the prior-turn reply cue',()=>{
+ const f=fixture();openProvisional(f);f.c.continueOutput();const gate=f.c.fence;
+ f.receive({type:'speech',callId:'old',active:true});f.receive({type:'speech',callId:'old',active:false});
+ f.event({type:'session.output_audio.fixture.played',client_event_id:gate.fixtureId});f.event({type:'session.output_audio.delta',delta:gate.marker.toString('base64')});
+ assert.equal(f.upstream.filter(e=>e.type==='session.commentary.append').length,0);assert.equal(f.startCount(),0);
+});
+test('explicit microphone mute cancels a pending automatic continuation',()=>{
+ const f=fixture();openProvisional(f);f.receive({type:'mute',muted:true});f.receive({type:'mute',muted:false});
+ f.c.continueOutput();assert.equal(f.c.waitForSpeech,true);assert.equal(f.upstream.filter(e=>e.type==='session.commentary.append').length,0);
+});
+
+test('interruption recovery context stays under the Live append budget even with multilingual anchors',()=>{
+ const f=fixture();f.c.speechActive=true;openProvisional(f);f.c.bargeResumeAnchor='𠮷😀'.repeat(120);
+ f.c.speechActive=false;f.c.continueOutput();const gate=f.c.fence;
+ f.event({type:'session.output_audio.fixture.played',client_event_id:gate.fixtureId});f.event({type:'session.output_audio.delta',delta:gate.marker.toString('base64')});
+ const content=f.upstream.find(e=>e.type==='session.commentary.append').content;
+ assert.ok(getEncoding('o200k_base').encode(content).length<=480);
+});
+
+test('a technical interruption cannot take the floor from a caller who explicitly has more to say',()=>{
+ const f=fixture();f.c.callerFloor.holding=true;f.receive({type:'interrupt',recoveryId:1,reason:'capture_delay'});
+ const content=f.upstream.find(e=>e.type==='session.instructions.append').content;assert.match(content,/retains the floor/);assert.match(content,/no question or substantive answer until handover/);
+ assert.ok(getEncoding('o200k_base').encode(content).length<=480);
+});
+
+test('caller handover cannot truncate an answer already started before late input captions settle',()=>{
+ const f=fixture();f.c.callerFloor.observe("I haven't finished. Please listen until I finish.");
+ f.c.callerFloor.observe('I have finished. Please ask me one question.');
+ Object.assign(f.c,{speechActive:false,speechEndSeq:10,lastForwardedSeq:9,latestInputAt:Date.now()-1000});
+ f.event({type:'session.output_transcript.delta',delta:'那如果要你举一个'});
+ f.event({type:'session.output_audio.delta',delta:Buffer.alloc(4800,20).toString('base64')});
+ f.c.continueOutput();assert.equal(f.c.callerFloor.holding,true,'captured input must finish draining first');
+ f.c.lastForwardedSeq=10;f.c.continueOutput();f.c.continueOutput();
+ assert.equal(f.c.callerFloor.holding,false);assert.equal(f.sent.filter(e=>e.type==='caller_floor'&&e.holding===false).length,1);
+ assert.equal(f.upstream.length,0,'a conditional hold has expired; do not inject a new model control into its live answer');
+ f.event({type:'session.output_transcript.delta',delta:'具体的时刻，会是哪一刻？'});
+ f.event({type:'session.output_audio.delta',delta:Buffer.alloc(4800,30).toString('base64')});
+ assert.equal(f.sent.filter(e=>e.type==='audio').length,2);assert.equal(f.c.suppressed,false);assert.equal(f.startCount(),0);
 });

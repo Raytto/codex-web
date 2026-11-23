@@ -16,7 +16,7 @@ for(const file of ['audio','playback'])test(`${file} render code negotiates the 
     await verifyVoiceWorklet(channel.port1 as unknown as MessagePort,500);
   }finally{channel.port1.close();channel.port2.close();}
 });
-for(const version of [undefined,1,'2',3])test(`mismatched cached worklet ${version} is rejected`,async()=>{
+for(const version of [undefined,1,2,'3',4])test(`mismatched cached worklet ${version} is rejected`,async()=>{
   const {port1,port2}=new MessageChannel();
   try{
     port2.on('message',()=>port2.postMessage({type:'voice_protocol',version}));

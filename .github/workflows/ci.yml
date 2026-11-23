@@ -45,4 +45,6 @@ jobs:
           PYTHON
       - name: Run storage tool tests with Linux maintenance permissions
         run: sudo env "PATH=$PATH" npm run test:storage-tools
+      - name: Check optional Claude policy and proxy selection
+        run: sudo python3 -m unittest discover -s deploy/claude-code -p test_boundary.py -k PolicyTests
       - run: cp .env.example .env && docker compose config --quiet

@@ -30,8 +30,12 @@ export function nativeUnitSuccessor(catalog:StorageCatalog,userId:string,unitId:
     ON newer.user_id=older.user_id AND newer.rowid>older.rowid
     WHERE older.id=? AND older.user_id=? AND older.state='restored'
       AND newer.state IN ('verified','isolating','isolated','evicting','cold','restoring','restored')
-      AND EXISTS(SELECT 1 FROM json_each(older.manifest_json,'$.lineage.threads') a
+      AND (EXISTS(SELECT 1 FROM json_each(older.manifest_json,'$.lineage.threads') a
         JOIN json_each(newer.manifest_json,'$.lineage.threads') b ON json_extract(a.value,'$.id')=json_extract(b.value,'$.id'))
+       OR (json_extract(older.manifest_json,'$.format')='pp-agy-native-unit-v1'
+        AND json_extract(newer.manifest_json,'$.format')='pp-agy-native-unit-v1'
+        AND json_extract(newer.manifest_json,'$.accountId')=json_extract(older.manifest_json,'$.accountId')
+        AND EXISTS(SELECT 1 FROM json_each(older.manifest_json,'$.nativeIds') a JOIN json_each(newer.manifest_json,'$.nativeIds') b ON a.value=b.value)))
     ORDER BY newer.rowid DESC LIMIT 1`).get(unitId,userId);
   return row?String(row.id):null;
 }

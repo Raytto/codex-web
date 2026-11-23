@@ -1,3 +1,4 @@
+import type { ClaudeAccountRequest, ClaudeAccountResult } from './claude-account-types.js';
 import type { GeminiAccountRequest, GeminiAccountResult } from "../remote-worker/src/gemini-account-types.js";
 import type { TaskMemoryErrorCode, TaskMemoryScopeResult, TenantMemoryTarget } from "./task-memory.js";
 import type { ResetConsumption } from "../remote-worker/src/codex-reset-consumer.js";
@@ -43,7 +44,9 @@ export type HostProjectFsResult = {
 };
 
 export type HostRootClientMessage =
+  | { type: "voice_project_context"; requestId: string; userId: string; conversationId: string; projectId: string }
   | { type: "workflow_verify"; requestId: string; userId: string; evidence: unknown }
+  | ({ type: "claude_accounts"; requestId: string; userId: string } & ClaudeAccountRequest)
   | ({ type: "gemini_accounts"; requestId: string; userId: string } & GeminiAccountRequest)
   | { type: "memory_scope_attach"; requestId: string; target: TenantMemoryTarget }
   | { type: "memory_scope_finish"; requestId: string; userId: string; token: string }
@@ -55,7 +58,7 @@ export type HostRootClientMessage =
   | { type: "delete_conversation_records"; requestId: string; userId: string; conversationId: string }
   | { type: "delete_thread"; requestId: string; userId: string; threadId: string }
   | { type: "thread_rollout_size"; requestId: string; userId: string; threadId: string }
-  | { type: "restore_cold_conversation"; requestId: string; userId: string; conversationId: string; threadId?:string }
+  | { type: "restore_cold_conversation"; requestId: string; userId: string; conversationId: string; threadId?:string; engineSessionId?:string }
   | { type: "restore_storage_file"; requestId: string; userId: string; fileId: string }
   | { type: "restore_storage_native"; requestId: string; userId: string; unitId: string }
   | { type: "restore_storage_item"; requestId: string; userId: string; itemId: string }
@@ -77,7 +80,9 @@ export type HostRootClientMessage =
   | { type: "codex_account_delete"; requestId: string; userId: string; accountId: string };
 
 export type HostRootServerMessage =
+  | { type: "voice_project_context_result"; requestId: string; result: import('./voice-project-context.js').VoiceProjectContext }
   | { type: "workflow_verify_result"; requestId: string; verified: true }
+  | ({ type: "claude_accounts_result"; requestId: string } & ClaudeAccountResult)
   | ({ type: "gemini_accounts_result"; requestId: string } & GeminiAccountResult)
   | { type: "memory_scope_ready"; requestId: string }
   | { type: "memory_scope_result"; requestId: string; result: TaskMemoryScopeResult }
@@ -108,6 +113,7 @@ export type HostRootExecutionRequest = HostRootRunRequest & {
   knowledgeRoot: string;
   codexHome: string;
   threadInstructions: string;
+  claudeRuntime?: import("./claude-runtime.js").ClaudeRuntime;
   antigravityRuntime?: import("../remote-worker/src/gemini-accounts.js").GeminiRuntime;
   imagePaths: string[];
 };

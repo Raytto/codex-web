@@ -1,3 +1,4 @@
+import { choiceMetadata } from "./conversation-choices.js";
 import { WORKFLOW_TOOL_NAME, WORKFLOW_TOOL_SPEC, callWorkflowTool } from "./workflow-tool.js";
 import { NODE_TRANSFER_TOOL_NAME, NODE_TRANSFER_TOOL_SPEC, callNodeTransferTool } from "./node-transfer-tool.js";
 import { normalizeResetCredits } from "./codex-reset-credits.js";
@@ -848,7 +849,7 @@ export function summarizeCodexItem(item: JsonObject, completed: boolean): unknow
   if (item.type === "fileChange") return { kind: "file", label: "已更新文件", files: (Array.isArray(item.changes) ? item.changes as JsonObject[] : []).map((change) => String(change.path ?? "")).filter(Boolean) };
   if (item.type === "webSearch") return { kind: "search", label: "正在搜索资料" };
   if (item.type === "mcpToolCall") return { kind: "tool", label: `正在使用 ${String(item.server ?? "工具")}`, detail: String(item.tool ?? "") };
-  if (item.type === "agentMessage" && completed) { const detail = String(item.text ?? "").trim(); return detail ? { kind: "update", label: "阶段反馈", detail } : null; }
+  if (item.type === "agentMessage" && completed) { const detail = String(item.text ?? "").trim(); return detail ? { kind: "update", label: "阶段反馈", detail, ...choiceMetadata(item) } : null; }
   return null;
 }
 function summarizeSubagentItem(item: JsonObject): { kind: "agent"; label: string; agents: Array<{ id: string; path?: string; status: "pending" | "running" | "completed" | "failed" | "interrupted"; summary?: string }> } | null {

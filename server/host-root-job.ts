@@ -1,5 +1,6 @@
 import { loadInstancePaths } from './instance-config.js';
 import { publicInstanceEnvironment } from './instance-environment.js';
+import { startClaudeTurn } from './claude-client.js';
 import { ensureAntigravityMcpConfig } from "../remote-worker/src/antigravity-runtime.js";
 import { startAntigravityTurn } from "../remote-worker/src/antigravity-client.js";
 import fs from "node:fs";
@@ -63,7 +64,7 @@ input.on("line", (line) => {
         fs.mkdirSync(directory, { recursive: true });
       }
       const sharedPolicy = sharedCodexAuthPolicyFromEnv();
-      if (sharedPolicy && !message.request.antigravityRuntime) {
+      if (sharedPolicy && !message.request.antigravityRuntime && !message.request.claudeRuntime) {
         sharedAuthLease = await acquireSharedCodexAuth({
           sourceFile: sharedPolicy.sourceFile,
           lockFile: sharedPolicy.lockFile,
@@ -106,7 +107,15 @@ input.on("line", (line) => {
       };
       const gemini = message.request.antigravityRuntime;
       if (gemini) ensureAntigravityMcpConfig(gemini.home, fileURLToPath(new URL("./antigravity-platform-mcp.js", import.meta.url)));
-      activeExecution = gemini ? startAntigravityTurn({
+      const claude = message.request.claudeRuntime;
+      activeExecution = claude ? startClaudeTurn({
+        runtime:claude,cwd:message.request.knowledgeRoot,
+        writable:[message.request.workspace],
+        env:{...shellEnvironment,PPAGENT_AUTOMATION_RECEIPT_DIR:message.request.automation?.receiptDirectory??''},
+        threadId:message.request.agentSessionId??null,model:message.request.selection.model,
+        reasoningEffort:message.request.selection.reasoningEffort,prompt:message.request.effectivePrompt,imagePaths:message.request.imagePaths,
+        instructions:(message.request.threadInstructions??'').replace('宿主 root 管理线程','Claude Code 项目隔离线程').replace('当前 CODEX_HOME/skills/<skill-name>/',claude.home+'/.claude/skills/<skill-name>/') + (fs.existsSync(path.join(message.request.knowledgeRoot,'AGENTS.md')) ? '\n<project_instructions source="AGENTS.md">\n'+fs.readFileSync(path.join(message.request.knowledgeRoot,'AGENTS.md'),'utf8').slice(0,100000)+'\n</project_instructions>' : ''),outputSchema:message.request.outputSchema,
+      },callbacks) : gemini ? startAntigravityTurn({
         executablePath: gemini.executable, cwd: message.request.knowledgeRoot,
         env: {...gemini.env,CODEX_WEB_AUTOMATION_JOB_ID:message.request.jobId}, threadId: message.request.agentSessionId ?? null,
         threadInstructions: message.request.threadInstructions,

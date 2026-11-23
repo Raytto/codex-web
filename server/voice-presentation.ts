@@ -3,8 +3,9 @@ import {VoiceTranscripts} from './voice-transcripts.js';
 
 function metadata(text:string):Record<string,any>{try{const value=JSON.parse(text);return value&&typeof value==='object'?value:{};}catch{return {};}}
 
-export function isVoicePending(db:AppDatabase,id:string){return Boolean(db.sqlite.prepare("SELECT 1 FROM conversation_voice_operations WHERE pending_id=? AND source_seq>0").get(id));}
-export function publicVoicePending(db:AppDatabase,p:PendingPromptWithFiles){return isVoicePending(db,p.id)?{...p,content:'语音要求已接收，等待原会话 Agent 处理。',quote_excerpt:null,voiceDelegation:true}:p;}
+export function isVoicePending(db:AppDatabase,id:string){return Boolean(db.sqlite.prepare("SELECT 1 FROM conversation_voice_operations WHERE pending_id=? AND source_seq<>0").get(id));}
+export function realtimeVoicePriority(db:AppDatabase,id:string){return Number(Boolean(db.sqlite.prepare("SELECT 1 FROM conversation_voice_operations WHERE (pending_id=? OR job_id=?) AND source_seq>0").get(id,id)));}
+export function publicVoicePending(db:AppDatabase,p:PendingPromptWithFiles){return isVoicePending(db,p.id)?{...p,content:realtimeVoicePriority(db,p.id)?'语音要求已接收，优先等待原会话 Agent 处理。':'正在整理本次语音的接续记录。',quote_excerpt:null,voiceDelegation:true}:p;}
 
 // Identity-based compatibility view, including the pre-fix delegation. No
 // mutation of history, source events, job inputs, or task watermarks on reads.
@@ -36,7 +37,7 @@ export function voicePresentation(db:AppDatabase,cid:string) {
       if(ranges.some((r:number[])=>r[0]<=f.startMs&&r[1]>=f.endMs))status='confirmed';
     }else if(f.role==='assistant'&&oldSegments.some(s=>s.callId===f.callId&&s.role==='assistant'&&s.withheld&&s.startMs<=f.startMs&&s.endMs>=f.endMs))status='withheld';
     if(f.role==='assistant'&&f.presentationVersion&&status==='unconfirmed')continue;
-    turns.add(f.role,{delta:f.delta,event_id:f.eventId??f.source,start_ms:f.startMs,end_ms:f.endMs,received_ms:f.receivedMs,dialogue_id:f.dialogueId,output_epoch:f.outputEpoch,playback:status},f.callId,f.birth,status==='withheld');
+    turns.add(f.role,{delta:f.delta,event_id:f.eventId??f.source,start_ms:f.startMs,end_ms:f.endMs,received_ms:f.receivedMs,dialogue_id:f.dialogueId,output_epoch:f.role==='user'?(f.inputEpoch??f.outputEpoch):f.outputEpoch,full_duplex:f.inputEpoch!==undefined,playback:status},f.callId,f.birth,status==='withheld');
   }
   const messages:Array<MessageRow & {voice_playback?:string}>=turns.segments().filter(s=>!s.withheld).map(s=>({id:s.source,conversation_id:cid,role:s.role,content:s.text,created_at:s.createdAt,voice_playback:s.role==='assistant'?(s.playback==='confirmed'?'confirmed':'unconfirmed'):undefined}));
   return {hidden,messages,active:events.length>0||internal.length>0};

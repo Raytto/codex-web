@@ -1,9 +1,11 @@
 import { garbageCollectConversationRecords } from "./conversation-cold-storage.js";
 import { taskMemoryError, taskMemoryErrorCode, TASK_MEMORY_POLL_MS } from "./task-memory.js";
+import { StorageCatalog } from './storage-catalog.js';
+import type { ClaudeAccountRequest, ClaudeAccountResult } from './claude-account-types.js';
 import { retrySqliteBusy, shortSqliteAttempt } from './sqlite-contention.js';
 import { autoResetPreference } from "./codex-reset-auto-use.js";
 import { ExecutionUncertainError } from "./execution-ownership.js";
-import { engineForModel } from "../remote-worker/src/agent-engine.js";
+import { engineForModel } from "./agent-engine.js";
 import { bindEngineSession, recordEngineNativeId, engineHandoffContext } from "./agent-engine-sessions.js";
 import type { GeminiAccountRequest, GeminiAccountResult, GeminiAccountsState } from "../remote-worker/src/gemini-account-types.js";
 import { paraJobPrompt } from "./para-schema.js";
@@ -130,7 +132,7 @@ export class CodexRunner {
     return this.workerClient.reviewVoiceLexicon(userId, prompt, timeoutMs);
   }
 
-  generateConversationTitle(userId: string, executorId: string, prompt: string, timeoutMs: number, engineId: import("../remote-worker/src/agent-engine.js").AgentEngineId = "codex"): Promise<string> {
+  generateConversationTitle(userId: string, executorId: string, prompt: string, timeoutMs: number, engineId: import("./agent-engine.js").AgentEngineId = "codex"): Promise<string> {
     const remoteWorkerId = workerIdFromExecutor(executorId);
     if (remoteWorkerId) return this.remoteWorkers.generateConversationTitle(executorId, prompt, timeoutMs, engineId);
     if (executorId === HOST_EXECUTOR_ID) {
@@ -314,8 +316,8 @@ export class CodexRunner {
     return this.hostWorkerClient.threadRolloutBytes(conversation.user_id, conversation.codex_thread_id);
   }
 
-  async restoreColdConversation(userId: string, conversationId: string,threadId?:string): Promise<void> {
-    const restored = await this.hostWorkerClient.restoreColdConversation(userId, conversationId,threadId);
+  async restoreColdConversation(userId: string, conversationId: string,threadId?:string,engineSessionId?:string): Promise<void> {
+    const restored = await this.hostWorkerClient.restoreColdConversation(userId, conversationId,threadId,engineSessionId);
     if (!restored) throw new Error("冷存储恢复未完成");
   }
 
@@ -394,6 +396,11 @@ export class CodexRunner {
       return this.hostWorkerClient.upgradeCodex(userId, version);
     }
     return this.remoteWorkers.upgradeCodex(executorId, version);
+  }
+
+  claudeAccounts(userId:string,request:ClaudeAccountRequest,executorId=HOST_EXECUTOR_ID):Promise<ClaudeAccountResult> {
+    if(!isHostRootUser(userId)||executorId!==HOST_EXECUTOR_ID) return request.action==='list'?Promise.resolve({state:{accounts:[],activeAccountId:null,runtimeAvailable:false,loginAvailable:false,error:'此节点尚未配置 Claude Code 的严格日本出口及独立账号。'}}):Promise.reject(new Error('此节点尚不支持 Claude Code；不会借用服务器账号。'));
+    return this.hostWorkerClient.claudeAccounts(userId,request);
   }
 
   geminiAccounts(userId: string, request: GeminiAccountRequest, executorId = HOST_EXECUTOR_ID): Promise<GeminiAccountResult> {
@@ -512,7 +519,7 @@ export class CodexRunner {
   async steer(jobId: string, prompt: string, uploads: FileRow[]): Promise<string> {
     const job = this.db.getJob(jobId);
     if (!job || job.status !== "running") throw new Error("当前任务已经结束，无法引导");
-    if (engineForModel(job.agent_model) === "antigravity") throw new Error("Gemini 当前不支持运行中引导，请将补充消息加入下一轮队列。");
+    if (engineForModel(job.agent_model) === "antigravity") throw new Error("当前引擎不支持运行中引导，请将补充消息加入下一轮队列。");
     const conversation = this.db.getConversation(job.conversation_id);
     if (!conversation) throw new Error("会话不存在");
     const workspace = ensureTenantWorkspace(this.config.tenantRoot, conversation.user_id, conversation.id);
@@ -545,7 +552,7 @@ export class CodexRunner {
       ? await this.workerClient.steer(jobId, effectivePrompt, imagePaths)
       : await this.directExecutions.get(jobId)?.steer(effectivePrompt, imagePaths);
     if (!turnId) throw new Error("当前任务尚未进入可引导状态，请稍后重试");
-    this.publish(jobId, "progress", { kind: "status", label: "已收到实时引导，正在调整当前任务" });
+    if (engineForModel(job.agent_model) !== "claude") this.publish(jobId, "progress", { kind: "status", label: "已收到实时引导，正在调整当前任务" });
     return turnId;
   }
 
@@ -598,14 +605,15 @@ export class CodexRunner {
       }
       if (engine === "antigravity" && !hostRoot) throw new Error("当前账号尚未配置 Gemini 执行权限。");
       const executorId = project?.executor_id ?? (hostRoot ? HOST_EXECUTOR_ID : TENANT_LOCAL_EXECUTOR_ID);
+      if(engine==='claude'&&(!hostRoot||executorId!==HOST_EXECUTOR_ID))throw new Error('此节点尚未配置 Claude Code 的严格日本出口及独立账号。');
       // Keep Codex's existing account-switch/resume behavior; Gemini profiles are separately bound.
       let engineAccountId = "codex-default";
-      const recoveringSession = options.resumeRemote ? this.db.sqlite.prepare("SELECT s.account_id FROM agent_job_sessions j JOIN agent_engine_sessions s ON s.id=j.session_id WHERE j.job_id=? AND s.engine_id='antigravity'").get(jobId) as { account_id: string } | undefined : undefined;
+      const recoveringSession = options.resumeRemote ? this.db.sqlite.prepare("SELECT s.account_id FROM agent_job_sessions j JOIN agent_engine_sessions s ON s.id=j.session_id WHERE j.job_id=? AND s.engine_id!='codex'").get(jobId) as { account_id: string } | undefined : undefined;
       if (recoveringSession) engineAccountId = recoveringSession.account_id;
-      if (engine === "antigravity" && !recoveringSession) {
-        const result = await this.geminiAccounts(conversation.user_id, { action: "list" }, executorId);
+      if (engine !== "codex" && !recoveringSession) {
+        const result = engine === "claude" ? await this.claudeAccounts(conversation.user_id, { action: "list" }, executorId) : await this.geminiAccounts(conversation.user_id, { action: "list" }, executorId);
         const state = result.state;
-        if (!state?.activeAccountId || !state.accounts.some((account) => account.id === state.activeAccountId && account.authenticated)) throw new Error("当前节点没有已登录的 Gemini 账号，请在账号管理中登录后重试。");
+        if (!state?.activeAccountId || !state.accounts.some((account) => account.id === state.activeAccountId && account.authenticated)) throw new Error("当前节点没有已登录的所选引擎账号，请在账号管理中登录后重试。");
         engineAccountId = state.activeAccountId;
       }
       const dotSession = this.db.sqlite.prepare('SELECT reset_pending FROM dot_sessions WHERE conversation_id=?').get(conversationId) as {reset_pending:number}|undefined;
@@ -618,6 +626,7 @@ export class CodexRunner {
       }
       const binding = bindEngineSession(this.db.sqlite, { conversationId, jobId, engine, executorId, accountId: engineAccountId, legacyCodexThreadId: conversation.codex_thread_id });
       const nativeThreadId = binding.session.native_id;
+      if(this.config.storageLifecycleEnabled && !remoteWorkerId && engine==='antigravity' && nativeThreadId)await this.restoreColdConversation(conversation.user_id,conversationId,undefined,binding.session.id);
       if(this.config.storageLifecycleEnabled && !remoteWorkerId && engine==='codex' && nativeThreadId)await this.restoreColdConversation(conversation.user_id,conversationId,nativeThreadId);
       if (binding.handoff && !nativeThreadId) this.db.sqlite.prepare("UPDATE conversations SET context_input_tokens=NULL,context_window_tokens=NULL,context_usage_updated_at=NULL WHERE id=?").run(conversationId);
       const handoff = binding.handoff && !dotSession ? engineHandoffContext(this.db.sqlite, conversationId, jobId) : "";
@@ -659,7 +668,7 @@ export class CodexRunner {
       this.db.setConversationOptionalCapabilities(conversationId, optionalCapabilities);
       this.db.updateJob(jobId, "running");
       this.db.updateConversation(conversationId, { status: "running" });
-      const executionBoundaryLabel = remoteWorkerId
+      const executionBoundaryLabel = engine === "claude" ? "正在 Claude Code 隔离环境中处理（严格日本出口）" : remoteWorkerId
         ? "正在远程电脑上以本机用户高权限处理（非隔离）"
         : hostRoot
         ? "正在 CODEX_WEB 服务器上以 root 高权限处理（非隔离）"
@@ -669,7 +678,7 @@ export class CodexRunner {
       this.publish(jobId, "status", { status: "running", label: executionBoundaryLabel });
 
       const attachments = this.attachmentContext(uploads, workspace, agentWorkspace, hostRoot);
-      const imageInputDecision = engine === "antigravity" ? { ...decideImageInput(attachments), preload: false } : decideImageInput(attachments);
+      const imageInputDecision = engine !== "codex" ? { ...decideImageInput(attachments), preload: false } : decideImageInput(attachments);
       const baseEffectivePrompt = buildAgentTurnPrompt({
         managedWebDelivery: Boolean(remoteWorkerId),
         storageLifecycleEnabled: Boolean(this.config.storageLifecycleEnabled && !remoteWorkerId),
@@ -735,8 +744,8 @@ export class CodexRunner {
           ? this.db.getProjectForUser(conversation.project_id, conversation.user_id)?.root_path ?? this.config.hostKnowledgeRoot
           : this.config.hostKnowledgeRoot,
         codexThreadId: engine === "codex" ? nativeThreadId : null,
-        agentSessionId: engine === "antigravity" ? nativeThreadId : undefined,
-        agentAccountId: engine === "antigravity" ? engineAccountId : undefined,
+        agentSessionId: engine !== "codex" ? nativeThreadId : undefined,
+        agentAccountId: engine !== "codex" ? engineAccountId : undefined,
         effectivePrompt,
         imageRelativePaths: selectedImagePaths
           .map((file) => file.relative_path),
@@ -864,7 +873,7 @@ export class CodexRunner {
             conversationId,
             projectRoot: project.root_path,
             codexThreadId: engine === "codex" ? remoteThreadId : null,
-            ...(engine === "antigravity" ? { agentSessionId: remoteThreadId, agentAccountId: engineAccountId } : {}),
+            ...(engine !== "codex" ? { agentSessionId: remoteThreadId, agentAccountId: engineAccountId } : {}),
             prompt: appendWaitAutomationInstructions(attemptRemotePrompt, continuationAttempt ? false : legacyWaitInstructions),
             selection,
             optionalCapabilities,
@@ -1079,6 +1088,12 @@ export class CodexRunner {
         // The database may already be unavailable; the service must stay alive for recovery and diagnostics.
       }
     } finally {
+      if(engine==='antigravity' && executionObserved && this.config.storageLifecycleEnabled){
+        await retrySqliteWrite(this.db.sqlite,()=>{
+          const s=this.db.sqlite.prepare("SELECT s.*,c.user_id FROM agent_job_sessions a JOIN agent_engine_sessions s ON s.id=a.session_id JOIN conversations c ON c.id=s.conversation_id WHERE a.job_id=? AND s.executor_id='local-host'").get(jobId);
+          if(s?.native_id){const catalog=new StorageCatalog(this.db.sqlite);for(const item of catalog.linked(String(s.user_id),'agy-native',`${s.account_id}:${s.native_id}`))catalog.touch(item.user_id,item.id,'resume');}
+        }).catch(()=>console.warn("AGY storage usage recording deferred", {jobId}));
+      }
       eventQueue.close();
       this.abortControllers.delete(jobId);
       this.directExecutions.delete(jobId);

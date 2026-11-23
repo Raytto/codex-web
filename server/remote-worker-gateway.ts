@@ -621,7 +621,8 @@ export class RemoteWorkerGateway extends EventEmitter {
     });
   }
 
-  generateConversationTitle(executorId: string, prompt: string, timeoutMs: number, engineId: import("../remote-worker/src/agent-engine.js").AgentEngineId = "codex"): Promise<string> {
+  generateConversationTitle(executorId: string, prompt: string, timeoutMs: number, engineId: import("./agent-engine.js").AgentEngineId = "codex"): Promise<string> {
+    if(engineId==='claude') return Promise.reject(new Error('Claude Code 不用于远端自动命名。'));
     const workerId = workerIdFromExecutor(executorId);
     if (!workerId) return Promise.reject(new Error("远程执行器无效"));
     const connection = this.connection(workerId);

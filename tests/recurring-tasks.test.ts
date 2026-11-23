@@ -106,9 +106,42 @@ test("routes enforce owner, CSRF, model selection, revision and project archive 
   await agent.post(`/api/projects/${project.id}/archive`).set("X-CSRF-Token",csrf).send({}).expect(409);
   await agent.patch(`/api/recurring-tasks/${task.id}`).set("X-CSRF-Token",csrf).send({ ...body, state:"paused", revision:0 }).expect(409);
   const paused = await agent.patch(`/api/recurring-tasks/${task.id}`).set("X-CSRF-Token",csrf).send({ ...body, state:"paused", revision:1 }).expect(200);
+  const insert = app.db.sqlite.prepare("INSERT INTO recurring_runs(id,task_id,scheduled_at,outcome,reason,created_at) VALUES(?,?,?,'skipped','fixture',?)");
+  for (let n = 0; n < 57; n++) { const time = new Date(start + n * 60000).toISOString(); insert.run(id(), task.id, time, time); }
+  // Lightweight reads and state changes must remain usable even if history
+  // queries fail; they also must not accidentally invoke the legacy 50-row path.
+  const originalRuns = RecurringStore.prototype.runs;
+  RecurringStore.prototype.runs = () => { throw new Error("history must be lazy"); };
+  try {
+    const detail = await agent.get(`/api/recurring-tasks/${task.id}?includeRuns=false`).expect(200);
+    assert.equal(detail.body.task.id, task.id); assert.equal("runs" in detail.body, false);
+    await agent.post(`/api/recurring-tasks/${task.id}/state`).set("X-CSRF-Token",csrf).send({revision:paused.body.task.revision,state:"paused"}).expect(200);
+  } finally { RecurringStore.prototype.runs = originalRuns; }
+  // Keep the existing revision checks below tied to the current task version.
+  paused.body.task = new RecurringStore(app.db).get(LEGACY_USER_ID, task.id);
+  const legacy = await agent.get(`/api/recurring-tasks/${task.id}`).expect(200);
+  assert.equal(legacy.body.runs.length, 50);
+  const history = `/api/recurring-tasks/${task.id}/runs`;
+  const first = await agent.get(history).expect(200);
+  assert.equal(first.body.runs.length, 5); assert.equal(first.body.runs[0].status, "skipped");
+  const newer = new Date(start + 100 * 60000).toISOString(); insert.run(id(), task.id, newer, newer);
+  const seen = [...first.body.runs.map((run: {id:string}) => run.id)];
+  let cursor = first.body.nextCursor;
+  while (cursor) {
+    const page = await agent.get(history).query({before:cursor}).expect(200);
+    assert.ok(page.body.runs.length <= 5);
+    seen.push(...page.body.runs.map((run: {id:string}) => run.id)); cursor = page.body.nextCursor;
+  }
+  assert.equal(seen.length, 57); assert.equal(new Set(seen).size, 57);
+  assert.equal((await agent.get(history).query({limit:20}).expect(200)).body.runs.length, 20);
+  for (const limit of ["0", "21", "-1", "1.5", "bad"]) await agent.get(history).query({limit}).expect(400);
+  await agent.get(history).query({before:"bad"}).expect(400);
+  await agent.get(history).query({before:[newer,newer]}).expect(400);
+  await request(app.app).get(history).expect(401);
   const other = id(), now = new Date().toISOString(); app.db.createUser({ id:other, username:"other",password_hash:"",display_name:"Other",role:"member",status:"active",created_at:now,updated_at:now });
   const privateProject = app.db.createProject(id(),other,"private",path.join(root,"other"),"tenant-local"), privateTask = new RecurringStore(app.db).create(other,privateProject.id,body);
   await agent.get(`/api/recurring-tasks/${privateTask.id}`).expect(404);
+  await agent.get(`/api/recurring-tasks/${privateTask.id}/runs`).expect(404);
   await agent.patch(`/api/recurring-tasks/${privateTask.id}`).set("X-CSRF-Token",csrf).send({ ...body,state:"paused",revision:1 }).expect(404);
   await agent.delete(`/api/recurring-tasks/${privateTask.id}`).set("X-CSRF-Token",csrf).send({revision:1}).expect(404);
   app.db.sqlite.prepare("UPDATE recurring_tasks SET model='unavailable-model' WHERE id=?").run(task.id);
@@ -117,6 +150,7 @@ test("routes enforce owner, CSRF, model selection, revision and project archive 
   const list = await agent.get("/api/recurring-tasks").expect(200); assert.deepEqual(list.body.tasks.map((t:{id:string}) => t.id),[task.id]);
   await agent.delete(`/api/recurring-tasks/${task.id}`).set("X-CSRF-Token",csrf).send({revision:pausedUnavailable.body.task.revision}).expect(200);
   await agent.get(`/api/recurring-tasks/${task.id}`).expect(404);
+  await agent.get(history).expect(404);
 });
 test("live scheduler recovers durable recurring tasks after restart while maintenance preserves their queue", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "recurring-live-")), dataRoot = path.join(root,"data");

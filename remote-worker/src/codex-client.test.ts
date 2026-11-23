@@ -8,6 +8,20 @@ import { buildRemoteOptionalCapabilityConfig, buildRemoteTurnPrompt } from "./ag
 import { WAIT_DYNAMIC_TOOL_SPEC } from "./wait-dynamic-tool.js";
 import { createRunDirectories, runDirectoryEnvironment } from "./run-directories.js";
 import { collectChangedFiles } from "./changed-files.js";
+import { choicesForActivity } from "./conversation-choices.js";
+
+test("Worker retains async question options when the native message phase is final_answer", () => {
+  const title = "Which configuration did you use?";
+  const options = ["Existing configuration", "New download", "Unsure"];
+  const text = title + "\n" + options.map(option => "- " + option).join("\n");
+  const item = { type: "agentMessage", phase: "final_answer", delivery: "async", text, questions: [{ title, options }] };
+  const activity = summarizeCodexItem(item, true) as Parameters<typeof choicesForActivity>[0];
+  assert.equal(activity.detail, text);
+  assert.deepEqual(choicesForActivity(activity).map(question => question.options), [options]);
+  const final = summarizeCodexItem({ ...item, delivery: undefined }, true) as Parameters<typeof choicesForActivity>[0];
+  assert.deepEqual(choicesForActivity(final), []);
+  assert.equal(summarizeCodexItem(item, false), null);
+});
 
 test("new and resumed managed turns receive output env and collect shell HTML without change events", async (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-web-managed-codex-"));

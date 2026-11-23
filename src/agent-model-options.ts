@@ -1,8 +1,9 @@
+import { engineForModel } from '../server/agent-engine';
 import type { AgentModelOption, AgentOptions, ReasoningEffort } from "./api";
 import { liveSteeringUnavailableReason } from "./agent-steering-capability";
 
 export function modelEngine(model: AgentModelOption): string {
-  return model.engineId ?? (model.id.startsWith("antigravity:") ? "antigravity" : "codex");
+  return model.engineId ?? (model.id.startsWith("claude:") ? "claude" : model.id.startsWith("antigravity:") ? "antigravity" : "codex");
 }
 
 export function modelReasoningOptions(options: AgentOptions | null | undefined, modelId: string) {
@@ -33,8 +34,8 @@ export function modelMenuOptions(options: AgentOptions | null | undefined) {
   return models.map((model) => ({
     id: model.id,
     label: model.label,
-    description: [mixed ? model.providerLabel ?? (modelEngine(model) === "antigravity" ? "Antigravity" : "Codex") : "", model.description].filter(Boolean).join(" · "),
-    group: mixed ? model.providerLabel ?? (modelEngine(model) === "antigravity" ? "Antigravity" : "Codex") : undefined,
+    description: [mixed ? model.providerLabel ?? (modelEngine(model) === "claude" ? "Claude Code" : modelEngine(model) === "antigravity" ? "Antigravity" : "Codex") : "", model.description].filter(Boolean).join(" · "),
+    group: mixed ? model.providerLabel ?? (modelEngine(model) === "claude" ? "Claude Code" : modelEngine(model) === "antigravity" ? "Antigravity" : "Codex") : undefined,
   }));
 }
 
@@ -52,4 +53,8 @@ export function canRunPendingPromptImmediately(actionMode: "insert" | "steer" | 
 
 export function hasMultipleEngines(options: AgentOptions | null | undefined): boolean {
   return new Set(options?.models.map(modelEngine)).size > 1;
+}
+
+export function contextUsageForModel<T extends {engineId?: string}>(model: string | undefined, usage: T | null | undefined): T | null {
+  return usage && engineForModel(model) === (usage.engineId ?? 'codex') ? usage : null;
 }

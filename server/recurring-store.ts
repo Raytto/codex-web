@@ -66,13 +66,20 @@ export class RecurringStore {
     if (!result.changes) throw new RecurringConflict("任务已变化，请重新加载后再删除。");
   }
   runs(user: string, id: string): RecurringRun[] {
-    if (!this.get(user, id)) return [];
-    return this.db.sqlite.prepare(`SELECT r.id,r.scheduled_at,r.created_at,r.conversation_id,r.reason,
+    return this.runPage(user, id, 50).runs;
+  }
+  runPage(user: string, id: string, limit = 5, before: string | null = null): { runs: RecurringRun[]; nextCursor: string | null } {
+    if (!this.get(user, id)) return { runs: [], nextCursor: null };
+    // scheduled_at is unique per task. Seek through the existing task/time
+    // index rather than scanning/counting all history for every page.
+    const rows = this.db.sqlite.prepare(`SELECT r.id,r.scheduled_at,r.created_at,r.conversation_id,r.reason,
       CASE WHEN r.outcome='feedback' THEN 'feedback' WHEN r.outcome='skipped' THEN 'skipped' WHEN c.deleted_at IS NOT NULL OR c.id IS NULL THEN 'deleted'
       WHEN EXISTS(SELECT 1 FROM pending_prompts p WHERE p.conversation_id=c.id AND p.status='queued') THEN 'queued'
       WHEN EXISTS(SELECT 1 FROM jobs j WHERE j.conversation_id=c.id AND j.status IN ('queued','running')) THEN 'running'
       ELSE COALESCE((SELECT status FROM jobs j WHERE j.conversation_id=c.id ORDER BY created_at DESC,id DESC LIMIT 1),'cancelled') END AS status
-      FROM recurring_runs r LEFT JOIN conversations c ON c.id=r.conversation_id WHERE r.task_id=? ORDER BY r.scheduled_at DESC LIMIT 50`).all(id) as RecurringRun[];
+      FROM recurring_runs r LEFT JOIN conversations c ON c.id=r.conversation_id WHERE r.task_id=? ${before ? "AND r.scheduled_at<?" : ""} ORDER BY r.scheduled_at DESC LIMIT ?`).all(...(before ? [id, before, limit + 1] : [id, limit + 1])) as RecurringRun[];
+    const runs = rows.slice(0, limit);
+    return { runs, nextCursor: rows.length > limit ? runs[runs.length - 1].scheduled_at : null };
   }
   due(now: number) { return this.db.sqlite.prepare(`SELECT t.id,t.user_id FROM recurring_tasks t JOIN projects p ON p.id=t.project_id JOIN users u ON u.id=t.user_id WHERE t.state='active' AND t.deleted_at IS NULL AND t.next_run_at<=? AND p.archived_at IS NULL AND u.status='active' ORDER BY t.next_run_at LIMIT 100`).all(new Date(now).toISOString()) as { id: string; user_id: string }[]; }
   fire(user: string, id: string, now = Date.now()): string | null {

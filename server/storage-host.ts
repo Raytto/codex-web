@@ -1,3 +1,4 @@
+import { StorageAntigravityLifecycle } from './storage-antigravity.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,7 +10,7 @@ import {StorageChunkStore} from './storage-chunks.js';
 import {StorageFileLifecycle,safeStorageMember,assertFileNotOpen,type FileLocator} from './storage-file-lifecycle.js';
 import {AliyunChunkTransport} from './storage-aliyun.js';
 import {AliyunStorageReader} from './storage-aliyun-reader.js';
-import {enrollRegisteredFiles,enrollVoiceFiles,enrollRecoveryDependencies,enrollTree,itemForFile,storageRoot,type StorageRoots} from './storage-inventory.js';
+import {enrollRegisteredFiles,enrollVoiceFiles,enrollRecoveryDependencies,enrollTree,itemForFile,storageRoot,reconcileStorageRoots,type StorageRoots} from './storage-inventory.js';
 import {importLegacyConversation} from './storage-legacy-import.js';
 import {StorageNativeLifecycle,nativeFamily,nativeUnitSuccessor} from './storage-native-lifecycle.js';
 import {acquireCodexLifecycleLock,assertNoUnmanagedCodexRuntime} from './codex-lifecycle-lock.js';
@@ -54,7 +55,7 @@ export function reconcileStorageObjectLease(lease:StorageLease,db:DatabaseSync,f
 export class StorageHost {
   readonly policy=storagePolicy();readonly db:DatabaseSync;readonly catalog:StorageCatalog;
   readonly roots:StorageRoots;readonly chunks:StorageChunkStore;readonly files:StorageFileLifecycle;readonly reader:AliyunStorageReader;
-  readonly native:StorageNativeLifecycle;
+  readonly native:StorageNativeLifecycle;readonly agy:StorageAntigravityLifecycle;
   private progress?:StorageRestoreProgress;
   constructor(readonly legacyRoots:ColdStorageRoots,options:{background?:boolean}={}){
     if(!this.policy.enabled)throw new Error('storage_lifecycle_disabled');
@@ -80,6 +81,7 @@ export class StorageHost {
     const scratch=path.join(lifecycleRoot,'scratch');
     this.chunks=new StorageChunkStore(this.catalog,this.policy,scratch,transport,legacyRoots.age,[scratch,transferRoot,path.join(lifecycleRoot,'materialized')]);
     this.files=new StorageFileLifecycle(this.catalog,this.chunks,path.join(lifecycleRoot,'isolated'),(u,r)=>storageRoot(this.catalog,this.roots,u,r),(item,file)=>this.guard(item,file));
+    this.agy=new StorageAntigravityLifecycle(this);
     this.native=new StorageNativeLifecycle(this.catalog,this.chunks,this.roots,path.join(lifecycleRoot,'isolated'),(item,file)=>this.guardObject(item,file));
   }
   close():void{this.db.close();}
@@ -95,6 +97,7 @@ export class StorageHost {
   }
   guard(item:StorageItem,file:string):void {
     this.guardObject(item,file);
+    if(JSON.parse(item.locator_json).root.startsWith('agy:'))throw new Error('storage_agy_consistent_unit_required');
     if(item.kind==='native-history')throw new Error('storage_native_consistent_unit_required');
   }
   guardObject(item:StorageItem,file:string):void {
@@ -114,6 +117,11 @@ export class StorageHost {
     const unit=this.db.prepare('SELECT * FROM storage_native_units WHERE id=? AND user_id=?').get(unitId,userId);
     if(!unit)throw new Error('storage_native_unit_not_found');
     const m=JSON.parse(String(unit.manifest_json));
+    if(m.format==='pp-agy-native-unit-v1'){
+      if(nativeUnitSuccessor(this.catalog,userId,unitId))throw new Error('storage_native_unit_superseded');
+      if(unit.state==='restored'){this.agy.validateLocal(userId,unitId);return;}
+      return this.tracked(userId,'item',unitId,()=>this.agy.restore(userId,unitId));
+    }
     if(unit.state==='restored'){
       const successor=nativeUnitSuccessor(this.catalog,userId,unitId);
       if(successor)throw new Error(`storage_native_unit_superseded:${successor}`);
@@ -161,7 +169,8 @@ export class StorageHost {
   async importResource(kind:'reader'|'voice',id:string,userId:string){
     return importLegacyResource({catalog:this.catalog,chunks:this.chunks,roots:this.roots,legacyRoots:this.legacyRoots,kind,id,userId,read:(remote,bytes)=>this.reader.stream(remote,bytes)});
   }
-  async preheatConversation(userId:string,conversationId:string,threadId?:string):Promise<void>{
+  async preheatConversation(userId:string,conversationId:string,threadId?:string,engineSessionId?:string):Promise<void>{
+    if(engineSessionId)return this.tracked(userId,'conversation',conversationId,()=>this.agy.resume(userId,conversationId,engineSessionId));
     return this.tracked(userId,'conversation',conversationId,async()=>{
     const c=this.db.prepare('SELECT * FROM conversations WHERE id=? AND user_id=? AND deleted_at IS NULL').get(conversationId,userId);
     if(!c)throw new Error('storage_conversation_owner');
@@ -188,7 +197,7 @@ export class StorageHost {
       .run(new Date().toISOString(),conversationId);
     });
   }
-  inventory(includeTrees=false):{files:ReturnType<typeof enrollRegisteredFiles>;voice:number;trees:number} {
+  inventory(includeTrees=false):{files:ReturnType<typeof enrollRegisteredFiles>;voice:number;trees:number;roots:ReturnType<typeof reconcileStorageRoots>;agy?:ReturnType<StorageAntigravityLifecycle['inventory']>} {
     const files=enrollRegisteredFiles(this.catalog,this.roots),voice=enrollVoiceFiles(this.catalog);let trees=0;
     if(includeTrees){
       for(const user of storageMetadataRows(this.db,'SELECT rowid AS _storage_rowid,id FROM users')){
@@ -202,8 +211,9 @@ export class StorageHost {
         trees+=enrollTree(this.catalog,this.roots,{userId:String(reader.user_id),root:`reader:${reader.id}`,kind:'reader',knownUpperBound:Date.parse(String(reader.last_accessed_at))}).enrolled;
       }
     }
+    const agy=includeTrees?this.agy.inventory():undefined;
     enrollRecoveryDependencies(this.catalog,this.roots);
-    return {files,voice,trees};
+    return {files,voice,trees,roots:reconcileStorageRoots(this.catalog,this.roots),...(agy?{agy}:{})};
   }
   /** Deliberately not a fake original file. One small index per logical root
    * documents original path, immutable version and the explicit restore API. */

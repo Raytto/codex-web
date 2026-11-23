@@ -1,9 +1,10 @@
 import { publicInstanceEnvironment } from "./instance-environment.js";
+import { ClaudeAccountManager } from './claude-accounts.js';
 import { loadInstancePaths } from "./instance-config.js";
 import { DatabaseSync } from "node:sqlite";
 import { WorkflowStore } from "./workflow-store.js";
 import { verifyWorkflowEvidence } from "./workflow-evidence.js";
-import { engineForModel } from "../remote-worker/src/agent-engine.js";
+import { engineForModel } from "./agent-engine.js";
 import { resolveAntigravityModel, type AntigravityAgentOptions } from "../remote-worker/src/antigravity-runtime.js";
 import { spawnMemoryWorker } from "./memory-worker.js";
 import { taskMemoryEnabled, assertTaskMemoryAvailable, taskMemoryErrorCode, MEMORY_LIMIT_MESSAGE } from "./task-memory.js";
@@ -16,6 +17,7 @@ import fs from "node:fs";
 import net, { type Socket } from "node:net";
 import path from "node:path";
 import readline from "node:readline";
+import { loadHostVoiceProjectContext } from './voice-project-context.js';
 import { guardHostSocket } from "./host-socket.js";
 import { HOST_ROOT_USER_ID } from "./host-root-user.js";
 import { tenantIdentityForUser } from "./tenant-identities.js";
@@ -98,6 +100,15 @@ const codexAccountManager = new CodexAccountManager({
 const geminiAccountManager = new GeminiAccountManager({
   root: path.join(path.dirname(sharedAuthRoot), "agent-accounts", "antigravity"),
   assertSwitchAllowed: assertGeminiAccountSwitchAllowed,
+  lifecycleLock: true,
+});
+const claudeAccountManager = new ClaudeAccountManager({
+  root: path.join(path.dirname(codexHome),'agent-accounts','claude'),
+  assertSwitchAllowed() {
+    const db=new DatabaseSync(hostDatabasePath,{readOnly:true});
+    try { if(stopping || [...workers.values()].some(w=>engineForModel(w.model)==='claude') || Number((db.prepare("SELECT count(*) AS n FROM jobs WHERE status='running' AND agent_model LIKE 'claude:%'").get() as {n:number}).n)>0) throw new Error('Claude Code 正在执行任务，请完成后再切换或退出账号。'); }
+    finally {db.close();}
+  },
 });
 fs.mkdirSync(path.dirname(socketPath), { recursive: true });
 if (fs.existsSync(socketPath)) fs.rmSync(socketPath, { force: true });
@@ -225,7 +236,7 @@ function handleConnection(socket: Socket): void {
         if (activeJobId) throw new Error("Cannot restore cold conversation through an active job connection");
         if (!/^[0-9a-f-]{36}$/i.test(message.userId) || !/^[0-9a-f-]{36}$/i.test(message.conversationId)) throw new Error("Invalid cold conversation identity");
         const roots = hostColdStorageRoots();
-        void storageJobs.run({ operation: "restore_conversation", roots, id: message.conversationId, userId: message.userId, threadId:message.threadId }).then(
+        void storageJobs.run({ operation: "restore_conversation", roots, id: message.conversationId, userId: message.userId, threadId:message.threadId,engineSessionId:message.engineSessionId }).then(
           () => { send(socket, { type: "restore_cold_conversation_result", requestId: message.requestId, conversationId: message.conversationId, restored: true }); socket.end(); },
           (error) => { send(socket, { type: "request_failed", requestId: message.requestId, message: error instanceof Error ? error.message : "冷存储恢复失败" }); socket.end(); },
         );
@@ -274,6 +285,13 @@ function handleConnection(socket: Socket): void {
         send(socket, { type: "project_fs_result", requestId: message.requestId, ...result });
         socket.end();
         return;
+      }
+      if (message.type === 'voice_project_context') {
+        if (activeJobId) throw new Error('Use an independent voice context connection');
+        validateHostUser(message.userId);
+        const result = loadHostVoiceProjectContext(hostDatabasePath, message.userId, message.conversationId, message.projectId);
+        send(socket, { type: 'voice_project_context_result', requestId: message.requestId, result });
+        socket.end(); return;
       }
       if (message.type === "runtime_status") {
         if (activeJobId) throw new Error("Cannot inspect Codex through an active job connection");
@@ -348,6 +366,11 @@ function handleConnection(socket: Socket): void {
           socket.end();
         });
         return;
+      }
+      if (message.type === 'claude_accounts') {
+        if(activeJobId)throw new Error('Cannot manage Claude accounts through an active job connection');
+        validateHostUser(message.userId);
+        void claudeAccountManager.handle(message).then(result=>{send(socket,{type:'claude_accounts_result',requestId:message.requestId,...result});socket.end();},error=>sendRequestFailure(socket,message.requestId,error));return;
       }
       if (message.type === "gemini_accounts") {
         if (activeJobId) throw new Error("Cannot manage Gemini accounts through an active job connection");
@@ -668,6 +691,9 @@ async function startWorker(socket: Socket, request: HostRootRunRequest): Promise
     if (workflow.epoch !== request.workflowEpoch) throw new Error("Expired complete-workflow execution generation");
   } finally { ownershipDb.close(); }
   if (taskMemoryEnabled()) assertTaskMemoryAvailable();
+  const isClaude = engineForModel(request.selection.model) === 'claude';
+  const claudeRuntime = isClaude ? await claudeAccountManager.getActiveRuntime() : null;
+  if(isClaude && (!claudeRuntime || claudeRuntime.accountId!==request.agentAccountId))throw new Error('此节点 Claude Code 登录未确认或账号已变化');
   const isGemini = engineForModel(request.selection.model) === "antigravity";
   const geminiRuntime = isGemini ? await geminiAccountManager.getActiveRuntime() : null;
   if (isGemini && (!geminiRuntime || geminiRuntime.accountId !== request.agentAccountId)) throw new Error("当前节点的 Gemini 登录账号已变化或失效，请刷新账号后重试。");
@@ -684,6 +710,7 @@ async function startWorker(socket: Socket, request: HostRootRunRequest): Promise
     ...request,
     selection: resolvedSelection,
     antigravityRuntime: geminiRuntime ?? undefined,
+    claudeRuntime: claudeRuntime ? {...claudeRuntime,skillsRoot:path.join(codexHome,'skills')} : undefined,
     workspace,
     runtimeRoot,
     knowledgeRoot: projectRoot,
@@ -749,7 +776,7 @@ function validateRunRequest(request: HostRootRunRequest): void {
   validatePrompt(request.effectivePrompt);
   resolveProjectDirectory(request.projectRoot);
   if (request.codexThreadId !== null && !/^[0-9a-f-]{20,80}$/i.test(request.codexThreadId)) throw new Error("Invalid Codex thread id");
-  if (!/^(?:antigravity:)?[a-z0-9][a-z0-9._/-]{1,90}$/i.test(request.selection?.model ?? "")) throw new Error("Invalid model selection");
+  if (!/^(?:(?:antigravity|claude):)?[a-z0-9][a-z0-9._/-]{1,90}$/i.test(request.selection?.model ?? "")) throw new Error("Invalid model selection");
   if (!/^[a-z][a-z0-9_-]{0,31}$/i.test(request.selection?.reasoningEffort ?? "")) throw new Error("Invalid reasoning selection");
   if (request.agentSessionId != null && !/^[a-z0-9][a-z0-9._-]{0,199}$/i.test(request.agentSessionId)) throw new Error("Invalid agent session id");
   if (!isOptionalAgentCapabilities(request.optionalCapabilities)) throw new Error("Invalid optional capabilities");
@@ -923,6 +950,7 @@ function stop(): void {
   }
   codexAccountManager.close();
   geminiAccountManager.close();
+  claudeAccountManager.close();
   try { if (fs.existsSync(socketPath)) fs.rmSync(socketPath, { force: true }); } catch {}
 }
 

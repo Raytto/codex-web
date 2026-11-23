@@ -1,5 +1,5 @@
 // Bump when browser, worklets and gateway can no longer safely interoperate.
-export const VOICE_PROTOCOL_VERSION = 2;
+export const VOICE_PROTOCOL_VERSION = 3;
 export const VOICE_REFRESH_MESSAGE = '通话功能已更新，请刷新页面后重新开始通话。后台任务保持原状态。';
 export const PHYSICAL_RECOVERY_REASONS = ['transport_lost', 'context_rotation', 'upstream_disconnected', 'upstream_unresponsive'] as const;
 export function isPhysicalRecoveryReason(reason: unknown): reason is typeof PHYSICAL_RECOVERY_REASONS[number] {

@@ -1,3 +1,4 @@
+import type { ClaudeAccountRequest, ClaudeAccountResult } from './claude-account-types.js';
 import { ExecutionUncertainError } from "./execution-ownership.js";
 import type { GeminiAccountRequest, GeminiAccountResult, GeminiAccountsState } from "../remote-worker/src/gemini-account-types.js";
 import { taskMemoryError, type TenantMemoryTarget, type TaskMemoryScopeResult } from "./task-memory.js";
@@ -133,10 +134,10 @@ export class HostRootWorkerClient {
     );
   }
 
-  restoreColdConversation(userId: string, conversationId: string, threadId?:string): Promise<boolean> {
+  restoreColdConversation(userId: string, conversationId: string, threadId?:string,engineSessionId?:string): Promise<boolean> {
     const requestId = crypto.randomUUID();
     return this.singleRequest<boolean>(
-      { type: "restore_cold_conversation", requestId, userId, conversationId, threadId },
+      { type: "restore_cold_conversation", requestId, userId, conversationId, threadId, engineSessionId },
       (message) => message.type === "restore_cold_conversation_result" && message.requestId === requestId ? message.restored : undefined,
       (message) => message.type === "restore_cold_conversation_result" && message.requestId === requestId,
       6 * 60 * 60_000,
@@ -181,6 +182,16 @@ export class HostRootWorkerClient {
     return this.projectFs(userId, "list", directory);
   }
 
+  voiceProjectContext(userId: string, conversationId: string, projectId: string) {
+    const requestId = crypto.randomUUID();
+    return this.singleRequest<import('./voice-project-context.js').VoiceProjectContext>(
+      { type: 'voice_project_context', requestId, userId, conversationId, projectId },
+      message => message.type === 'voice_project_context_result' && message.requestId === requestId ? message.result : undefined,
+      message => message.type === 'voice_project_context_result' && message.requestId === requestId,
+      10_000,
+    );
+  }
+
   validateProjectDirectory(userId: string, directory: string): Promise<HostProjectFsResult> {
     return this.projectFs(userId, "validate", directory);
   }
@@ -219,7 +230,7 @@ export class HostRootWorkerClient {
     );
   }
 
-  generateConversationTitle(userId: string, prompt: string, timeoutMs: number, engineId: import("../remote-worker/src/agent-engine.js").AgentEngineId = "codex"): Promise<string> {
+  generateConversationTitle(userId: string, prompt: string, timeoutMs: number, engineId: import("./agent-engine.js").AgentEngineId = "codex"): Promise<string> {
     const requestId = crypto.randomUUID();
     return this.singleRequest<string>(
       { type: "title_agent", requestId, request: { userId, prompt, timeoutMs, engineId } },
@@ -272,6 +283,11 @@ export class HostRootWorkerClient {
     return this.singleRequest({ type: "codex_account_reset", requestId, userId, accountId, attemptId, ...(autoExpiresAt ? { autoExpiresAt } : {}), ...(autoLowQuota ? { autoLowQuota } : {}) },
       (message) => message.type === "codex_account_reset_result" && message.requestId === requestId ? message.result : undefined,
       undefined, 90_000);
+  }
+
+  claudeAccounts(userId: string, request: ClaudeAccountRequest): Promise<ClaudeAccountResult> {
+    const requestId = crypto.randomUUID();
+    return this.singleRequest({type:'claude_accounts',requestId,userId,...request}, message => message.type==='claude_accounts_result' && message.requestId===requestId ? {state:message.state,login:message.login,catalog:message.catalog}:undefined,undefined,60_000);
   }
 
   geminiAccounts(userId: string, request: GeminiAccountRequest): Promise<GeminiAccountResult> {

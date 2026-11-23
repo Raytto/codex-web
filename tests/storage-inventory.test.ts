@@ -38,7 +38,7 @@ test('paged production inventory tolerates observer writes between every file wi
       peer.prepare("INSERT INTO storage_scan_state VALUES('concurrent-observer','{}',?) ON CONFLICT(name) DO UPDATE SET updated_at=excluded.updated_at").run(++writes);
       return enroll(input);
     };
-    const result=StorageHost.prototype.inventory.call({db:db.sqlite,catalog,roots} as unknown as StorageHost,true);
+    const result=StorageHost.prototype.inventory.call({db:db.sqlite,catalog,roots,agy:{inventory:()=>({accounts:0,nativeFiles:0,logs:0,blocked:0})}} as unknown as StorageHost,true);
     assert.deepEqual(result.files,{items:300,issues:0});assert.equal(writes,300);
     assert.equal(db.sqlite.prepare("SELECT COUNT(*) n FROM storage_item_links WHERE kind='file'").get()!.n,300);
     assert.equal(db.sqlite.isTransaction,false);
