@@ -1,3 +1,6 @@
+import { parseReplyStatus, type ReplyStatus } from "./reply-status.js";
+import { recoverJobCallbacks } from "./job-callback-recovery.js";
+import { migrateWorkflowContinuations } from "./workflow-continuation.js";
 import { voicePresentation, isVoicePending } from './voice-presentation.js';
 import { migrateStorageChunkLayouts } from './storage-chunk-layout.js';
 import { normalizeTranscriptionKeyword } from './transcription-keywords.js';
@@ -85,6 +88,9 @@ export type ConversationRow = {
   remote_updated_at: number;
   pinned_at: string | null;
   sidebar_order: number;
+  latest_reply_status: ReplyStatus | null;
+  latest_reply_message_id: string | null;
+  latest_reply_created_at: string | null;
   has_unread_result: number;
   unread_anchor_message_id: string | null;
   has_pending_work: number;
@@ -109,7 +115,7 @@ export type ConversationRow = {
   context_usage_updated_at: string | null;
   archived_at: string | null;
   deleted_at: string | null;
-  deletion_state: "active" | "deleting" | "cleanup_failed";
+  deletion_state: "active" | "deleting" | "cleanup_failed" | "restoring";
   cleanup_error: string | null;
   optional_capabilities_json: string | null;
   personal_context_revision: number;
@@ -916,9 +922,21 @@ export class AppDatabase {
       this.sqlite.exec("ALTER TABLE composer_drafts ADD COLUMN voice_transcription_ids_json TEXT NOT NULL DEFAULT '[]'");
     });
     this.applyMigration(2026111101, "storage-file-chunk-layout", () => migrateStorageChunkLayouts(this.sqlite));
+    this.applyMigration(2026112301, "external-workflow-continuations", () => migrateWorkflowContinuations(this.sqlite));
+    this.applyMigration(2026112601, "durable-job-callback-receipts", () => {
+      this.sqlite.exec(`CREATE TABLE job_callback_receipts(spool_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, high_water INTEGER NOT NULL)`);
+    });
+    this.applyMigration(2026112602, "latest-final-reply-status", () => {
+      // No history scan or cold restoration: legacy replies stay unclassified.
+      this.sqlite.exec(`ALTER TABLE conversations ADD COLUMN latest_reply_status TEXT;
+        ALTER TABLE conversations ADD COLUMN latest_reply_message_id TEXT;
+        ALTER TABLE conversations ADD COLUMN latest_reply_created_at TEXT;`);
+    });
     this.workflows = new WorkflowStore(this.sqlite);
     this.workflows.adoptLegacy();
     if (recoverJobs) {
+      recoverJobCallbacks(this, dataRoot);
       // A Web restart does not prove that a root bridge or Worker execution
       // exited. Preserve workflow fencing until actual exit verification. A
       // remote recovery lease lets the new gateway reattach to that exact turn
@@ -967,6 +985,7 @@ export class AppDatabase {
             SET status='idle',has_unread_result=1,unread_anchor_message_id=COALESCE(unread_anchor_message_id,?),updated_at=?
             WHERE id=?
           `).run(noticeMessageId, now, job.conversation_id);
+          this.cacheFinalReplyStatus(job.conversation_id, noticeMessageId);
           this.bumpConversationSidebarOrder(job.conversation_id);
         }
         this.sqlite.prepare(`
@@ -2221,12 +2240,12 @@ export class AppDatabase {
   }
 
   private suppressImportedControlledTurns(conversationId?: string): number {
-    this.sqlite.exec("BEGIN IMMEDIATE");
+    this.sqlite.exec("SAVEPOINT suppress_imports");
     try {
       const changed = this.repairControlledRemoteImports(conversationId);
-      this.sqlite.exec("COMMIT");
+      this.sqlite.exec("RELEASE suppress_imports");
       return changed;
-    } catch (error) { this.sqlite.exec("ROLLBACK"); throw error; }
+    } catch (error) { this.sqlite.exec("ROLLBACK TO suppress_imports; RELEASE suppress_imports"); throw error; }
   }
 
   /** Caller owns the transaction, shared by startup, claim and every snapshot. */
@@ -2315,14 +2334,14 @@ export class AppDatabase {
     const conversation = job && this.getConversation(job.conversation_id);
     const project = conversation?.project_id ? this.getProject(conversation.project_id) : undefined;
     if (!job || !conversation || project?.executor_id !== executorId || conversation.codex_thread_id !== threadId) return 0;
-    this.sqlite.exec('BEGIN IMMEDIATE');
+    this.sqlite.exec('SAVEPOINT record_controlled_turn');
     try {
       this.sqlite.prepare(`INSERT OR IGNORE INTO remote_controlled_turns(executor_id,thread_id,turn_id,job_id,source,created_at)
         VALUES(?,?,?,?,'accepted',?)`).run(executorId,threadId,turnId,jobId,new Date().toISOString());
       const changed = this.repairControlledRemoteImports(conversation.id);
-      this.sqlite.exec('COMMIT');
+      this.sqlite.exec('RELEASE record_controlled_turn');
       return changed;
-    } catch(error) { this.sqlite.exec('ROLLBACK'); throw error; }
+    } catch(error) { this.sqlite.exec('ROLLBACK TO record_controlled_turn; RELEASE record_controlled_turn'); throw error; }
   }
 
   private convergeImportedRemoteAssistantTurns(): number {
@@ -3073,11 +3092,11 @@ export class AppDatabase {
     const now = new Date().toISOString();
     const mergedConversationIds: string[] = [];
     let claimed: ConversationRow | undefined;
-    this.sqlite.exec("BEGIN IMMEDIATE");
+    this.sqlite.exec("SAVEPOINT claim_thread");
     try {
       const target = this.getConversation(id);
       if (!target || target.deleted_at || !target.project_id || !target.user_id) {
-        this.sqlite.exec("ROLLBACK");
+        this.sqlite.exec("ROLLBACK TO claim_thread; RELEASE claim_thread");
         return undefined;
       }
       const duplicates = this.sqlite.prepare(`
@@ -3119,9 +3138,9 @@ export class AppDatabase {
       `).run(threadId, threadId, threadId, threadId, now, id);
       claimed = this.getConversation(id);
       if (!claimed) throw new Error("Conversation disappeared while claiming its Codex thread");
-      this.sqlite.exec("COMMIT");
+      this.sqlite.exec("RELEASE claim_thread");
     } catch (error) {
-      this.sqlite.exec("ROLLBACK");
+      this.sqlite.exec("ROLLBACK TO claim_thread; RELEASE claim_thread");
       throw error;
     }
     // If the observer already imported the first user item, bind it to the
@@ -3378,6 +3397,17 @@ export class AppDatabase {
           `).get(conversation.id, latestUser.created_at, latestUser.created_at, latestUser.id) as { id: string } | undefined)?.id ?? null;
         }
       }
+      if (thread.status === "idle" && !controlledJobActive && thread.updatedAt >= previousRemoteUpdatedAt) {
+        // Only canonical final items in this completed snapshot, never activities
+        // or streaming/running snapshots. Replays skip the cached message ID.
+        for (const [turnId, itemId] of preferredAssistantItemByTurn) {
+          if (controlledTurns.has(turnId)) continue;
+          const final = this.sqlite.prepare(`SELECT message_id FROM remote_thread_items
+            WHERE executor_id=? AND thread_id=? AND turn_id=? AND item_id=? AND conversation_id=?`)
+            .get(executorId, thread.id, turnId, itemId, conversation.id) as { message_id: string | null } | undefined;
+          if (final?.message_id) this.cacheFinalReplyStatus(conversation.id, final.message_id);
+        }
+      }
       const sidebarActivityChanged = created || importedUserMessages > 0 || unreadAnchorMessageId !== null;
       if (sidebarActivityChanged) {
         this.sqlite.prepare(`
@@ -3534,10 +3564,10 @@ export class AppDatabase {
     return result.changes > 0;
   }
 
-  setConversationCodexQuota(id: string, usage: CodexQuotaUsage): boolean {
+  setConversationCodexQuota(id: string, usage: CodexQuotaUsage, observedAt?: string): boolean {
     const scopeId = this.conversationCodexQuotaScope(id);
     if (!scopeId) return false;
-    return this.setCodexQuotaScope(scopeId, usage);
+    return this.setCodexQuotaScope(scopeId, usage, observedAt);
   }
 
   setExecutorCodexQuota(executorId: string, usage: CodexQuotaUsage, accountId?: string, observedAt = new Date().toISOString()): boolean {
@@ -6391,6 +6421,19 @@ export class AppDatabase {
     }
   }
 
+  private cacheFinalReplyStatus(conversationId: string, messageId: string): void {
+    const message = this.sqlite.prepare("SELECT id,created_at FROM messages WHERE id=? AND conversation_id=? AND role='assistant'")
+      .get(messageId, conversationId) as { id: string; created_at: string } | undefined;
+    const current = this.sqlite.prepare("SELECT latest_reply_message_id,latest_reply_created_at FROM conversations WHERE id=?")
+      .get(conversationId) as { latest_reply_message_id: string | null; latest_reply_created_at: string | null } | undefined;
+    if (!message || !current || current.latest_reply_message_id === message.id) return;
+    if (current.latest_reply_created_at && (message.created_at < current.latest_reply_created_at
+      || (message.created_at === current.latest_reply_created_at && message.id < (current.latest_reply_message_id ?? "")))) return;
+    const row = this.sqlite.prepare("SELECT content FROM messages WHERE id=?").get(message.id) as { content: string };
+    this.sqlite.prepare("UPDATE conversations SET latest_reply_status=?,latest_reply_message_id=?,latest_reply_created_at=? WHERE id=?")
+      .run(parseReplyStatus(row.content), message.id, message.created_at, conversationId);
+  }
+
   finalizeJob(id: string, conversationId: string, payload: JobFinalizationPayload): void {
     const job = this.getJob(id);
     if (!job || job.conversation_id !== conversationId) throw new Error("Job finalization target is invalid");
@@ -6435,6 +6478,7 @@ export class AppDatabase {
           last_active_at=CASE WHEN ?=1 THEN ? ELSE last_active_at END,updated_at=?
         WHERE id=?
       `).run(payload.message.id, payload.files.some((file) => file.kind === "output" && /^image\//i.test(file.mime_type)) ? 1 : 0, now, now, conversationId);
+      this.cacheFinalReplyStatus(conversationId, payload.message.id);
       this.bumpConversationSidebarOrder(conversationId);
       this.sqlite.exec("COMMIT");
     } catch (error) {
@@ -6549,6 +6593,7 @@ export class AppDatabase {
         status, assistantNotice ?? null, status, assistantNotice ?? null,
         assistantNoticeId, id, conversationId, now, conversationId,
       );
+      if (assistantNoticeId) this.cacheFinalReplyStatus(conversationId, assistantNoticeId);
       if (status === "completed" || assistantNotice) this.bumpConversationSidebarOrder(conversationId);
       this.sqlite.exec("COMMIT");
     } catch (error) {

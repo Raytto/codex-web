@@ -11,3 +11,22 @@ Users, projects, conversations, files, preferences and workflow ownership stay i
 The public password login and tenant isolation are unchanged. Optional trusted host and Remote Worker transports use the same ownership protocol only when configured; the default installation does not enable a host root bridge.
 
 Recovery details: [SQLite contention and interrupted execution](SQLITE_CONTENTION_RECOVERY.md). Owner explanations distinguish execution, exit verification, release acceptance and continuation waits; a stopped Job never releases ownership by itself.
+
+## Durable external-owner continuation
+
+`enqueue` is idempotent for the same stable source key. Only active admission
+authorizes execution; read-only status does not admit a task. The scheduler now
+admits eligible external queue heads and sends a persisted notification to their
+original owner's existing event wait. No replacement agent is created.
+
+The deployed workflow CLI supports `resume-bind --id <workflow> --receipt <private-receipt>
+--owner <label> --conversation-url <original-HTTPS-conversation-URL> --database <database>`.
+The source receipt must contain its workflow/conversation identities and match the
+target source key. Credentials remain private. Network errors retry with bounded
+backoff; cancelled/invalid waits require the original owner to bind a new wait.
+Only the original owner may assert admission, execute, verify and complete.
+
+Waiting details show the actual owner, phase, last progress, continuation state
+and original conversation link. Retrying a failed notification never releases
+business ownership. A missing binding is shown as requiring owner recovery.
+`external-phase` records real milestones with fresh revision protection.

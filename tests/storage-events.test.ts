@@ -93,3 +93,15 @@ test('oversized cold events are exposed as bounded byte ranges without cross-acc
   assert.equal((await readEventHistory(catalog,LEGACY_USER_ID,{jobId:jid},()=>file,'test')).state,'expired');
  }finally{db.close();fs.rmSync(root,{recursive:true,force:true});}
 });
+
+test('hidden recovery staging is neither exposed to the owner nor eligible for deletion or event pruning',()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'restore-hidden-')),db=new AppDatabase(root,undefined,false);
+ try {
+  const c=db.createConversation(crypto.randomUUID(),'staging'),j=db.createJob(crypto.randomUUID(),c.id);
+  db.sqlite.prepare("UPDATE jobs SET status='completed' WHERE id=?").run(j.id);
+  db.sqlite.prepare("UPDATE conversations SET deleted_at=?,deletion_state='restoring' WHERE id=?").run('1970-01-01T00:00:00.000Z',c.id);
+  assert.equal(db.getConversationForUser(c.id,c.user_id),undefined);
+  assert.ok(!db.listConversationCleanupCandidates().some(row=>row.id===c.id));
+  assert.throws(()=>prepareEventBatch(new StorageCatalog(db.sqlite),j.id,path.join(root,'events')),/not_terminal/);
+ }finally{db.close();fs.rmSync(root,{recursive:true,force:true});}
+});

@@ -12,7 +12,7 @@ import {AliyunChunkTransport} from './storage-aliyun.js';
 import {AliyunStorageReader} from './storage-aliyun-reader.js';
 import {enrollRegisteredFiles,enrollVoiceFiles,enrollRecoveryDependencies,enrollTree,itemForFile,storageRoot,reconcileStorageRoots,type StorageRoots} from './storage-inventory.js';
 import {importLegacyConversation} from './storage-legacy-import.js';
-import {StorageNativeLifecycle,nativeFamily,nativeUnitSuccessor} from './storage-native-lifecycle.js';
+import {StorageNativeLifecycle,nativeFamily,nativeUnitSuccessor,legacyNativeRolloutPaths,validateLegacyNativeRollouts} from './storage-native-lifecycle.js';
 import {acquireCodexLifecycleLock,assertNoUnmanagedCodexRuntime} from './codex-lifecycle-lock.js';
 import {validateRestoredLineage,mutateThreadIndex} from './conversation-lineage.js';
 import type {ColdManifest} from './conversation-cold-storage.js';
@@ -161,8 +161,8 @@ export class StorageHost {
     await this.files.restore(userId,itemId,evidence);
     });
   }
-  async importConversation(conversationId:string){
-    return importLegacyConversation({catalog:this.catalog,chunks:this.chunks,roots:this.roots,legacyRoots:this.legacyRoots,conversationId,
+  async importConversation(conversationId:string,generation?:number){
+    return importLegacyConversation({catalog:this.catalog,chunks:this.chunks,roots:this.roots,legacyRoots:this.legacyRoots,conversationId,generation,
       progress:(completed,total)=>this.progress?.update({stage:'converting',completed,total}),
       read:(remote,bytes)=>this.reader.stream(remote,bytes)});
   }
@@ -184,12 +184,22 @@ export class StorageHost {
         try{
           assertNoUnmanagedCodexRuntime(home,[]);
           const family=m.lineage && (threadId||c.codex_thread_id)?nativeFamily(m.lineage,String(threadId||c.codex_thread_id)):m.lineage;
-          const paths=new Set(family?.threads.flatMap(t=>t.paths)??[]);
-          for(const item of this.catalog.linked(userId,'native-conversation',conversationId))if(paths.has(JSON.parse(item.locator_json).path))await this.native.files.restore(userId,item.id,'resume');
+          const requested=String(threadId||c.codex_thread_id||'');
+          const paths=family?new Set(family.threads.flatMap(t=>t.paths)):legacyNativeRolloutPaths(m,requested);
+          let restored=0;
+          for(const item of this.catalog.linked(userId,'native-conversation',conversationId))if(paths.has(JSON.parse(item.locator_json).path)){
+            if(!family){
+              const entry=m.entries.find(e=>e.root==='codexHome' && e.relativePath===JSON.parse(item.locator_json).path);
+              const version=item.current_version?this.catalog.version(userId,item.current_version):null;
+              if(!entry || !version?.verified_at || version.sha256!==entry.sha256 || version.logical_bytes!==entry.size)throw new Error('storage_native_legacy_member_mismatch');
+            }
+            await this.native.files.restore(userId,item.id,'resume');restored++;
+          }
+          if(restored!==paths.size)throw new Error('storage_native_legacy_member_missing');
           if(m.lineage){
             if(m.lineage.userId!==userId || m.lineage.codexHome!==home)throw new Error('storage_native_legacy_scope');
             validateRestoredLineage(home,family!);mutateThreadIndex(home,family!.index,'restore');
-          }
+          }else validateLegacyNativeRollouts(home,requested,paths);
         }finally{release();}
       }
     }

@@ -99,6 +99,43 @@ test('the persisted cache cursor reaches an existing legacy backlog despite orph
  }finally{f.close();}
 });
 
+test('stale legacy failures receive a bounded retry, then fresh backlog proceeds after a new failure',async()=>{
+ const f=fixture();try{
+  const fresh=crypto.randomUUID();f.db.createConversation(fresh,'unattempted');
+  f.db.sqlite.prepare("UPDATE conversation_storage SET manifest_json='{}',verified_at=? WHERE conversation_id IN (?,?)").run(new Date().toISOString(),f.cid,fresh);
+  f.db.sqlite.prepare("INSERT INTO storage_issues VALUES('legacy-import',?,?,?,1,1,NULL)").run(f.cid,LEGACY_USER_ID,'storage_cloud_api_network');
+  const reset=()=>f.db.sqlite.prepare("INSERT INTO storage_scan_state VALUES('maintenance-phase',?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json")
+    .run(JSON.stringify({next:'legacy-import'}),Date.now());
+  const seen:string[]=[];f.host.importConversation=async(id)=>{seen.push(id);throw new Error('storage_cloud_api_network');};
+  reset();const retry=await runStorageMaintenance(f.host,{maxItems:1});assert.equal(retry.operationsAttempted,1);assert.deepEqual(seen,[f.cid]);
+  reset();const next=await runStorageMaintenance(f.host,{maxItems:1});assert.equal(next.operationsAttempted,1);assert.deepEqual(seen,[f.cid,fresh]);
+ }finally{f.close();}
+});
+
+test('missing registered originals consume one legacy conversion attempt and require its exact verified mapping',async()=>{
+ const f=fixture();try{
+  const missing=f.file(false);fs.unlinkSync(missing.source);
+  f.db.sqlite.prepare('UPDATE storage_items SET last_used_at=1 WHERE id=?').run(missing.item.id);
+  f.db.sqlite.prepare("UPDATE conversation_storage SET manifest_json='{}',verified_at=? WHERE conversation_id=?").run(new Date().toISOString(),f.cid);
+  const reset=()=>f.db.sqlite.prepare("INSERT INTO storage_scan_state VALUES('maintenance-phase',?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json")
+    .run(JSON.stringify({next:'archive'}),Date.now());
+  let imports=0;f.host.importConversation=async(id)=>{assert.equal(id,f.cid);imports++;return undefined as never;};
+  reset();const noMapping=await runStorageMaintenance(f.host,{maxItems:1});
+  assert.equal(imports,1);assert.equal(noMapping.filesIsolated,0);assert.ok(noMapping.blocked.some(b=>b.reason==='storage_original_missing_archive_mapping_required'));
+  f.db.sqlite.prepare('UPDATE storage_items SET next_attempt_at=0 WHERE id=?').run(missing.item.id);
+  f.host.importConversation=async(id)=>{
+   assert.equal(id,f.cid);imports++;
+   const v=f.catalog.registerVersion(LEGACY_USER_ID,missing.item.id,{sha256:crypto.createHash('sha256').update(missing.body).digest('hex'),bytes:Buffer.byteLength(missing.body),fingerprint:'converted'});
+   f.db.sqlite.prepare("UPDATE storage_versions SET verified_at=?,state='cold' WHERE id=?").run(Date.now(),v.id);
+   return undefined as never;
+  };
+  reset();const mapped=await runStorageMaintenance(f.host,{maxItems:1});
+  assert.equal(mapped.operationsAttempted,1);assert.equal(mapped.legacyImported,1);assert.equal(mapped.filesIsolated,0);
+  assert.ok(f.catalog.item(LEGACY_USER_ID,missing.item.id).current_version);assert.equal(fs.existsSync(missing.source),false);
+  assert.equal(f.db.sqlite.prepare("SELECT resolved_at FROM storage_issues WHERE scope='archive' AND source_key=?").get(missing.item.id)!.resolved_at!==null,true);
+ }finally{f.close();}
+});
+
 test('an unexpected phase-local failure advances the durable cursor but a database lock remains a failed pass',async()=>{
  const f=fixture();try{
   f.db.sqlite.prepare("INSERT INTO storage_scan_state VALUES('maintenance-phase',?,?)").run(JSON.stringify({next:'cache'}),Date.now());

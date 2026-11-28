@@ -4,25 +4,36 @@ Worker progress, thread identity, context usage and quota callbacks are processe
 by a per-Job ordered `SqliteJobEventQueue` in the Runner. This applies to the host
 bridge, isolated tenant Worker, Remote Worker and direct execution paths.
 
-- Successful callbacks still apply synchronously. On SQLite BUSY/LOCKED, the
-  callback and subsequent callbacks are buffered and retried asynchronously every
-  100 ms. Callback attempts temporarily set the connection busy timeout to zero
-  and restore it before returning; a lock must not block the Web event loop.
-- Buffering is limited to 4,096 callbacks, 16 MiB of payload and 30 seconds of
-  contention per queued callback. Non-contention errors are not retried.
-- The awaited Worker result is not finalized until buffered callbacks have been
-  persisted. Callback errors fail only the current execution; they cannot escape
-  a socket/IPC event handler or trigger an automatic model-turn replay.
-- Queue failure stops the affected execution. Terminal failure persistence has
-  an additional bounded asynchronous retry, and failures are logged with Job ID.
-  If storage stays unavailable beyond that retry, the persisted running row still
-  needs existing startup recovery; this is not a durable queue for a database
-  outage or Web restart.
-- Cancellation/Runner cleanup discards pending callbacks and clears retry timers.
-- `appendEvent` uses a savepoint for sequence allocation, event insertion and Job
-  timestamp update. A failed second write must not leave an event that will be
-  duplicated when its callback is retried. Existing enclosing transactions remain
-  owned by their callers.
+- Successful callbacks apply synchronously in an atomic transaction. Thread
+  claims and controlled-turn metadata use nested savepoints. BUSY/LOCKED attempts
+  set the SQLite busy timeout to zero and retry outside the event loop.
+- On the first contention, serialized callback inputs commit to a separate FULL
+  synchronous SQLite journal in `data/job-event-spool` (directory 0700, files
+  0600). No personal-context echoes, executable callbacks or commands are stored.
+  Once a journal exists, subsequent callbacks are journaled before being queued.
+- Each queue is limited to 4,096 callbacks and 16 MiB payload. Each journal has a
+  32 MiB physical page cap, and at most 16 journals may exist per instance,
+  including retained failures. A disk failure or capacity limit stops this
+  execution explicitly. No unbounded memory/disk buffering is permitted.
+- The original 30-second memory-only limit remains for callers without a journal.
+  A durably buffered queue may wait up to ten minutes per pending callback;
+  expiry still stops the affected execution. This is a persistence grace period,
+  not permission to hold an operational write transaction for ten minutes.
+- Callback effects and a main-DB high-water receipt commit atomically. Journal
+  acknowledgement follows that commit, so a crash between the two cannot
+  duplicate events. Completion waits for the journal to drain.
+- Cancellation, overflow or a write failure keeps already journaled progress.
+  Startup and a bounded periodic inactive-job pass replay only DB persistence,
+  with owner/session checks. Deleted owners are not recreated; older jobs cannot
+  overwrite a newer conversation's current session/context. Failed or interrupted
+  jobs gain refreshed recovery checkpoints. No journal can dispatch a model,
+  execute a tool, create a wake, or claim successful final delivery.
+- Extended outages still fail closed; terminal persistence and execution-exit
+  fencing retain their existing bounded retry/recovery behavior. Corrupt/unusable
+  journals are retained with body-free diagnostics, not silently discarded.
+- `appendEvent` still atomically allocates sequence, inserts the event and updates
+  Job metadata. The live SSE notification is observable after the synchronous
+  callback returns; restart replay is available through normal persisted history.
 
 Use supported application APIs for online data changes. When a scoped maintenance
 transaction is unavoidable, perform full-database scans and file operations
@@ -62,3 +73,26 @@ The finalization regression uses a second real SQLite connection to contend at
 each phase, including a writer held for over five seconds. It verifies event-loop
 responsiveness, one execution/message/file/completion event, deferred publication,
 newer-turn preservation and atomic context revision rollback.
+
+## Scoped terminal-history restoration
+
+`deploy/restore-conversation.py` restores only an explicitly selected owner and
+conversation from a read-only snapshot. Prepare original-file inventory and the
+recovery notice first; preview by default, `--apply` is required to write. It
+checks targeted references outside the transaction, preserves completed jobs,
+clears obsolete native bindings, imports no live queue/wake/workflow, and uses a
+MAX upsert for trigger-maintained event sequence watermarks. A deadline aborts
+SQL work (default 1.5 seconds; maximum 2 seconds), with a separate bounded lock
+acquisition budget. Filesystem/fsync latency cannot be given a hard SQLite
+transaction-duration guarantee; after interruption consult the in-DB receipt.
+
+The base rows are staged with `deleted_at` set and `deletion_state=restoring`;
+APIs, normal deletion GC and event pruning exclude them. Event batches contain
+at most 128 rows and yield between commits. The in-DB plan hash and offset
+advance with each batch, so a killed client can resume precisely. All target-row
+comparisons happen outside write transactions. Only the final short transaction
+clears the staging state and marks the receipt complete; independent-connection
+verification follows. Matching retry verifies the same data without re-importing. Mismatched IDs/plans fail closed. No whole-table foreign-key scan,
+file copy, archive extraction or checksum runs under the write lock. The tool
+removes only fresh empty workflow bookkeeping created by historical job INSERT
+triggers inside the still-uncommitted import; it does not release live workflows.

@@ -287,7 +287,7 @@ export class HostRootWorkerClient {
 
   claudeAccounts(userId: string, request: ClaudeAccountRequest): Promise<ClaudeAccountResult> {
     const requestId = crypto.randomUUID();
-    return this.singleRequest({type:'claude_accounts',requestId,userId,...request}, message => message.type==='claude_accounts_result' && message.requestId===requestId ? {state:message.state,login:message.login,catalog:message.catalog}:undefined,undefined,60_000);
+    return this.singleRequest({type:'claude_accounts',requestId,userId,...request}, message => message.type==='claude_accounts_result' && message.requestId===requestId ? {state:message.state,login:message.login,catalog:message.catalog,usage:message.usage}:undefined,undefined,60_000);
   }
 
   geminiAccounts(userId: string, request: GeminiAccountRequest): Promise<GeminiAccountResult> {

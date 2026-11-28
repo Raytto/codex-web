@@ -61,3 +61,18 @@ for(const conservative of [true,false])test(`${conservative?'conservative':'norm
   }
  }finally{db.close();fs.rmSync(root,{recursive:true,force:true});}
 });
+
+test('background conversion includes an owned retained generation behind a restored local/gen0 row',async()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'storage-retained-pass-')),db=new AppDatabase(path.join(root,'data'),undefined,false);
+ try{
+  const lifecycleRoot=path.join(root,'lifecycle');fs.mkdirSync(lifecycleRoot);const catalog=new StorageCatalog(db.sqlite),cid=crypto.randomUUID();db.createConversation(cid,'fixture');
+  db.sqlite.prepare(`INSERT INTO storage_legacy_generations(kind,subject_id,generation,user_id,manifest_json,manifest_sha256,remote_drive,remote_path,archive_sha256,archive_bytes,verified_at)
+   VALUES('conversation',?,1,?,'{}',?,'fixture','/fixture',?,1,?)`).run(cid,LEGACY_USER_ID,'a'.repeat(64),'b'.repeat(64),Date.now());
+  const calls:Array<[string,number|undefined]>=[];
+  const host={db:db.sqlite,catalog,roots:{lifecycleRoot},policy:{graceMs:3*STORAGE_DAY},inventory:()=>({}),writeIndex:()=>{},importConversation:async(id:string,generation?:number)=>{calls.push([id,generation]);},legacyRoots:{}} as unknown as StorageHost;
+  const result=await runStorageMaintenance(host,{conservative:true,maxItems:1});assert.equal(result.operationsAttempted,1);assert.equal(result.legacyImported,1);assert.deepEqual(calls,[[cid,1]]);
+  assert.equal(db.sqlite.prepare('SELECT generation FROM conversation_storage WHERE conversation_id=?').get(cid)!.generation,0);
+  db.sqlite.prepare('UPDATE storage_legacy_generations SET user_id=? WHERE subject_id=?').run('different-owner',cid);
+  const mismatched=await runStorageMaintenance(host,{conservative:true,maxItems:1});assert.equal(mismatched.legacyImported,0);assert.equal(calls.length,1);
+ }finally{db.close();fs.rmSync(root,{recursive:true,force:true});}
+});

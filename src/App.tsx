@@ -1,4 +1,8 @@
 import { browserStorage } from "./browser-storage";
+import { replyStatusDescription, parseReplyStatus } from "../server/reply-status";
+import { ReplyStatusLink } from "./reply-status-label";
+import {CallPreview,openCallPreview} from './call-preview';
+import {ClaudeUsagePanel} from './claude-usage-panel';
 import { ProcessChoices } from "./ProcessChoices";
 import { instance, BrandIcon } from "./instance";
 import {ConversationVoiceProvider,ConversationVoiceWorkspace,ConversationCallControl,useConversationCallActive} from './conversation-voice';
@@ -3971,6 +3975,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     return <div
     key={conversation.id}
     className={`conversation-row ${!judgmentVisible && !opportunityVisible && !recurringView && !paraVisible && selectedId === conversation.id ? "active" : ""} ${conversation.pinned_at ? "pinned" : ""} ${conversation.has_unread_result ? "unread" : ""} ${taskMenu?.conversationId === conversation.id ? "menu-open" : ""} ${draggedConversation?.id === conversation.id ? "dragging" : ""} ${conversationDropTarget?.id === conversation.id ? `drop-${conversationDropTarget.placement}` : ""}`}
+    data-reply-status={conversation.latest_reply_status ?? "unknown"}
     draggable={Boolean(projectId && !query)}
     aria-grabbed={projectId ? draggedConversation?.id === conversation.id : undefined}
     onDragStart={projectId ? (event) => beginConversationDrag(event, conversation, projectId) : undefined}
@@ -3996,7 +4001,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       onPointerUp={endTouchDrag}
       onPointerCancel={cancelTouchDrag}
     ><GripVertical size={12} /></span>}
-    <button className="conversation-select" onClick={() => projectId ? selectProjectConversation(projectId, conversation.id) : selectConversation(conversation)}>
+    <button className="conversation-select" title={conversation.has_unread_result ? replyStatusDescription(conversation.latest_reply_status) : undefined} aria-label={conversation.has_unread_result ? `${conversation.title}，${replyStatusDescription(conversation.latest_reply_status)}` : undefined} onClick={() => projectId ? selectProjectConversation(projectId, conversation.id) : selectConversation(conversation)}>
       <span>{conversation.title}</span>
       {conversation.pinned_at && <Pin className="conversation-pin-icon" size={14} strokeWidth={2.4} role="img" aria-label="已置顶" />}
       {isConversationUploading(conversation.id)
@@ -4276,7 +4281,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       onMenu={() => setSidebarOpen(true)}
       onOpenConversation={(id, engineId) => { setParaVisible(false); setOpportunityVisible(false); setSidebarOpen(false); selectProjectConversation(engineId, id); void refreshList(false, engineId); }} />}
     {recurringView && projects.find(p => p.id === recurringView.projectId) && <RecurringWorkspace onJudgment={features.judgmentBook ? id=>openJudgments(id):undefined} onOpportunity={features.opportunityCards ? id => openOpportunities(id) : undefined} loading={recurringLoading} loadError={recurringError} project={projects.find(p => p.id === recurringView.projectId)!} tasks={recurringTasks.filter(t => t.project_id === recurringView.projectId)} taskId={recurringView.taskId} onOpen={id => openRecurring(recurringView.projectId, id)} onChanged={refreshRecurring} onMenu={() => setSidebarOpen(true)} onDirty={markRecurringDirty} onConversation={id => { selectProjectConversation(recurringView.projectId, id); void refreshList(false, recurringView.projectId); }} />}
-    <ConversationVoiceProvider onActivityChange={handleRealtimeVoiceActivity} recordingBusy={voiceInputActive} conversationId={selectedId} enabled={Boolean(session.dotEligible)} workspaceVisible={!(judgmentVisible || opportunityVisible || recurringView || (features.paraBoard && paraVisible))} onOpen={id=>{setJudgmentVisible(false);setOpportunityVisible(false);setParaVisible(false);setRecurringView(null);setConversationRoute({...readConversationLocation(conversationLocation(window.location.href,id)),fromHistory:true});}}><DotProvider conversationId={selectedId} enabled={Boolean(session.dotEligible)}><main style={judgmentVisible || opportunityVisible || recurringView || (features.paraBoard && paraVisible) ? { display: "none" } : undefined} className={`workspace ${currentDetail?.pendingPrompts.length ? "has-pending-queue" : ""}`}>
+    <ConversationVoiceProvider onActivityChange={handleRealtimeVoiceActivity} recordingBusy={voiceInputActive} conversationId={selectedId} enabled={Boolean(session.dotEligible)} workspaceVisible={!(judgmentVisible || opportunityVisible || recurringView || (features.paraBoard && paraVisible))} onOpen={id=>{setJudgmentVisible(false);setOpportunityVisible(false);setParaVisible(false);setRecurringView(null);setConversationRoute({...readConversationLocation(conversationLocation(window.location.href,id)),fromHistory:true});}}><CallPreview renderReader={id=><FilePreviewPage key={id} fileId={id} userInitials={resolveAccountIdentity(session).initials} onSessionExpired={onLogout} resolvedTheme={resolveTheme(themePreference,window.matchMedia("(prefers-color-scheme: dark)").matches)} themePreference={themePreference} onThemePreferenceChange={onThemePreferenceChange}/>}/><DotProvider conversationId={selectedId} enabled={Boolean(session.dotEligible)}><main style={judgmentVisible || opportunityVisible || recurringView || (features.paraBoard && paraVisible) ? { display: "none" } : undefined} className={`workspace ${currentDetail?.pendingPrompts.length ? "has-pending-queue" : ""}`}>
       <header className="workspace-header workspace-context-header" ref={workspaceHeaderRef}>
         <div className="workspace-header-row">
           <button className="icon-button context-round-button mobile-only" onClick={() => setSidebarOpen(true)} aria-label="打开侧栏"><Menu size={19} /></button>
@@ -4334,6 +4339,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
                   <Gauge size={16} /><span><small>套餐额度</small><strong>{currentDetail ? currentDetail.packageQuota ? `${Math.round(currentDetail.packageQuota.remainingPercent)}%` : "暂无数据" : "读取中…"}</strong></span>
                 </div>}
                 {showingGeminiMetrics && conversationMenuOpen && currentProject?.executor_id && <AntigravityUsagePanel key={currentProject.executor_id} executorId={currentProject.executor_id} />}
+                {showingClaudeMetrics && conversationMenuOpen && currentProject?.executor_id && <ClaudeUsagePanel key={currentProject.executor_id} executorId={currentProject.executor_id} />}
               </div>
               </>}
             </div>
@@ -5051,7 +5057,10 @@ function AssistantFileLink({ href, children }: { href?: string; children?: React
   return <a href={resolved.href} target="_blank" rel="noreferrer">{children}</a>;
 }
 
-const assistantMarkdownComponents = { a: AssistantFileLink };
+const assistantMarkdownComponents = { a: AssistantStatusLink };
+function AssistantStatusLink(props: React.ComponentProps<typeof AssistantFileLink>) {
+  return <ReplyStatusLink {...props} fallback={AssistantFileLink} />;
+}
 
 function AssistantMarkdown({ content, files, citationFiles, messageId, remoteFileFetchEnabled, onFetchRemoteFile }: AssistantFileLinkContextValue & {
   content: string;
@@ -5122,6 +5131,7 @@ function AssistantCopyButton({ content, messageId }: { content: string; messageI
 }
 
 function isErrorNoticeMessage(message: { role: string; content: string }): boolean {
+  if (message.role === "assistant" && /^\[(?:失败|已中断)\]\(#pp-status-(?:failure|pending)\)/.test(message.content)) return false;
   return message.role === "system"
     || (message.role === "assistant" && /(?:本轮已经开始执行，但随后连接中断|服务重启而中断)/.test(message.content));
 }
@@ -5139,7 +5149,7 @@ function Chat({ detail, activities, activitiesLoading, sending, loadingOlderMess
     ? detail.latestJob.error?.trim() ?? ""
     : "";
   const hasPersistedErrorNotice = Boolean(latestJobError && detail.messages.some((message) => {
-    if (!isErrorNoticeMessage(message)) return false;
+    if (!isErrorNoticeMessage(message) && !(message.role === "assistant" && ["failure", "pending"].includes(parseReplyStatus(message.content) ?? ""))) return false;
     return message.content === latestJobError
       || message.content.includes(latestJobError)
       || latestJobError.includes(message.content);
@@ -5311,6 +5321,12 @@ function ProcessPanel({ activities, loading, runningModel, workflow, activeAttem
 
   return <div className={`activity-card${compact ? " activity-compact" : ""}`} role="status" aria-live="polite">
     <div className="activity-title">{waitingForWorkflow || idleWorkflow ? <Clock size={17} /> : <LoaderCircle className="spin" size={17} />}<strong>{workflowTitle ?? (queued ? "正在排队" : retrying ? "正在自动重试" : "正在处理")}</strong><span title={workflow?.waitingFor || workflow?.reason || undefined}>{workflowHint ?? (queued ? (queueStatus?.label || (queueStatus?.jobsAhead ? `前面还有 ${queueStatus.jobsAhead} 个任务，完成后自动开始` : "即将自动开始")) : retrying ? latestStatus?.label : starting ? "正在准备执行" : (runningModel?.startsWith("claude:") ? "可引导或排队；引导在当前工具完成后处理" : runningModel?.startsWith("antigravity:") ? "阶段说明和具体操作会在下方实时更新" : runningModel ? "完成前持续保留，可随时引导" : "完成前持续保留，补充消息可加入队列"))}</span></div>
+    {workflow?.waitDetails && <details className="workflow-wait-details"><summary>查看等待原因与恢复入口</summary>
+      <p>负责继续：{workflow.waitDetails.continuation?.owner_label || workflow.waitDetails.title}（{workflow.waitDetails.external ? "外部原任务" : "原会话任务"}）</p>
+      <p>最近进展：{workflow.waitDetails.reason || workflow.waitDetails.phase} · <time>{formatFullDateTime(workflow.waitDetails.updatedAt)}</time></p>
+      <p>{workflow.waitDetails.continuation?.detail || (workflow.waitDetails.external ? "由原所有者继续。尚未绑定自动接续，请在原来源会话核验并登记原任务的持久等待；名额继续保留。" : "前序完整验收且执行退出后，本项自动继续。")}</p>
+      {workflow.waitDetails.continuation && <><p>接续状态：{({pending:"等待调度器发送接续通知",retry:"通知失败，自动重试中",delivered:"已送达原会话",recovery:"需要核验原等待"} as Record<string,string>)[workflow.waitDetails.continuation.state]} · {formatFullDateTime(workflow.waitDetails.continuation.updated_at)}</p><a href={workflow.waitDetails.continuation.conversation_url} target="_blank" rel="noopener noreferrer">打开原会话核验与恢复</a></>}
+    </details>}
     {!idleWorkflow && plan?.items && <div className="process-plan"><div className="process-section-title"><strong>执行计划</strong><span>{completedPlanItems}/{plan.items.length}</span></div><ul>
       {plan.items.map((item, index) => <li className={item.completed ? "completed" : index === completedPlanItems ? "current" : ""} key={`${item.text}-${index}`}><span>{item.completed ? <Check size={12} /> : index === completedPlanItems ? <LoaderCircle className="spin" size={12} /> : index + 1}</span><p>{item.text}</p></li>)}
     </ul></div>}
@@ -5418,7 +5434,7 @@ function openFetchedFile(file: WorkFile, newTab: Window | null = null) {
     : reader === "markdown" || isBrowserPreviewable(file) ? fileUrl(file) : "";
   if (target) {
     if (newTab) newTab.location.replace(target);
-    else window.location.assign(target);
+    else if(!openCallPreview(target)) window.location.assign(target);
   } else {
     newTab?.close();
     triggerFileDownload(file);
@@ -5807,7 +5823,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
     return voice.transcriptionConversationId === conversationId && voice.transcriptionPendingPromptId === (editingPending?.id ?? null)
       ? voice.transcriptionIds : [];
   }
-  function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); voice.state === "recording" ? finishRecording(true) : onSend(undefined, currentVoiceTranscriptionIds()); } }
+  function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); voice.state === "recording" ? finishRecording(true) : voice.canSendPending ? voice.sendPending() : onSend(undefined, currentVoiceTranscriptionIds()); } }
   const selectedModelOption = agentOptions?.models.find((model) => model.id === selectedModel);
   const effortOptions = modelReasoningOptions(agentOptions, selectedModel);
   const modelOptions = modelMenuOptions(agentOptions);
@@ -5880,7 +5896,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
     <ConversationVoicePanel voice={voice} />
     <div className="composer-actions"><div className="composer-primary-actions"><button type="button" className="attach-button" onClick={() => fileInput.current?.click()} disabled={submitting} title="添加文件" aria-label="添加文件"><Paperclip size={17} /><span>添加文件</span></button><input ref={fileInput} type="file" multiple hidden onChange={(e) => { addFiles(e.target.files); e.currentTarget.value = ""; }} />
       <SettingMenu className="model" label="模型" value={selectedModel} options={modelOptions} placeholder="加载中" unavailableValueLabel={agentOptions ? `${selectedModel}（当前不可用）` : undefined} title={selectedModelOption?.description || "选择任务使用的模型"} disabled={submitting || selectionSaving || !agentOptions} open={openSettingMenu === "model"} onOpenIntent={() => setSettingMenuIntent(true)} onOpenIntentCancel={() => setSettingMenuIntent(false)} onOpenChange={(open) => {
-        if (open) window.dispatchEvent(new Event("pp-agent-models-changed"));
+        if (open) window.dispatchEvent(new Event("codex-web-models-changed"));
         setOpenSettingMenu((current) => open ? "model" : current === "model" ? null : current);
       }} onChange={onModelChange} />
       <SettingMenu className="effort" label="思考" value={reasoningEffort} options={effortOptions} placeholder="加载中" title="选择模型的思考深度" disabled={submitting || selectionSaving || effortOptions.length === 0} open={openSettingMenu === "effort"} onOpenIntent={() => setSettingMenuIntent(true)} onOpenIntentCancel={() => setSettingMenuIntent(false)} onOpenChange={(open) => {
@@ -5892,7 +5908,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
         {active && <ConversationCallControl conversationId={conversationId} disabled={submitting || selectionSaving || voice.starting || voice.state !== "idle"} />}
         {primaryAction === "stop" && onCancel
           ? <button type="button" className="send-button stop" onClick={onCancel} title="停止当前显示的任务" aria-label="停止当前显示的任务"><Square size={15} fill="currentColor" /></button>
-          : <button type="button" className="send-button" onClick={() => voice.state === "recording" ? finishRecording(true) : onSend(undefined, currentVoiceTranscriptionIds())} disabled={submitting || selectionSaving || draftUploads.length > 0 || voice.state === "transcribing" || (voice.state !== "recording" && !input.trim() && !askAgentQuote && files.length === 0 && draftFiles.length === 0 && !hasRetainedEditingFile)} title={voice.state === "recording" ? "发送语音" : "发送"} aria-label={voice.state === "recording" ? "发送语音" : "发送"}>{submitting || voice.state === "transcribing" ? <LoaderCircle className="spin" size={17} /> : <ArrowUp size={18} />}</button>}
+          : <button type="button" className="send-button" onClick={() => voice.state === "recording" ? finishRecording(true) : voice.canSendPending ? voice.sendPending() : onSend(undefined, currentVoiceTranscriptionIds())} disabled={submitting || selectionSaving || draftUploads.length > 0 || (voice.state === "transcribing" && !voice.canSendPending) || (voice.state !== "recording" && !voice.canSendPending && !input.trim() && !askAgentQuote && files.length === 0 && draftFiles.length === 0 && !hasRetainedEditingFile)} title={voice.state === "recording" ? "发送语音" : "发送"} aria-label={voice.state === "recording" ? "发送语音" : "发送"}>{submitting || (voice.state === "transcribing" && !voice.canSendPending) ? <LoaderCircle className="spin" size={17} /> : <ArrowUp size={18} />}</button>}
       </div>
     </div>
   </div>

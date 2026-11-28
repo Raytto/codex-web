@@ -83,7 +83,7 @@ export type Conversation = {
   // Queued work is always visible; explicit completion states apply only with a finite cap.
   workflow_state?: "queued" | "active" | "blocked" | "closing" | "completed" | "aborted" | null;
   is_dot_coordinator?: number;
-  id: string; project_id: string | null; title: string; title_source: "default" | "ai" | "manual" | "legacy"; status: "idle" | "running"; external_status: "idle" | "running"; sync_origin: "codex_web" | "codex_app"; remote_updated_at: number; pinned_at: string | null; sidebar_order: number; has_unread_result: number; unread_anchor_message_id: string | null; has_pending_work: number; active_wake_count: number; next_wake_at: string | null; active_wake_mode: WakePlan["mode"] | null; active_wake_label: string | null; project_move_blocked: number; rollout_bytes: number | null; last_active_at: string; cold_storage_state: "local" | "uploading" | "remote_verified" | "evicting" | "cold" | "restoring" | "error"; cold_storage_generation: number; cold_storage_revision: number; cold_storage_manifest_sha256: string | null; cold_storage_archive_sha256: string | null; cold_storage_archive_bytes: number | null; cold_storage_remote_path: string | null; cold_storage_error: string | null; archived_at: string | null; created_at: string; updated_at: string;
+  id: string; project_id: string | null; title: string; title_source: "default" | "ai" | "manual" | "legacy"; status: "idle" | "running"; external_status: "idle" | "running"; sync_origin: "codex_web" | "codex_app"; remote_updated_at: number; pinned_at: string | null; sidebar_order: number; has_unread_result: number; latest_reply_status?: "success" | "failure" | "pending" | null; latest_reply_message_id?: string | null; unread_anchor_message_id: string | null; has_pending_work: number; active_wake_count: number; next_wake_at: string | null; active_wake_mode: WakePlan["mode"] | null; active_wake_label: string | null; project_move_blocked: number; rollout_bytes: number | null; last_active_at: string; cold_storage_state: "local" | "uploading" | "remote_verified" | "evicting" | "cold" | "restoring" | "error"; cold_storage_generation: number; cold_storage_revision: number; cold_storage_manifest_sha256: string | null; cold_storage_archive_sha256: string | null; cold_storage_archive_bytes: number | null; cold_storage_remote_path: string | null; cold_storage_error: string | null; archived_at: string | null; created_at: string; updated_at: string;
 };
 export type Executor = {
   id: string;
@@ -422,7 +422,7 @@ export type ConversationDetail = {
   pendingPrompts: PendingPrompt[];
   editingPrompt: PendingPrompt | null;
   composerDraft: ComposerDraft | null;
-  workflow?: {waitingFor?:string|null; id:string; state:string; phase:string; reason:string; seq:number; title:string; recovery?:{phase:"terminal"|"executing"|"exit_unverified"|"waiting_capacity"|"pending_acceptance"|"waiting_continuation"|"ready_to_resume"}} | null;
+  workflow?: {waitDetails?:{id:string;title:string;phase:string;reason:string;updatedAt:string;external:boolean;continuation:{owner_label:string;conversation_url:string;state:string;attempts:number;updated_at:string;detail:string}|null}|null;waitingFor?:string|null; id:string; state:string; phase:string; reason:string; seq:number; title:string; recovery?:{phase:"terminal"|"executing"|"exit_unverified"|"waiting_capacity"|"pending_acceptance"|"waiting_continuation"|"ready_to_resume"}} | null;
   workflowCapacity?: number;
   wakePlan: WakePlan | null;
   wakeEvents: WakeEvent[];
@@ -618,6 +618,7 @@ export const api = {
   activateGeminiAccount: (executorId: string, accountId: string) => request<GeminiAccountsState>(`/gemini-accounts/${encodeURIComponent(accountId)}/activate`, { method: "POST", body: JSON.stringify({ executorId }) }),
   deleteGeminiAccount: (executorId: string, accountId: string) => request<GeminiAccountsState>(`/gemini-accounts/${encodeURIComponent(accountId)}?executorId=${encodeURIComponent(executorId)}`, { method: "DELETE" }),
   claudeAccounts: (executorId: string) => request<ClaudeAccountsState>(`/claude-accounts?executorId=${encodeURIComponent(executorId)}`),
+  claudeUsage: (executorId: string, refresh = false) => request<import("../server/claude-usage-types.js").ClaudeUsage>(`/claude-accounts/usage?${new URLSearchParams({ executorId, ...(refresh ? { refresh: "1" } : {}) })}`),
   beginClaudeAccountLogin: (executorId: string, label: string) => request<{ login: ClaudeAccountLogin }>("/claude-accounts/logins", { method: "POST", body: JSON.stringify({ executorId, label }) }),
   claudeAccountLoginStatus: (executorId: string, loginId: string) => request<{ login: ClaudeAccountLogin }>(`/claude-accounts/logins/${encodeURIComponent(loginId)}?executorId=${encodeURIComponent(executorId)}`),
   submitClaudeAccountLoginCode: (executorId: string, loginId: string, code: string) => request<{ login: ClaudeAccountLogin }>(`/claude-accounts/logins/${encodeURIComponent(loginId)}/code`, { method: "POST", body: JSON.stringify({ executorId, code }) }),

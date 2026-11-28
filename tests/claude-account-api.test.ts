@@ -24,9 +24,11 @@ test("Claude account routes retain owner-only authorization, CSRF, node scope an
   const state = { accounts: [], activeAccountId: null, runtimeAvailable: false, loginAvailable: true };
   t.mock.method(instance.runner, "claudeAccounts", async (userId: string, operation: ClaudeAccountRequest, executorId: string) => { calls.push({ userId, request: operation, executorId }); return { state }; });
   await request(instance.app).get("/api/claude-accounts").expect(401);
+  await request(instance.app).get("/api/claude-accounts/usage").expect(401);
   const tenant = request.agent(instance.app);
   const tenantSession = await tenant.post("/api/auth/login").send({ username: "tenant", password: "Tenant-Test-2026!" }).expect(200);
   await tenant.get("/api/claude-accounts").expect(403);
+  await tenant.get("/api/claude-accounts/usage").expect(403);
   await tenant.post("/api/claude-accounts/logins").set("X-CSRF-Token", tenantSession.body.csrfToken).send({ label: "test" }).expect(403);
   assert.equal(calls.length, 0);
   const owner = request.agent(instance.app);
@@ -41,5 +43,17 @@ test("Claude account routes retain owner-only authorization, CSRF, node scope an
   assert.equal(calls.length, 1);
   await owner.post(`/api/claude-accounts/logins/${id}/code`).set("X-CSRF-Token", login.body.csrfToken).send({ code: "fixture-code" }).expect(200);
   assert.equal(calls[1]!.request.action, "login_code"); assert.equal(calls[1]!.request.loginId, id);
+  await owner.get('/api/claude-accounts/usage?refresh=wrong').expect(400);
+  await owner.get('/api/claude-accounts/usage?executorId=nonexistent').expect(404);
+  await owner.get('/api/claude-accounts/usage?executorId=a&executorId=b').expect(400);
+  await owner.get('/api/claude-accounts/usage').expect(503); // Old host must not fake an empty quota.
+  const usage = { accountId: null, accountLabel: null, state: 'unavailable', windows: [], updatedAt: null, checkedAt: null, retryAt: null };
+  t.mock.method(instance.runner, 'claudeAccounts', async (_userId: string, operation: ClaudeAccountRequest, executorId: string) => {
+    assert.equal(operation.action, 'usage'); assert.equal(operation.refresh, true); assert.equal(executorId, HOST_EXECUTOR_ID); return { usage };
+  });
+  const result = await owner.get('/api/claude-accounts/usage?refresh=1').expect(200);
+  assert.deepEqual(result.body, usage); assert.match(result.headers['cache-control'], /no-store/);
+  t.mock.method(instance.runner, 'claudeAccounts', async () => { throw new Error('Bearer private-fixture'); });
+  const failure = await owner.get('/api/claude-accounts/usage').expect(503); assert.doesNotMatch(JSON.stringify(failure.body), /private-fixture|Bearer/);
 });
 

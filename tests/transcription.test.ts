@@ -328,7 +328,7 @@ test("voice stage diagnostics distinguish preparation/provider time without tran
     fs.writeFileSync(path.join(service.audioRoot, source), "fixture");
     await service.transcribe(source, { draftText: "private draft sentinel", personalizedTerms: ["private terminology sentinel"] });
     const marks = logs.mock.calls.filter((call) => call.arguments[0] === "[voice-timing]").map((call) => JSON.parse(String(call.arguments[1])));
-    assert.deepEqual(marks.map((mark) => mark.stage), ["prepare_start", "prepare_done", "context_done", "upstream_start", "upstream_headers", "transcription_done"]);
+    assert.deepEqual(marks.map((mark) => mark.stage), ["prepare_start", "prepare_done", "waiting_budget", "context_done", "upstream_start", "upstream_headers", "transcription_done"]);
     assert.ok(marks.every((mark) => Number.isFinite(mark.elapsedMs) && mark.elapsedMs >= 0));
     assert.match(marks[1].servedAudioId, /^[a-f0-9-]{36}$/);
     assert.ok(marks.every((mark) => mark.audioId === source.split(".")[0]));

@@ -108,3 +108,67 @@ For an explicitly reviewed normal-mode service, set `STORAGE_MAINTENANCE_MODE=no
 ## Managed AGY native units
 
 The optional host lifecycle can inventory only registered local AGY accounts and native IDs established by engine/job bindings. SQLite native units are checked against their supported schema and identity before archive or restore. Account/runtime locks prevent launching or deleting the same profile during lifecycle operations. Active jobs, open files, references, leases, verified cloud presence and the real quarantine duration continue to block unsafe release. Restoring keeps the same account and native conversation identity; missing cold originals cannot silently start an empty conversation. Unmanaged or unsupported records fail closed. This code capability and its synthetic tests do not establish real cloud restoration or natural three-day physical reclamation for a fresh installation.
+
+
+## Legacy retries and native coverage (2026-11-23)
+
+Legacy conversion keeps the existing global one-object cap and foreground yield.
+Unresolved failures older than a day receive a retry ahead of never-attempted
+backlog; a failed retry records its actual attempt time and lets fresh backlog
+proceed. Transport/SQLite failures during streaming conversion retain their safe
+diagnostic instead of being reported as archive corruption. The old package is
+not verified until every member and the complete ciphertext pass validation.
+
+Missing registered files can convert their own verified conversation package in
+the same bounded slot. A conversion without an exact verified file mapping remains
+blocked. Native families use actual parent/child metadata, account ownership and
+exact indexed paths to already verified cloud members. A missing unrelated old
+session cannot block a healthy family. Older v1/v2 packages do not contain lineage
+snapshots: real surviving index rows may be reused, but absent rows are never
+invented. An entirely dormant, already converted original stays covered without
+an empty synthetic unit. Restoring an indexless legacy rollout validates its real
+session identity and parent metadata before reporting resume success.
+
+Native scans enroll real rollout paths before unit archival, so historical
+unregistered files enter coverage and access observation. Unknown access starts
+at actual enrollment; scans preserve existing usage times. Registration, pending
+protection, verified cloud coverage, isolation and physical release remain
+different outcomes. Preserve a fixed historical cohort and report unmatched or
+changed files explicitly; do not turn unknowns into zero remaining bytes.
+
+## Observer contention and retained legacy generations (2026-11-26)
+
+The observer's refresh cursor advances in materialized 128-row pages and retries
+only the current item, page or final watch configuration. Completed filesystem
+checks and issue writes are not replayed from the beginning after a later BUSY.
+The event loop drains helper output between pages. Usage remains FIFO, including
+separate readers of the same item, with the existing 8 MiB pending limit and
+fsynced helper markers.
+
+A 45-second retry window now reports `storage_monitor_writer_blocked` with the
+operation, elapsed wait and pending bytes, then yields before continuing that
+same step. Recovery reports `storage_monitor_writer_recovered`. A contended
+application writer does not become free when the observer restarts, so BUSY
+alone no longer terminates an otherwise observing helper. The heartbeat and
+ready acknowledgement stay behind pending usage; they must not claim current
+coverage while persistence is blocked. Actual helper failure, queue overflow,
+non-BUSY failure and process handoff still fail closed and retain real gap
+protection. These queues are bounded memory, not a new durable task scheduler;
+forced process loss still requires marker reconciliation and a genuine gap.
+
+Conversation conversion also considers immutable `storage_legacy_generations`
+when the current row was reset by an explicitly scoped historical restoration.
+Selection and final commit recheck the live account owner, exact generation,
+manifest/cipher hashes, path and size. The entire archive is still verified.
+Conversion preserves current conversation state and newer local originals;
+a historical native member cannot prove coverage of a later, larger missing
+rollout or restore an intentionally cleared native session binding.
+
+A previously downloaded ciphertext may be staged under the private lifecycle
+root at `legacy-cipher-cache/<userId>/<archiveSha256>.age`. Conversion resolves a
+safe non-symlink member, opens it without following links, and still runs the
+entire cipher/manifest/member validation. Invalid cached input remains an
+explicit failure; it is never trusted by filename or silently downloaded again.
+Successful reuse records `legacy_ciphertext_cache_verified`. Cache entries are
+rebuildable maintenance inputs; operators remove only their own exact staged
+copy after accepted conversion, retaining the original recovery material.

@@ -3,7 +3,8 @@ import https from "node:https";
 import type { Agent } from "node:http";
 import proxyAgent from "https-proxy-agent";
 import { setTimeout as delay } from "node:timers/promises";
-import { selectCodexEgress } from "./codex-egress.js";
+import { selectCodexEgress, resolveCodexEgressChoice } from "./codex-egress.js";
+import type { TranscriptionBudget } from "./transcription-budget.js";
 import type { AppConfig } from "./config.js";
 
 export class TranscriptionError extends Error {
@@ -15,23 +16,32 @@ export const OPENAI_TRANSCRIPTION_MAX_BYTES = 25_000_000;
 
 /** Explicit transport: Node fetch does not inherit HTTP_PROXY on supported runtimes.
  * Use the same CONNECT agent as Live, never redirect credentials or fall back direct. */
-export async function openaiTranscriptionFetch(url: string, init: RequestInit, proxy: string): Promise<Response> {
-  const signal = init.signal ?? AbortSignal.timeout(90_000);
+export async function openaiTranscriptionFetch(url: string, init: RequestInit, proxy: string, timing: Timing = () => {}): Promise<Response> {
+  const signal = init.signal ?? AbortSignal.timeout(120_000);
   let proxyUrl: string | null = proxy === "direct" ? null : proxy;
-  if (proxy === "codex") {
-    const egress = await selectCodexEgress({ signal });
+  if (proxy === "codex-backup") {
+    try { proxyUrl = resolveCodexEgressChoice("backup").proxyUrl; }
+    catch { throw new TranscriptionError("语音识别备用代理未配置，已停止连接。", 503); }
+    timing("proxy_selected", { route: "backup" });
+  } else if (proxy === "codex") {
+    const egress = await selectCodexEgress({ signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
     if (!egress.proxyUrl) throw new TranscriptionError("语音识别代理未配置，已停止连接。", 503);
     proxyUrl = egress.proxyUrl;
+    timing("proxy_selected", { route: egress.kind });
   }
   const agent = proxyUrl ? proxyAgent(proxyUrl) : undefined;
   try {
     const wire = new Request(url, init);
     const body = Buffer.from(await wire.arrayBuffer());
     return await new Promise<Response>((resolve, reject) => {
+      let connectTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearTimers = () => { clearTimeout(connectTimer); req.setTimeout(0); };
       const req = https.request(url, {
         method: "POST", agent: agent as unknown as Agent | undefined, signal,
         headers: { ...Object.fromEntries(wire.headers), "content-length": String(body.length) },
       }, res => {
+        clearTimers();
+        timing("response_headers", { server: String(res.headers["server"] ?? "").replace(/[^a-zA-Z0-9._-]/g, "").slice(0,80), edge: String(res.headers["cf-ray"] ?? "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0,80), status: res.statusCode ?? 502, requestId: String(res.headers["x-request-id"] ?? "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0,128) });
         const chunks: Buffer[] = [];
         let bytes = 0;
         res.on("data", (chunk: Buffer) => {
@@ -42,6 +52,7 @@ export async function openaiTranscriptionFetch(url: string, init: RequestInit, p
         res.on("error", reject);
         res.on("end", () => {
           try {
+            timing("response_complete", { bytes });
             resolve(new Response([204,205,304].includes(res.statusCode ?? 0) ? null : Buffer.concat(chunks), {
               status: res.statusCode ?? 502,
               headers: Object.fromEntries(Object.entries(res.headers).filter(([,v]) => v !== undefined).map(([k,v]) => [k, String(v)])),
@@ -49,7 +60,14 @@ export async function openaiTranscriptionFetch(url: string, init: RequestInit, p
           } catch (error) { reject(error); }
         });
       });
-      req.on("error", reject);
+      req.on("error", error => { clearTimers(); reject(error); });
+      connectTimer = setTimeout(() => req.destroy(new Error("Transcription connection timeout")), 30_000);
+      req.on("socket", socket => {
+        const connected = () => { clearTimeout(connectTimer); timing("tls_connected"); req.setTimeout(60_000, () => req.destroy(new Error("Transcription upload stalled"))); };
+        if ((socket as typeof socket & { encrypted?: boolean; secureConnecting?: boolean }).encrypted && (socket as typeof socket & { secureConnecting?: boolean }).secureConnecting === false) connected();
+        else socket.once("secureConnect", connected);
+      });
+      req.once("finish", () => { clearTimers(); timing("upload_flushed", { bytes: body.length }); });
       req.end(body);
     });
   } finally { agent?.destroy(); }
@@ -58,7 +76,7 @@ export async function openaiTranscriptionFetch(url: string, init: RequestInit, p
 export async function transcribeOpenAI(input: {
   config: AppConfig; filePath: string; prompt: string; keywords: string[];
   timing: Timing; retryDelays: readonly number[]; options: TranscriptionOptions;
-  fetch?: typeof fetch;
+  fetch?: typeof fetch; budget?: TranscriptionBudget; transport?: typeof openaiTranscriptionFetch;
 }): Promise<string> {
   const { config, options, timing } = input;
   if (fs.statSync(input.filePath).size > OPENAI_TRANSCRIPTION_MAX_BYTES)
@@ -77,18 +95,21 @@ export async function transcribeOpenAI(input: {
   for (const keyword of input.keywords) form.append("keywords[]", keyword);
   for (const language of config.openaiTranscriptionLanguages) form.append("languages[]", language);
   form.append("file", new Blob([fs.readFileSync(input.filePath)], { type: "audio/wav" }), "recording.wav");
-  const deadline = Date.now() + config.transcriptionTimeoutMs;
+  const attemptMs = input.budget?.attemptMs ?? config.transcriptionTimeoutMs;
+  const totalMs = input.budget?.totalMs ?? attemptMs * (input.retryDelays.length + 1) + input.retryDelays.reduce((a,b)=>a+b,0);
+  const deadline = Date.now() + totalMs;
   const url = `${config.openaiTranscriptionBaseUrl}/audio/transcriptions`;
   for (let attempt = 0; ; attempt++) {
     options.signal?.throwIfAborted();
-    const signal = AbortSignal.any([AbortSignal.timeout(Math.max(1, Math.min(90_000, deadline - Date.now()))), ...(options.signal ? [options.signal] : [])]);
+    const signal = AbortSignal.any([AbortSignal.timeout(Math.max(1, Math.min(attemptMs, deadline - Date.now()))), ...(options.signal ? [options.signal] : [])]);
     let failure: TranscriptionError;
     let retryable = false;
     try {
       timing("upstream_start", { attempt: attempt + 1, provider: "openai" });
       const init = { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form, signal };
-      const response = await (input.fetch ? input.fetch(url, init) : openaiTranscriptionFetch(url, init, config.openaiTranscriptionProxy));
-      timing("upstream_headers", { attempt: attempt + 1, status: response.status });
+      const response = await (input.fetch ? input.fetch(url, init) : (input.transport ?? openaiTranscriptionFetch)(url, init, config.openaiTranscriptionProxy === "codex" && attempt > 0 ? "codex-backup" : config.openaiTranscriptionProxy, (stage, details) => timing(stage, { attempt: attempt + 1, ...details })));
+      options.signal?.throwIfAborted();
+      timing("upstream_response", { attempt: attempt + 1, status: response.status });
       const payload = await response.json().catch(() => null) as { text?: unknown; usage?: { type?: string; seconds?: number }; error?: { code?: string; type?: string } } | null;
       if (response.ok) {
         if (payload?.usage?.type === "duration" && typeof payload.usage.seconds === "number" && Number.isFinite(payload.usage.seconds) && payload.usage.seconds >= 0) {
@@ -98,6 +119,7 @@ export async function transcribeOpenAI(input: {
         if (typeof payload?.text !== "string" || !payload.text.trim()) throw new TranscriptionError("没有识别到清晰语音，请靠近麦克风后重试。", 422);
         return payload.text.trim();
       }
+      timing("upstream_error", { status: response.status, code: String(payload?.error?.code ?? "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0,80) });
       const exhausted = payload?.error?.code === "credit_balance_exhausted" || payload?.error?.code === "insufficient_quota" || payload?.error?.type === "insufficient_quota";
       if (exhausted) throw new TranscriptionError("OpenAI 语音识别额度不足，请联系管理员补充额度后重试。", 503);
       if ([401,403].includes(response.status)) throw new TranscriptionError("OpenAI 语音识别认证或访问权限失败，请联系管理员。", 503);

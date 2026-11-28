@@ -33,3 +33,19 @@ Use Settings → Account management → configured host → Claude Code to begin
 Claude preserves its own native ID and account binding. Mid-turn steering is acknowledged in the existing conversation after transport receipt; ambiguous delivery is not automatically replayed. Public progress is parsed from native events without exposing private reasoning. Background tasks and native cron are disabled: the platform owns durable waits and process cleanup. A result alone does not finish a turn until the process exits and every input is covered.
 
 Run `python3 deploy/claude-code/test_boundary.py` in an accessible checkout on a suitable Linux host to exercise namespace, file-owner, live-upload and proxy-bypass boundaries. Automated transport fixtures do not prove real vendor login, subscription access or a working regional exit. This release does not claim those production checks for a fresh public installation.
+
+## Account usage
+
+The conversation menu can read the selected node's current Claude account usage
+and reset windows. This is optional and uses that node's isolated launcher and
+existing account authorization, never another node's login. No account means no
+network request. Automatic reads cache for five minutes, manual refresh is bounded,
+and 429 backs off. Failed reads retain explicitly stale data; absent usage never
+becomes 0%. Account switches discard in-flight responses from the previous account.
+The default base installation still ships no Claude binary or vendor credentials.
+
+When upgrading an already configured host node, reinstall the reviewed root-owned
+launcher using the existing host procedure, retaining its own private policy.
+The launcher uses the public `CODEX_WEB_AUTOMATION_*` and task-CLI environment
+names (the shared workflow CLI keeps `PPAGENT_WORKFLOW_CLI` for compatibility).
+Account usage reads remove task automation identity and never gain task tools.

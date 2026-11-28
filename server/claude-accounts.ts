@@ -5,12 +5,14 @@ import { spawnClaude, stopClaude, claudeCommand, claudeExecutable, type ClaudeRu
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { ClaudeAccount, ClaudeAccountsState, ClaudeLogin, ClaudeAccountRequest, ClaudeAccountResult } from './claude-account-types.js';
 import type { AgentOptions } from './model-options.js';
+import { ClaudeUsageService } from './claude-usage.js';
 const UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 type Entry=Omit<ClaudeAccount,'active'|'authenticated'>;
 type Registry={version:1;activeAccountId:string|null;accounts:Entry[]};
 type Login=ClaudeLogin & {child:ChildProcessWithoutNullStreams|null;home:string;output:string;timer:NodeJS.Timeout;checking:boolean};
 const live=(l:ClaudeLogin)=>l.status==='starting'||l.status==='waiting';
 export class ClaudeAccountManager {
+ private usage = new ClaudeUsageService();
  private logins=new Map<string,Login>(); private closed=false; private statusReads=new Map<string,Promise<{authenticated:boolean;email:string|null}>>();
  constructor(private options:{root:string;assertSwitchAllowed():void}) { fs.mkdirSync(options.root,{recursive:true,mode:0o700}); fs.chmodSync(options.root,0o700); }
  private runtimeAvailable():boolean { try { const launcher=process.env.CODEX_WEB_CLAUDE_LAUNCHER; return Boolean(launcher && path.isAbsolute(launcher) && fs.existsSync(launcher) && fs.existsSync(claudeExecutable(this.options.root))); } catch { return false; } }
@@ -56,6 +58,13 @@ export class ClaudeAccountManager {
   if(this.closed)throw new Error('Claude 账号管理正在停止');
   if(request.action==='list')return{state:await this.listAccounts()};
   if(request.action==='catalog')return{catalog:await this.getModelCatalog()};
+  if(request.action==='usage'){
+   const r=this.registry(),entry=r.accounts.find(a=>a.id===r.activeAccountId);
+   const usage=await this.usage.get(entry?{id:entry.id,label:entry.label,runtime:this.runtime(entry.id)}:null,request.refresh===true);
+   // A switch or deletion during the request must not show the previous account.
+   if(this.registry().activeAccountId!==r.activeAccountId)return{usage:{accountId:null,accountLabel:null,state:'unavailable',windows:[],updatedAt:null,checkedAt:usage.checkedAt,retryAt:null,error:'Claude 账号已切换，请刷新用量。'}};
+   return{usage};
+  }
   if(request.action==='login_start'){
    if([...this.logins.values()].some(l=>live(l)))throw new Error('请先完成或取消当前 Claude 登录');
    if(!this.runtimeAvailable())throw new Error('Claude Code 受管程序尚未安装');
@@ -80,7 +89,7 @@ export class ClaudeAccountManager {
   }
   this.options.assertSwitchAllowed();const id=request.accountId;if(!id||!UUID.test(id))throw new Error('Claude 账号标识无效');const r=this.registry();if(!r.accounts.some(a=>a.id===id))throw new Error('Claude 账号不存在');
   if(request.action==='activate'){if(!(await this.status(this.runtime(id))).authenticated)throw new Error('Claude 官方登录未通过');this.options.assertSwitchAllowed();const current=this.registry();if(!current.accounts.some(a=>a.id===id))throw new Error('Claude 账号已移除');current.activeAccountId=id;this.write(current);}
-  else if(request.action==='delete'){if(this.statusReads.has(this.runtime(id).home))throw new Error('正在核验此账号，请稍后再退出');r.accounts=r.accounts.filter(a=>a.id!==id);if(r.activeAccountId===id)r.activeAccountId=null;this.write(r);fs.rmSync(this.runtime(id).home,{recursive:true,force:true});}
+  else if(request.action==='delete'){if(this.statusReads.has(this.runtime(id).home)||this.usage.busy(id))throw new Error('正在核验此账号，请稍后再退出');r.accounts=r.accounts.filter(a=>a.id!==id);if(r.activeAccountId===id)r.activeAccountId=null;this.write(r);this.usage.forget(id);fs.rmSync(this.runtime(id).home,{recursive:true,force:true});}
   else throw new Error('Claude 账号操作无效');
   return{state:await this.listAccounts()};
  }

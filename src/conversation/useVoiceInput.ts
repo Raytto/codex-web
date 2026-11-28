@@ -52,6 +52,8 @@ export type VoiceInputController = {
   waveformRef: RefObject<HTMLCanvasElement | null>;
   start: () => Promise<void>;
   finish: (sendAfterTranscription?: boolean) => void;
+  canSendPending: boolean;
+  sendPending: () => void;
   cancel: () => void;
   clearError: () => void;
   clearNotice: () => void;
@@ -109,6 +111,8 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
   const sessionCallbacksRef = useRef<Pick<UseVoiceInputOptions, "onTranscript" | "onSendAfterTranscription" | "onSendRecording" | "onUploadRecording" | "onQueueRecording"> | null>(null);
   const pendingDraftRef = useRef<VoiceDraftRecord | null>(null);
   const activeDraftRef = useRef<VoiceDraftRecord | null>(null);
+  const submissionGenerationRef = useRef(0);
+  const handingOffRef = useRef(false);
   const recordingStartedAtRef = useRef<number | null>(null);
   const transcriptionIdsRef = useRef<string[]>([]);
   const transcriptionConversationIdRef = useRef<string | null>(null);
@@ -211,10 +215,14 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
 
   const submitDraft = useCallback(async (draft: VoiceDraftRecord, session: VoiceInputContext) => {
     const current = optionsRef.current;
+    const generation = ++submissionGenerationRef.current;
+    const ownsSubmission = () => generation === submissionGenerationRef.current;
+    const callbacks = sessionCallbacksRef.current ?? current;
     setUploadProgress(null);
-    const upload: VoiceUploadOptions = { onUploadProgress: setUploadProgress };
+    const upload: VoiceUploadOptions = { onUploadProgress: value => { if (ownsSubmission()) setUploadProgress(value); } };
     try {
-      const callbacks = sessionCallbacksRef.current ?? current;
+      await saveDraftRecord(draft);
+      if (!ownsSubmission()) return;
       if (callbacks.onQueueRecording) {
         await callbacks.onQueueRecording(draft);
       } else if (callbacks.onUploadRecording) {
@@ -233,8 +241,12 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
           attachmentNames: session.attachmentNames,
           clientRecordingId: draft.id,
           ...upload,
-          onUploadComplete: () => setUploading(false),
+          onUploadComplete: () => { if (ownsSubmission()) setUploading(false); },
         });
+        if (!ownsSubmission()) return;
+        // Recognition now belongs to the text editor. Do not offer handoff
+        // during the asynchronous IndexedDB cleanup below.
+        activeDraftRef.current = null;
         const sameTarget = transcriptionConversationIdRef.current === session.conversationId
           && transcriptionPendingPromptIdRef.current === (session.pendingPromptId ?? null);
         const nextIds = [...new Set([...(sameTarget ? transcriptionIdsRef.current : []), result.transcriptionId])].slice(-20);
@@ -251,6 +263,8 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
           else callbacks.onSendAfterTranscription?.(text, nextIds, session);
         }
       }
+      if (!ownsSubmission()) return;
+      handingOffRef.current = false;
       if (draft.accountId && !callbacks.onQueueRecording) {
         try { await deleteVoiceDraft(draft.id); } catch (reason) { setDraftStorageError(reason instanceof Error ? reason.message : "语音草稿清理失败。"); }
       }
@@ -266,11 +280,15 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       sessionRef.current = null;
       sessionCallbacksRef.current = null;
     } catch (reason) {
+      if (!ownsSubmission()) return;
+      handingOffRef.current = false;
       setUploading(false);
       setUploadProgress(null);
       const message = reason instanceof Error ? reason.message : "语音识别失败，请重试。";
       const failed = { ...draft, conversationId: session.conversationId, status: "retryable" as const, retryCount: draft.retryCount + 1, lastError: message, updatedAt: new Date().toISOString() };
       activeDraftRef.current = failed;
+      sessionRef.current = null;
+      sessionCallbacksRef.current = null;
       if (current.persistDraft) {
         pendingDraftRef.current = failed;
         setPendingDraft(failed);
@@ -287,7 +305,20 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       sessionRef.current = null;
       sessionCallbacksRef.current = null;
     }
-  }, [changeState]);
+  }, [changeState, saveDraftRecord]);
+
+  const canSendPending = state === "transcribing" && !uploading && !handingOffRef.current
+    && Boolean(activeDraftRef.current && sessionRef.current && !sessionRef.current.pendingPromptId && sessionCallbacksRef.current?.onSendRecording);
+  const sendPending = useCallback(() => {
+    const draft = activeDraftRef.current;
+    const session = sessionRef.current;
+    if (!canSendPending || !draft || !session || handingOffRef.current) return;
+    handingOffRef.current = true;
+    setUploading(true);
+    // The new generation owns the composer immediately. A late draft response
+    // must not write into the next message or remove the queue-owned recording.
+    void submitDraft({ ...draft, sendAfterTranscription: true, updatedAt: new Date().toISOString() }, session);
+  }, [canSendPending, submitDraft]);
 
   const process = useCallback(async (mimeType: string) => {
     release();
@@ -336,9 +367,8 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
     };
     sendAfterRef.current = false;
     recordingStartedAtRef.current = null;
-    await saveDraftRecord(draft);
     await submitDraft(draft, session);
-  }, [elapsed, release, saveDraftRecord, submitDraft]);
+  }, [elapsed, release, submitDraft]);
 
   const start = useCallback(async () => {
     const current = optionsRef.current;
@@ -561,6 +591,8 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
     waveformRef,
     start,
     finish,
+    canSendPending,
+    sendPending,
     cancel,
     clearError: () => setError(""),
     clearNotice: () => setNotice(""),

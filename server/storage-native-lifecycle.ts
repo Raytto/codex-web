@@ -10,7 +10,7 @@ import {StorageFileLifecycle,safeStorageMember,assertFileNotOpen,type FileManife
 import {storageRoot,type StorageRoots} from './storage-inventory.js';
 import {STORAGE_DAY} from './storage-lifecycle-policy.js';
 import {acquireCodexLifecycleLock,assertNoUnmanagedCodexRuntime} from './codex-lifecycle-lock.js';
-import {collectConversationLineage,readLineageInventory,mutateThreadIndex,validateRestoredLineage,type ThreadLineage,type LineageInventory} from './conversation-lineage.js';
+import {collectConversationLineage,readLineageInventory,mutateThreadIndex,validateRestoredLineage,indexPathKind,type ThreadLineage,type LineageInventory} from './conversation-lineage.js';
 import type {ColdManifest} from './conversation-cold-storage.js';
 import {nativeHistoryDefinition,nativeHistoryDigests,snapshotNativeHistoryPage,removeNativeHistoryParts,restoreNativeHistoryPage,
   type NativeHistoryDefinition,type NativeHistoryDigest,type NativeHistoryPage} from './storage-native-partitions.js';
@@ -55,6 +55,69 @@ export function nativeFamily(lineage:ThreadLineage,threadId:string):ThreadLineag
     table==='thread_spawn_edges'?ids.has(String(row.parent_thread_id))&&ids.has(String(row.child_thread_id)):ids.has(String(row.thread_id)))]));
   return {...lineage,roots:lineage.roots.filter(id=>ids.has(id)),threads:lineage.threads.filter(t=>ids.has(t.id)),index:{tables,
     originalPaths:lineage.index.originalPaths?Object.fromEntries(Object.entries(lineage.index.originalPaths).filter(([id])=>ids.has(id))):undefined}};
+}
+
+/** Validate the requested connected family, without allowing a missing rollout
+ * from an unrelated historical session to block this family's real material. */
+export function collectNativeFamily(catalog:StorageCatalog,scope:Parameters<typeof collectConversationLineage>[1],requested:string,
+  archivedPaths:string[],inventory:LineageInventory,references:Map<string,Set<string>>){
+  const all=collectConversationLineage(catalog.db,scope,archivedPaths,inventory,references);
+  const ids=new Set(nativeFamily(all.lineage,requested).threads.map(t=>t.id));
+  const scoped=new Map([...references].map(([id,owners])=>[id,new Set([...owners].filter(owner=>owner!==scope.conversationId||ids.has(id)))]));
+  const result=collectConversationLineage(catalog.db,scope,archivedPaths,inventory,scoped);
+  for(const thread of result.lineage.threads){
+    if(thread.paths.length)continue;
+    const row=result.lineage.index.tables.threads?.find(r=>r.id===thread.id);if(!row)continue;
+    // An actual native index row identifies an exact, already verified member.
+    // Filenames alone never establish thread identity or parent relationships.
+    const matches=archivedPaths.filter(relative=>indexPathKind(scope,row.rollout_path,relative));
+    if(matches.length===1){
+      thread.paths=matches;
+      if(indexPathKind(scope,row.rollout_path,matches[0])==='legacy')row.rollout_path=path.join(scope.codexHome,matches[0]);
+    }else if(matches.length>1)result.reasons.push('lineage_duplicate_rollout');
+  }
+  return result;
+}
+
+/** v1/v2 stored original rollout files, not an index/lineage snapshot. A fully
+ * converted, dormant single-thread archive is already covered; do not create a
+ * fictitious empty native unit, invent lineage, or download it again. */
+export function verifiedLegacyNativeOnly(catalog:StorageCatalog,old:ColdManifest,generation:number,home:string,engineVersion:string,
+  result:ReturnType<typeof collectConversationLineage>,requested:string):boolean{
+  if(old.lineage || old.threadId!==requested || result.reasons.length || result.lineage.threads.length!==1
+    || result.rollouts.length || result.lineage.index.tables.threads?.length)return false;
+  const imported=catalog.db.prepare(`SELECT 1 FROM storage_legacy_imports i JOIN conversation_storage s ON s.conversation_id=i.subject_id
+    AND s.generation=i.generation AND s.archive_sha256=i.archive_sha256 AND s.manifest_sha256=i.manifest_sha256
+    WHERE i.kind='conversation' AND i.subject_id=? AND i.generation=? AND i.user_id=? AND i.verified_at IS NOT NULL`)
+    .get(old.conversationId,generation,old.userId);
+  if(!imported)throw new Error('legacy_native_import_required');
+  const entries=old.entries.filter(e=>e.root==='codexHome');if(!entries.length)return false;
+  for(const entry of entries){
+    const member=catalog.db.prepare(`SELECT v.*,i.locator_json FROM storage_legacy_members m JOIN storage_versions v ON v.id=m.version_id AND v.user_id=m.user_id
+      JOIN storage_items i ON i.id=m.item_id AND i.user_id=m.user_id WHERE m.kind='conversation' AND m.subject_id=? AND m.generation=? AND m.user_id=? AND m.member=?`)
+      .get(old.conversationId,generation,old.userId,`${entry.kind}/${entry.relativePath}`);
+    if(!member?.verified_at || member.sha256!==entry.sha256 || member.logical_bytes!==entry.size
+      || member.locator_json!==JSON.stringify({root:'native',path:entry.relativePath}))throw new Error('legacy_native_member_mapping_required');
+    if(fs.existsSync(safeStorageMember(home,entry.relativePath)))return false;
+  }
+  const history=nativeHistoryDefinition(home,{userId:old.userId,threadIds:[requested],engineVersion});
+  if(history && Object.values(nativeHistoryDigests(home,history)).some(d=>d.rows>0))return false;
+  return true;
+}
+
+/** Legacy manifests without a lineage snapshot can restore their exact old
+ * rollout, but cannot supply invented thread-index/history rows. */
+export function legacyNativeRolloutPaths(old:ColdManifest,requested:string):Set<string>{
+  if(old.lineage || old.threadId!==requested)throw new Error('storage_native_legacy_thread_unavailable');
+  const entries=old.entries.filter(e=>e.root==='codexHome');
+  if(!entries.length || entries.some(e=>e.kind!=='rollout'))throw new Error('storage_native_legacy_members_invalid');
+  return new Set(entries.map(e=>e.relativePath));
+}
+
+export function validateLegacyNativeRollouts(home:string,requested:string,paths:Set<string>):void{
+  const inventory=readLineageInventory(home),found=inventory.rollouts.filter(r=>paths.has(r.relativePath));
+  if(found.length!==paths.size || found.length!==1 || found.some(r=>r.id!==requested||r.parentId!==null)
+    || inventory.problems.has(requested))throw new Error('storage_native_legacy_metadata_mismatch');
 }
 
 /** Cloud uploads happen outside the Home lock. Only bounded snapshot reads,
@@ -109,15 +172,22 @@ export class StorageNativeLifecycle {
     else{
       const release=this.locked(home);
       try{
-        const archivedPaths=this.catalog.linked(userId,'native-conversation',conversationId).filter(i=>i.current_version).map(i=>String(JSON.parse(i.locator_json).path));
+        const archivedPaths=this.catalog.linked(userId,'native-conversation',conversationId)
+          .filter(i=>i.current_version && this.catalog.version(userId,i.current_version).verified_at).map(i=>String(JSON.parse(i.locator_json).path));
         const inventory=inventoryOverride??readLineageInventory(home),ownership=nativeOwnership(this.catalog.db,userId,String(c.executor_id),inventory);
         if(orphan){if(!ownership.orphanRoots.includes(requested))throw new Error('native_orphan_owner_changed');ownership.references.set(requested,new Set([conversationId]));}
-        let result=collectConversationLineage(this.catalog.db,{conversationId,userId,executorId:String(c.executor_id),codexHome:home},archivedPaths,inventory,ownership.references);
+        let result=collectNativeFamily(this.catalog,{conversationId,userId,executorId:String(c.executor_id),codexHome:home},requested,archivedPaths,inventory,ownership.references);
         const legacy=this.catalog.db.prepare('SELECT * FROM conversation_storage WHERE conversation_id=?').get(conversationId);
-        if(legacy?.manifest_json && (legacy.state!=='local' || result.reasons.includes('lineage_rollout_missing'))){
+        const completeFamily=result.reasons.length===0 && result.lineage.threads.length>0 && result.lineage.threads.every(t=>t.paths.length>0);
+        if(legacy?.manifest_json && !completeFamily && (legacy.state!=='local' || result.reasons.includes('lineage_rollout_missing'))){
+          if(result.reasons.some(r=>r!=='lineage_rollout_missing'))throw new Error(`native_unit_blocked:${result.reasons.join(',')}`);
           const text=String(legacy.manifest_json),old=JSON.parse(text) as ColdManifest;
           if(crypto.createHash('sha256').update(text).digest('hex')!==legacy.manifest_sha256 || old.userId!==userId || old.conversationId!==conversationId
-            || !old.lineage || old.lineage.codexHome!==home || old.lineage.executorId!==c.executor_id)throw new Error('legacy_native_lineage_requires_repair');
+            || old.generation!==legacy.generation)throw new Error('legacy_native_lineage_requires_repair');
+          if(!this.catalog.db.prepare(`SELECT 1 FROM storage_legacy_imports WHERE kind='conversation' AND subject_id=? AND generation=? AND user_id=?
+            AND archive_sha256=? AND manifest_sha256=? AND verified_at IS NOT NULL`).get(conversationId,legacy.generation!,userId,legacy.archive_sha256!,legacy.manifest_sha256!))throw new Error('legacy_native_import_required');
+          if(verifiedLegacyNativeOnly(this.catalog,old,Number(legacy.generation),home,engineVersion,result,requested))return null;
+          if(!old.lineage || old.lineage.userId!==userId || old.lineage.codexHome!==home || old.lineage.executorId!==c.executor_id)throw new Error('legacy_native_lineage_requires_repair');
           if(!this.catalog.db.prepare("SELECT 1 FROM storage_legacy_imports WHERE kind='conversation' AND subject_id=? AND generation=? AND verified_at IS NOT NULL").get(conversationId,legacy.generation!))throw new Error('legacy_native_import_required');
           result={...result,lineage:old.lineage,reasons:[],rollouts:[]};
         }
@@ -125,6 +195,7 @@ export class StorageNativeLifecycle {
         const familyIds=new Set(result.lineage.threads.map(t=>t.id));result.rollouts=result.rollouts.filter(r=>familyIds.has(r.id));
         if(result.reasons.length)throw new Error(`native_unit_blocked:${result.reasons.join(',')}`);
         if(!result.lineage.threads.length)return null;
+        if(result.lineage.threads.some(t=>!t.paths.length))throw new Error('native_unit_blocked:lineage_rollout_missing');
         const checkpoint=Boolean(this.catalog.db.prepare('SELECT 1 FROM job_recovery_checkpoints cp JOIN jobs j ON j.id=cp.job_id WHERE j.conversation_id=?').get(conversationId));
         const retention=checkpoint || orphan?60:15;
         const times=result.rollouts.map(r=>fs.statSync(safeStorageMember(home,r.relativePath)).mtimeMs);

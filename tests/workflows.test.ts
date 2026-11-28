@@ -126,7 +126,29 @@ test('HTTP workflow status/close scoped to live Job; list requires authenticatio
  const token=createJobAutomationToken(secret,j.id,c.id,Date.now(),86400000,app.db.workflows.assertJob(j.id).epoch);const url=`/api/automation/jobs/${j.id}/workflow`;
  await request(app.app).get('/api/workflows').expect(401);
  const status=await request(app.app).post(url).set('Authorization','Bearer '+token).send({action:'status'}).expect(200);
- await request(app.app).post(url).set('Authorization','Bearer '+token).send({action:'complete',revision:status.body.workflow.revision,evidence}).expect(200);
+ assert.ok(status.body.completionSchema);
+ assert.equal(status.body.workflow.id,app.db.workflows.assertJob(j.id).id);
+ assert.equal(status.body.workflow.user_id,undefined);
+ const blocked=await request(app.app).post(url).set('Authorization','Bearer '+token).send({action:'block',phase:'等待核验恢复'}).expect(200);
+ assert.equal(blocked.body.workflow.state,'blocked');
+ assert.equal(blocked.body.workflow.reason,'等待核验恢复');
+ assert.equal(blocked.body.completionSchema,undefined);
+ assert.equal(app.db.workflows.assertJob(j.id).reason,blocked.body.workflow.reason);
+ const phase=await request(app.app).post(url).set('Authorization','Bearer '+token).send({action:'phase',phase:'核验通过'}).expect(200);
+ assert.equal(phase.body.completionSchema,undefined);
+ assert.ok(phase.body.workflow.revision>status.body.workflow.revision);
+ const stale=await request(app.app).post(url).set('Authorization','Bearer '+token).send({action:'complete',revision:status.body.workflow.revision,evidence}).expect(409);
+ assert.match(stale.body.error,/状态已变化/);
+ const refreshed=await request(app.app).post(url).set('Authorization','Bearer '+token).send({action:'status'}).expect(200);
+ assert.deepEqual(refreshed.body.completionSchema,status.body.completionSchema);
+ assert.equal(refreshed.body.releaseRule,status.body.releaseRule);
+ const closed=await request(app.app).post(url).set('Authorization','Bearer '+token).send({action:'complete',revision:refreshed.body.workflow.revision,evidence}).expect(200);
+ assert.equal(closed.body.workflow.state,'closing');
+ assert.equal(closed.body.workflow.closing_job,j.id);
+ assert.equal(closed.body.workflow.evidence,undefined);
+ assert.match(closed.body.releaseRule,/执行退出/);
+ assert.deepEqual(JSON.parse(app.db.workflows.assertJob(j.id).evidence!),evidence);
+ assert.ok(app.db.sqlite.prepare('SELECT 1 FROM workflow_events WHERE workflow_id=? AND action=?').get(status.body.workflow.id,'blocked'));
  assert.equal(app.db.workflows.forConversation(c.id)?.state,'closing');app.db.finishJob(j.id,c.id,'completed');app.db.workflows.settled(j.id);
  await request(app.app).post(url).set('Authorization','Bearer '+token).send({action:'status'}).expect(401);
 });
@@ -226,7 +248,7 @@ test('queue explanation names external owner without a fabricated conversation a
  const queued=job(c.id);
  assert.equal(external.state,'active');
  assert.equal(db.sqlite.prepare('SELECT count(*) n FROM workflow_conversations WHERE workflow_id=?').get(external.id)!.n,0);
- assert.match(db.workflows.waitingFor(queued.c.id)!,/外部同步验收.*等待续跑或验收.*外部维护/);
+ assert.match(db.workflows.waitingFor(queued.c.id)!,/外部同步验收.*等待原所有者继续或验收.*外部维护/);
  assert.throws(()=>db.updateJob(queued.j.id,'running'),/WORKFLOW_LIMIT/);
  db.sqlite.prepare("UPDATE workflows SET state='blocked',reason='等待人工核验' WHERE id=?").run(external.id);
  assert.match(db.workflows.waitingFor(queued.c.id)!,/等待处理.*等待人工核验/);
@@ -258,4 +280,35 @@ test('queue explanations redact other-account owner metadata and disappear in un
  const next=job();
  assert.equal(db.workflows.waitingFor(next.c.id),'等待其他账号的前序任务完成并释放名额');
  db.workflows.configure(-1);assert.equal(db.workflows.waitingFor(next.c.id),null);
+});
+
+test('external coordinator advances FIFO after actual exit without another enqueue or status mutation',t=>{
+ const {db,root,job}=fixture(t),a=job();db.updateJob(a.j.id,'running');
+ const ext=db.workflows.external('auto-external',a.c.user_id,'external');const b=job();
+ const before=db.workflows.get(ext.id);db.workflows.recoveryStatus(ext.id);db.workflows.waitingFor(b.c.id);
+ assert.deepEqual(db.workflows.get(ext.id),before);assert.deepEqual(db.workflows.admitExternal(),[]);
+ const w=db.workflows.assertJob(a.j.id);db.workflows.requestClose(a.j.id,w.revision,evidence);db.finishJob(a.j.id,a.c.id,'completed');
+ assert.deepEqual(db.workflows.admitExternal(),[]);db.workflows.settled(a.j.id);
+ const other=new AppDatabase(root,undefined,false);
+ try {assert.deepEqual(other.workflows.admitExternal(),[ext.id]);assert.deepEqual(db.workflows.admitExternal(),[]);assert.equal(db.workflows.get(ext.id)!.epoch,1);assert.throws(()=>db.updateJob(b.j.id,'running'),/WORKFLOW_LIMIT/);}
+ finally{other.close();}
+});
+
+test('external coordinator respects pause, local FIFO positions and finite/unlimited capacity',t=>{
+ const {db,job}=fixture(t),local=job();
+ const ext=db.workflows.external('behind-local',local.c.user_id,'external');
+ assert.deepEqual(db.workflows.admitExternal(),[]);db.workflows.configure(2);
+ db.sqlite.prepare('UPDATE workflow_settings SET paused=1').run();assert.deepEqual(db.workflows.admitExternal(),[]);
+ db.sqlite.prepare('UPDATE workflow_settings SET paused=0').run();assert.deepEqual(db.workflows.admitExternal(),[ext.id]);
+ db.updateJob(local.j.id,'running');assert.equal(db.workflows.list().filter(w=>w.state==='active').length,2);
+ const next=db.workflows.external('next',local.c.user_id,'next');assert.equal(next.state,'queued');db.workflows.configure(-1);assert.deepEqual(db.workflows.admitExternal(),[next.id]);
+});
+
+test('real queue pump admits external FIFO head with no local runnable job',async t=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'workflow-external-pump-'));
+ const app=createApp({projectRoot:process.cwd(),dataRoot:path.join(root,'data'),tenantRoot:path.join(root,'tenants'),queueAutoStart:false,maxActiveWorkflows:1,minimumFreeDiskBytes:1});
+ t.after(()=>{app.beginShutdown();app.db.close();fs.rmSync(root,{recursive:true,force:true});});
+ const c=app.db.createConversation(id(),'owner');const j=app.db.createJob(id(),c.id,undefined,selection);app.db.updateJob(j.id,'running');
+ const ext=app.db.workflows.external('pump-external',c.user_id,'external');finish(app.db,j.id);
+ await app.pumpQueue();assert.equal(app.db.workflows.get(ext.id)!.state,'active');
 });

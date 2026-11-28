@@ -25,7 +25,8 @@ export class VoiceSubmissionService {
   private controllers = new Map<string, AbortController>();
   constructor(private config: AppConfig, private db: AppDatabase, private transcription: Pick<TranscriptionService, "audioRoot" | "transcribe">,
     private changed: (conversationId: string) => void, private ready: () => void,
-    private deliver?: (pending: PendingPromptWithFiles) => Promise<unknown>) {
+    private deliver?: (pending: PendingPromptWithFiles) => Promise<unknown>,
+    private draftInFlight?: (userId: string, recordingId: string) => Promise<unknown> | undefined) {
     db.sqlite.prepare("UPDATE voice_submissions SET state='queued' WHERE state='processing'").run();
     // An interrupted external delivery may already have been accepted. Never
     // replay it automatically or let the ordinary queue send it a second time.
@@ -55,7 +56,11 @@ export class VoiceSubmissionService {
       }
       return existing.pending_prompt_id ? this.db.getPendingPrompt(existing.pending_prompt_id) ?? null : null;
     }
-    if (this.db.getVoiceTranscriptionByClientRecordingId(conversation.user_id, recordingId)) throw new VoiceSubmissionError("该录音已转写，请发送已有文字。");
+    const recognized = this.db.getVoiceTranscriptionByClientRecordingId(conversation.user_id, recordingId);
+    const receipt = this.db.getVoiceTranscriptionReceipt(conversation.user_id, recordingId);
+    const source = recognized ?? receipt;
+    if (source && (source.audio_sha256 !== audioHash || source.audio_bytes !== fs.statSync(input.filePath).size)) throw new VoiceSubmissionError("同一录音 ID 对应了不同音频内容。");
+    if (recognized && (recognized.submitted_at || (recognized.conversation_id && recognized.conversation_id !== conversation.id))) throw new VoiceSubmissionError("该录音已经发送或属于其他会话。");
     const voiceIds = [...new Set([...this.db.getComposerDraftVoiceTranscriptionIds(conversation.id), ...input.voiceIds])].slice(-20);
     if (!this.db.validateVoiceTranscriptions(voiceIds, conversation.user_id)) throw new VoiceSubmissionError("语音转写记录无效或已经发送。", 400);
     if (this.db.listPendingPrompts(conversation.id, "editing").length) throw new VoiceSubmissionError("请先完成或取消正在编辑的待发送任务。");
@@ -166,7 +171,13 @@ export class VoiceSubmissionService {
         const lexicon = formatVoiceLexiconTerms(selection.terms);
         const workspace = path.join(this.config.tenantRoot, row.user_id, "conversations", row.conversation_id);
         let usageSeconds: number | undefined;
-        const text = await this.transcription.transcribe(path.basename(temporary), {
+        // Reuse the draft request already running in this process. On restart
+        // there is no promise, so the durable queue resumes from its own audio.
+        const inFlight = this.draftInFlight?.(row.user_id, row.client_recording_id);
+        if (inFlight) await inFlight;
+        const recognized = this.db.getVoiceTranscriptionByClientRecordingId(row.user_id, row.client_recording_id);
+        if (recognized && (recognized.submitted_at || (recognized.conversation_id && recognized.conversation_id !== row.conversation_id))) throw new VoiceSubmissionError("该录音已经发送或属于其他会话。");
+        const text = recognized?.raw_text ?? await this.transcription.transcribe(path.basename(temporary), {
           purpose: "composer", draftText: [pending.content, pending.quote_excerpt].filter(Boolean).join("\n"), attachmentNames: pending.files.map(f => f.original_name),
           attachments: pending.files.map(f => ({ name: f.original_name, filePath: resolveInside(workspace, f.relative_path), mimeType: f.mime_type, size: f.size })),
           recentMessages: this.db.listMessages(row.conversation_id).filter(m => m.created_at <= row.created_at).slice(-10).map(m => ({ role: m.role, content: m.content })),
@@ -182,9 +193,13 @@ export class VoiceSubmissionService {
         const acceptedContext = this.db.sqlite.prepare("SELECT snapshot FROM para_pending_context WHERE pending_id=?").get(pending.id) as { snapshot: string } | undefined;
         this.db.sqlite.exec("BEGIN IMMEDIATE");
         try {
-          this.db.createVoiceTranscription({ id: row.id, userId: row.user_id, clientRecordingId: row.client_recording_id, conversationId: row.conversation_id,
+          if (!recognized) this.db.createVoiceTranscription({ id: row.id, userId: row.user_id, clientRecordingId: row.client_recording_id, conversationId: row.conversation_id,
             projectId: conversation.project_id, rawText: text, ...transcriptionIdentity(this.config), usageSeconds, selectedTermIds: lexicon.ids, audio });
-          this.db.sqlite.prepare("UPDATE voice_transcriptions SET pending_prompt_id=?,submitted_at=? WHERE id=?").run(pending.id, new Date().toISOString(), row.id);
+          // Move the original transcript onto the queue's durable audio. Keep
+          // its provider, usage and ID; do not bill or link a second recognition.
+          if (recognized) this.db.sqlite.prepare("UPDATE voice_transcriptions SET conversation_id=?,project_id=?,audio_relative_path=?,audio_mime_type=?,audio_bytes=?,audio_sha256=?,audio_storage_state='local' WHERE id=?")
+            .run(row.conversation_id, conversation.project_id, audio.relativePath, audio.mimeType, audio.bytes, audio.sha256, recognized.id);
+          this.db.sqlite.prepare("UPDATE voice_transcriptions SET pending_prompt_id=?,submitted_at=? WHERE id=?").run(pending.id, new Date().toISOString(), recognized?.id ?? row.id);
           this.db.sqlite.prepare("UPDATE pending_prompts SET content=?,status='queued',updated_at=? WHERE id=?").run(combined, new Date().toISOString(), pending.id);
           // Adding recognition text is not a new user edit of project context.
           this.db.sqlite.prepare("DELETE FROM para_pending_context WHERE pending_id=?").run(pending.id);
@@ -192,6 +207,7 @@ export class VoiceSubmissionService {
           this.db.sqlite.prepare("UPDATE voice_submissions SET state='completed',error=NULL,updated_at=? WHERE id=?").run(new Date().toISOString(), row.id);
           this.db.sqlite.exec("COMMIT");
         } catch (error) { this.db.sqlite.exec("ROLLBACK"); throw error; }
+        if (recognized?.audio_relative_path && recognized.audio_relative_path !== audio.relativePath) removePersistedVoiceRecording(this.config.dataRoot, recognized.audio_relative_path);
         this.changed(row.conversation_id); this.ready();
       } catch (error) {
         this.db.sqlite.prepare("UPDATE voice_submissions SET state='failed',error=?,updated_at=? WHERE id=? AND state='processing'")

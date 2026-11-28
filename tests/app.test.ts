@@ -670,7 +670,7 @@ test("voice upload accepts a ten-minute PCM-sized payload and rejects above 30 M
     .attach("audio", Buffer.alloc(16_000 * 2 * 600 + 44), { filename: "ten-minutes.wav", contentType: "audio/wav" }).expect(200);
   const stored = instance.db.sqlite.prepare("SELECT model,prompt_version,audio_bytes FROM voice_transcriptions WHERE id=?").get(accepted.body.transcriptionId) as { model: string; prompt_version: string; audio_bytes: number };
   assert.equal(stored.model, instance.config.dashscopeModel);
-  assert.equal(stored.prompt_version, "transcription-context-v4");
+  assert.equal(stored.prompt_version, "transcription-context-v5");
   assert.equal(stored.audio_bytes, 19_200_044);
   const rejected = await agent.post("/api/transcriptions").set("X-CSRF-Token", login.body.csrfToken)
     .attach("audio", Buffer.alloc(30 * 1024 * 1024 + 1), { filename: "oversize.wav", contentType: "audio/wav" });

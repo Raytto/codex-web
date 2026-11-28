@@ -20,7 +20,7 @@ services:
       dockerfile: Dockerfile
       target: ${CODEX_WEB_BUILD_TARGET:-runtime}
       args:
-        CODEX_CLI_VERSION: ${CODEX_CLI_VERSION:-0.171.0}
+        CODEX_CLI_VERSION: ${CODEX_CLI_VERSION:-0.172.0}
         WORKER_RELEASE_COMMIT: ${WORKER_RELEASE_COMMIT:-}
     image: ${CODEX_WEB_IMAGE:-codex-web:local}
     depends_on:

@@ -1,3 +1,4 @@
+import { WorkflowContinuations } from "./workflow-continuation.js";
 /** Local operator interface. No network or second ownership database. */
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,8 +25,23 @@ try{
  else if(command==='enqueue') {
    if(!args.key || !args.title || !args.user)throw new Error('--key --title --user required');
    result=store.external(args.key,args.user,args.title);
+ } else if(command==='resume-bind') {
+   if(process.getuid?.()!==0)throw new Error('Only the local root operator can bind an original-owner receipt');
+   const stat=fs.lstatSync(args.receipt);
+   if(!stat.isFile() || stat.uid!==0 || (stat.mode&0o077))throw new Error('Receipt must be a root-owned private regular file');
+   new WorkflowContinuations(db).bind(args.id,JSON.parse(fs.readFileSync(args.receipt,'utf8')),args.owner,args['conversation-url']);
+   result={ok:true,id:args.id,continuation:new WorkflowContinuations(db).info(args.id)};
+ } else if(command==='external-phase') {
+   const phase=args.phase?.trim();
+   if(!phase || phase.length>300)throw new Error('Provide a short current progress statement');
+   const changed=db.prepare("UPDATE workflows SET phase=?,revision=revision+1,updated_at=? WHERE id=? AND revision=? AND source_key IS NOT NULL AND state='active'")
+     .run(phase,new Date().toISOString(),args.id,Number(args.revision));
+   if(!changed.changes)throw new Error('External owner changed; inspect status before reporting progress');
+   result=store.get(args.id);
+ } else if(command==='coordinate') {
+   result={admitted:store.admitExternal()};
  } else if(command==='assert') {
-   const w=store.get(args.id);if(!w || w.state!=='active')throw new Error('维护名额尚未获准或已经结束');result={ok:true,id:w.id,revision:w.revision,epoch:w.epoch};
+   const w=store.get(args.id);if(!w || w.state!=='active' || (db.prepare('SELECT paused FROM workflow_settings WHERE id=1').get() as {paused:number}).paused || (w.source_key && db.prepare('SELECT 1 FROM workflow_runs WHERE workflow_id=? AND settled=0').get(w.id)))throw new Error('维护名额尚未获准或已经结束');result={ok:true,id:w.id,revision:w.revision,epoch:w.epoch};
  } else if(command==='bind') {
    const w=store.get(args.id);const c=db.prepare('SELECT user_id FROM conversations WHERE id=?').get(args.conversation) as {user_id:string}|undefined;
    if(!w || w.state!=='active' || !w.source_key || !c || c.user_id!==w.user_id)throw new Error('Only active external owner can attach an empty acceptance conversation');
@@ -42,6 +58,6 @@ try{
    const evidence=JSON.parse(fs.readFileSync(args.evidence,'utf8'));verifyWorkflowEvidence(evidence);
    if(command==='abort' && evidence.kind!=='safe_abort')throw new Error('Abort requires safe_abort evidence and the user cancellation');
    result=store.closeExternal(args.id,Number(args.revision),evidence,command==='abort');
- } else throw new Error('Commands: status, enqueue, assert, bind, prioritize, recover, complete, abort, bootstrap');
+ } else throw new Error('Commands: status, enqueue, assert, bind, prioritize, recover, complete, abort, bootstrap, coordinate, resume-bind, external-phase');
  console.log(JSON.stringify(result));
 }finally{db.close();}

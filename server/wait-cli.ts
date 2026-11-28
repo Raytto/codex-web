@@ -10,6 +10,8 @@ type Receipt = {
   eventUrl: string;
   eventToken: string;
   deadlineAt: string;
+  sourceWorkflowId?: string;
+  sourceConversationId?: string;
 };
 
 const [command = "--help", ...rawArgs] = process.argv.slice(2);
@@ -67,6 +69,8 @@ async function armEvent(): Promise<void> {
     eventUrl: signal.url,
     eventToken: signal.token,
     deadlineAt: wakePlan.deadline_at,
+    sourceWorkflowId: typeof response.sourceWorkflowId === "string" ? response.sourceWorkflowId : undefined,
+    sourceConversationId: typeof response.sourceConversationId === "string" ? response.sourceConversationId : undefined,
   });
   safePrint({ wakePlan, receipt: path.resolve(receiptPath), signalCredentialStored: true });
 }

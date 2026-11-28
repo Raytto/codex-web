@@ -140,11 +140,18 @@ export class WorkflowStore {
       WHERE e.workflow_id=? AND e.kind='job' AND j.status='queued' LIMIT 1`).get(owner.id);
     const state = running ? "正在执行" : owner.state === "closing" ? "正在收尾"
       : armed ? "等待定时续跑" : pending && owner.state !== "queued" ? "等待恢复执行"
-      : owner.state === "blocked" ? "等待处理" : owner.state === "queued" ? "尚未准入"
-      : "等待续跑或验收";
+      : owner.state === "blocked" ? "等待处理" : owner.state === "queued" ? "等待前序名额，调度器自动准入"
+      : owner.source_key ? "等待原所有者继续或验收" : "等待续跑或验收";
     const source = owner.source_key ? "外部维护" : "本地任务";
     const phase = owner.reason || (owner.phase !== "执行中" ? owner.phase : "");
     return `等待「${owner.title}」：${state}（${source}${phase ? ` · ${phase}` : ""}）${predecessors.length > 1 ? `，另有 ${predecessors.length - 1} 项在前` : ""}`;
+  }
+  waitingOwner(conversationId:string): WorkflowRow|undefined {
+    const current=this.forConversation(conversationId);
+    if(!current || current.state!=='queued' || this.capacity()<1 || this.admissionBlock(conversationId)?.code!=='workflow_limit')return;
+    const predecessors=this.list().filter(w=>w.id!==current.id && (w.state!=='queued'||w.priority>current.priority||(w.priority===current.priority&&w.seq<current.seq)));
+    const owner=predecessors.find(w=>w.state!=='queued')??predecessors[0];
+    return owner?.user_id===current.user_id?owner:undefined;
   }
   prioritize(id:string, priority:number, reason:string): WorkflowRow {
     if(!Number.isSafeInteger(priority)||priority<0||priority>10000||!reason.trim())throw new Error('优先级及人工排序理由无效');
@@ -290,14 +297,33 @@ export class WorkflowStore {
       this.sql.exec('COMMIT');
     }catch(e){this.sql.exec('ROLLBACK');throw e;}
   }
+  /** The server coordinator, never a status query, advances eligible external owners. */
+  admitExternal(): string[] {
+    this.sql.exec('BEGIN IMMEDIATE');
+    try {
+      const admitted=this.admitExternalInTransaction();
+      this.sql.exec('COMMIT'); return admitted;
+    } catch(error) { this.sql.exec('ROLLBACK'); throw error; }
+  }
+  private admitExternalInTransaction(): string[] {
+    if ((this.sql.prepare('SELECT paused FROM workflow_settings WHERE id=1').get() as {paused:number}).paused) return [];
+    const n=this.capacity(), rows=this.list(), admitted:string[]=[];
+    let slots=n===-1?Infinity:Math.max(0,n-rows.filter(w=>w.state!=='queued').length);
+    for(const w of rows.filter(w=>w.state==='queued')) {
+      if(slots--<=0) break; // Local requests reserve their FIFO position too.
+      if(!w.source_key || this.sql.prepare('SELECT 1 FROM workflow_runs WHERE workflow_id=? AND settled=0').get(w.id)) continue;
+      this.sql.prepare("UPDATE workflows SET state='active',phase='外部维护：等待原所有者接续',epoch=epoch+1,revision=revision+1,updated_at=? WHERE id=? AND state='queued'").run(new Date().toISOString(),w.id);
+      admitted.push(w.id);
+    }
+    return admitted;
+  }
   external(key:string,userId:string,title:string): WorkflowRow {
     this.sql.exec('BEGIN IMMEDIATE');
     try{
       this.sql.prepare("INSERT OR IGNORE INTO workflows(id,user_id,title,source_key,created_at,updated_at) VALUES(?,?,?,?,?,?)").run(crypto.randomUUID(),userId,title,key,new Date().toISOString(),new Date().toISOString());
       const w=this.sql.prepare("SELECT * FROM workflows WHERE source_key=?").get(key) as WorkflowRow;
       if(w.user_id!==userId)throw new Error('来源归属不符');
-      const n=this.capacity(); const rows=this.list();
-      if(w.state==='queued' && !(this.sql.prepare("SELECT paused FROM workflow_settings WHERE id=1").get() as {paused:number}).paused && (n===-1 || rows.filter(x=>x.state!=='queued' || x.priority>w.priority || (x.priority===w.priority && x.seq<w.seq)).length<n))this.sql.prepare("UPDATE workflows SET state='active',phase='外部维护',epoch=epoch+1,revision=revision+1 WHERE id=?").run(w.id);
+      this.admitExternalInTransaction();
       this.sql.exec('COMMIT');return this.get(w.id)!;
     }catch(e){this.sql.exec('ROLLBACK');throw e;}
   }
@@ -317,7 +343,7 @@ export class WorkflowStore {
   }
   instructions(jobId:string): string {
     const w=this.forEntity('job',jobId);if(!w)return '';
-    return `\n<pp_agent_complete_workflow>\n本轮属于完整修改任务 ${w.id}。同时允许 ${this.capacity()===-1?'不限数量':this.capacity()} 项完整任务；Job 结束不会释放名额。使用 pp_agent_workflow status 查看状态与完成格式；若旧线程未发现此新工具，使用环境中的 PPAGENT_WORKFLOW_CLI（node 命令加该路径，status 或 --json 参数文件；不要输出鉴权环境）。phase 更新阶段，block 记录阻塞。等待/补修继承当前任务；未完成就登记真实持久等待或明确阻塞。目标真正完成后必须调用 complete（先重新 status 获取 revision，提交功能检查和收尾证据），再正常最终回复；平台在执行真正退出后自动释放。不要以停止、失败、超时、缺少 wake 当作完成。不另起不受管的后台修改；相关发布/子进程必须完成并验收。只做设计的任务按原授权交付即可，不能擅自实施。\n</pp_agent_complete_workflow>\n`;
+    return `\n<pp_agent_complete_workflow>\n完整任务 ${w.id}；容量 ${this.capacity()===-1?'不限':this.capacity()}，Job 结束不释放名额。pp_agent_workflow：status 每次返回 revision 与完成格式；phase 更新阶段，block 记录阻塞。旧线程缺工具时用 node "$PPAGENT_WORKFLOW_CLI" status 或 --json 参数文件，勿输出鉴权环境。等待/补修沿用本任务；未完成须登记真实持久等待或明确阻塞。真实完成后先 status，再 complete 提交当前 revision、功能和收尾证据，最后回复；执行退出且无待办后才释放。停止、失败、超时、缺少 wake 均非完成；禁止不受管后台修改，相关发布/子进程须完成并验收。仅设计授权不实施。\n</pp_agent_complete_workflow>\n`;
   }
 }
 export function validateCompletionEvidence(raw: unknown): Record<string,unknown> {

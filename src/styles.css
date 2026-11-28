@@ -2406,3 +2406,15 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 .process-choice-buttons button:hover { border-color: var(--indigo); }
 .process-choice-buttons button:disabled { opacity: .65; cursor: default; }
 .process-choice-error { font-size: .9em; }
+
+.workflow-wait-details { margin: 12px 0 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.workflow-wait-details summary { cursor: pointer; color: var(--text); }
+.workflow-wait-details p { margin: 8px 0; line-height: 1.6; }
+
+/* Reply status links are rendered as fixed safe badges, never raw HTML. */
+.reply-status { display: inline; padding: .12em .45em; border-radius: .3em; font-weight: 700; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+.reply-status-success { background: #dcfce7; color: #166534; }
+.reply-status-failure { background: #fee2e2; color: #991b1b; }
+.reply-status-pending { background: #ffedd5; color: #9a3412; }
+.conversation-row.unread[data-reply-status="failure"] .conversation-select::after { background: #f87171; box-shadow: 0 0 0 2px #f8717124; }
+.conversation-row.unread[data-reply-status="pending"] .conversation-select::after { background: #fbbf24; box-shadow: 0 0 0 2px #fbbf2424; }

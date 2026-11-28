@@ -1,3 +1,4 @@
+import { SqliteJobEventQueue } from '../server/sqlite-job-events.js';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -36,7 +37,7 @@ function receive(socket:WebSocket,type:string) {
   });
 }
 
-test('real eight-second writer does not kill Worker heartbeats or lose quota, queued work or session writes', {timeout:30_000},async()=>{
+test('real 32-second writer preserves durable progress, Worker heartbeats, queued work and quota recovery', {timeout:55_000},async()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'sqlite-web-busy-'));
   const instance=createApp({projectRoot:process.cwd(),dataRoot:path.join(root,'data'),tenantRoot:path.join(root,'tenants'),
     sessionSecret:'test-secret-'.repeat(5),queueAutoStart:false,remoteWorkerEnrollmentToken:'enroll-test'});
@@ -52,7 +53,11 @@ test('real eight-second writer does not kill Worker heartbeats or lose quota, qu
     await authenticated;
     let ack=receive(socket,'heartbeat_ack');socket.send(JSON.stringify({type:'heartbeat',activeJobs:[]}));await ack;
     const cid=crypto.randomUUID(),jid=crypto.randomUUID();db.createConversation(cid,'busy-test');db.createJob(jid,cid);
-    const unlocked=await writer(path.join(root,'data','codex-web.sqlite'),8000);
+    const unlocked=await writer(path.join(root,'data','codex-web.sqlite'),32000);
+    const queue=new SqliteJobEventQueue(db.sqlite,{journal:{directory:path.join(root,'data','job-event-spool'),jobId:jid,userId:db.getConversation(cid)!.user_id}});
+    queue.enqueue(()=>db.appendEvent(jid,'progress',{kind:'update',detail:'one'}),{kind:'update',detail:'one'});
+    queue.enqueue(()=>db.appendEvent(jid,'progress',{kind:'update',detail:'two'}),{kind:'update',detail:'two'});
+    const persisted=queue.waitFor(Promise.resolve('completed once'));
     ack=receive(socket,'heartbeat_ack');socket.send(JSON.stringify({type:'heartbeat',activeJobs:[]}));
     socket.send(JSON.stringify({type:'quota_usage',accountId,usage:{remainingPercent:72}}));
     await ack;
@@ -61,6 +66,8 @@ test('real eight-second writer does not kill Worker heartbeats or lose quota, qu
     // Rejected writes are bounded and explicit, not silently acknowledged.
     assert.throws(()=>shortSqliteAttempt(db.sqlite,()=>db.createConversation(crypto.randomUUID(),'must-retry')),isSqliteBusy);
     await unlocked.exited;
+    assert.equal(await persisted,'completed once');queue.close();
+    assert.deepEqual(db.listEvents(jid).map(e=>JSON.parse(e.payload).detail),['one','two']);
     // A fresh heartbeat/usage sample also recovers an exhausted telemetry budget.
     socket.send(JSON.stringify({type:'quota_usage',accountId,usage:{remainingPercent:71}}));
     const deadline=Date.now()+4000;

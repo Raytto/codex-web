@@ -157,7 +157,11 @@ export async function verifyTarStream(input:{stream:Readable;identity:string;cip
   const work=[completed(age,'storage_archive_decrypt'),completed(tar,'storage_archive_members'),pipeline(input.stream,meter,age.stdin!),pipeline(age.stdout!,tar.stdin!)];
   if(input.onMember)work.push(readForward());
   try{await Promise.all(work);}
-  catch{age.kill();tar.kill();input.stream.destroy();await Promise.allSettled(work);
+  catch(error){age.kill();tar.kill();input.stream.destroy();await Promise.allSettled(work);
+    // Member conversion can fail after the parser has accepted valid bytes.
+    // Preserve safe transport/lock/budget diagnostics instead of labelling a
+    // recoverable upload error as corruption of the old archive.
+    if(error instanceof Error && /^(storage_cloud_[a-z_]+|storage_maintenance_deadline|storage_yield_to_user|database is locked)$/.test(error.message))throw error;
     let reason='';try{const value=JSON.parse(diagnostic);if(typeof value.error==='string' && /^[a-zA-Z_]+$/.test(value.error))reason=`:${value.error}`;}catch{}
     throw new Error(`storage_archive_stream_verification_failed${reason}`);}
   const ciphertextSha256=hash.digest('hex');

@@ -5,7 +5,7 @@ import {reconcileStorageProcess,type StorageHost} from './storage-host.js';
 import type {StorageChunk,StorageItem,StorageReplica} from './storage-catalog.js';
 import {acquireColdStorageLock,removeColdStorageLock} from './conversation-cold-storage.js';
 import {readLineageInventory} from './conversation-lineage.js';
-import {nativeOwnership} from './storage-native-ownership.js';
+import {nativeOwnership,enrollNativeRollouts} from './storage-native-ownership.js';
 import {importLegacyIsolation,legacyIsolationDue,purgeLegacyGeneration} from './storage-legacy-isolation.js';
 import {prepareEventBatch,archiveEventBatch,reconcileEventReferences} from './storage-events.js';
 import {storageRoot} from './storage-inventory.js';
@@ -37,7 +37,7 @@ export async function verifyVersionPresent(host:StorageHost,userId:string,versio
   if(chunks.reduce((sum,c)=>sum+c.plaintext_bytes,0)!==version.logical_bytes)throw new Error('storage_remote_chunks_missing');
   for(const chunk of chunks){if(chunk.user_id!==userId)throw new Error('storage_remote_owner');await host.reader.assertPresent(chunk.remote_path,chunk.ciphertext_bytes,chunk.remote_file_id);}
 }
-/** Five-minute incremental maintenance. Every pass has bounded work; all
+/** Incremental maintenance. Every pass has bounded work; all
  * intentions and errors survive in the catalogue, including unknown owners. */
 export async function runStorageMaintenance(host:StorageHost,options:{inventory?:boolean;maxItems?:number;budgetMs?:number;conservative?:boolean}={}):Promise<MaintenanceReceipt>{
  const release=maintenanceLock(host.roots.lifecycleRoot!),started=Date.now(),deadline=started+(options.budgetMs??10*60_000),max=options.maxItems??32;
@@ -65,12 +65,20 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
   const legacy=importLegacyIsolation(host.db);for(const issue of legacy.issues)blocked('legacy-isolation',`${issue.kind}:${issue.id}`,null,new Error(issue.reason));
   const phases=[
    {name:'legacy-import',run:async()=>{
-  for(const old of host.db.prepare(`SELECT s.conversation_id,c.user_id FROM conversation_storage s JOIN conversations c ON c.id=s.conversation_id
-    WHERE s.verified_at IS NOT NULL AND s.manifest_json IS NOT NULL AND NOT EXISTS(SELECT 1 FROM storage_legacy_imports i
+  for(const old of host.db.prepare(`SELECT s.conversation_id,s.generation,c.user_id FROM (
+    SELECT conversation_id,generation,verified_at,manifest_json FROM conversation_storage
+    UNION ALL SELECT g.subject_id,g.generation,g.verified_at,g.manifest_json FROM storage_legacy_generations g
+      WHERE g.kind='conversation' AND NOT EXISTS(SELECT 1 FROM conversation_storage current
+        WHERE current.conversation_id=g.subject_id AND current.generation=g.generation AND current.verified_at IS NOT NULL)
+      AND EXISTS(SELECT 1 FROM conversations owner WHERE owner.id=g.subject_id AND owner.user_id=g.user_id)
+    ) s JOIN conversations c ON c.id=s.conversation_id
+    WHERE c.deleted_at IS NULL AND s.verified_at IS NOT NULL AND s.manifest_json IS NOT NULL AND NOT EXISTS(SELECT 1 FROM storage_legacy_imports i
     WHERE i.kind='conversation' AND i.subject_id=s.conversation_id AND i.generation=s.generation AND i.verified_at IS NOT NULL)
-    ORDER BY COALESCE((SELECT last_seen_at FROM storage_issues WHERE scope='legacy-import' AND source_key=s.conversation_id AND resolved_at IS NULL),0),s.verified_at LIMIT ?`).all(max)){
+    ORDER BY CASE WHEN EXISTS(SELECT 1 FROM storage_issues WHERE scope='legacy-import' AND source_key=s.conversation_id
+      AND resolved_at IS NULL AND last_seen_at<?) THEN 0 ELSE 1 END,
+      COALESCE((SELECT last_seen_at FROM storage_issues WHERE scope='legacy-import' AND source_key=s.conversation_id AND resolved_at IS NULL),0),s.verified_at LIMIT ?`).all(Date.now()-STORAGE_DAY,max)){
     if(!within())break;
-    try{result.operationsAttempted++;await host.importConversation(String(old.conversation_id));result.legacyImported++;host.catalog.resolveIssue('legacy-import',String(old.conversation_id));}
+    try{result.operationsAttempted++;await host.importConversation(String(old.conversation_id),Number(old.generation));result.legacyImported++;host.catalog.resolveIssue('legacy-import',String(old.conversation_id));}
     catch(e){blocked('legacy-import',String(old.conversation_id),String(old.user_id),e);}
   }
    }},
@@ -79,7 +87,9 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
     SELECT 'reader' kind,id,user_id,storage_generation generation FROM reading_source_versions WHERE storage_verified_at IS NOT NULL
     UNION ALL SELECT 'voice',id,user_id,audio_generation FROM voice_transcriptions WHERE audio_verified_at IS NOT NULL) r
     WHERE NOT EXISTS(SELECT 1 FROM storage_legacy_imports i WHERE i.kind=r.kind AND i.subject_id=r.id AND i.generation=r.generation AND i.verified_at IS NOT NULL)
-    ORDER BY COALESCE((SELECT last_seen_at FROM storage_issues WHERE scope='legacy-resource' AND source_key=r.kind||':'||r.id AND resolved_at IS NULL),0),r.id LIMIT ?`).all(max)){
+    ORDER BY CASE WHEN EXISTS(SELECT 1 FROM storage_issues WHERE scope='legacy-resource' AND source_key=r.kind||':'||r.id
+      AND resolved_at IS NULL AND last_seen_at<?) THEN 0 ELSE 1 END,
+      COALESCE((SELECT last_seen_at FROM storage_issues WHERE scope='legacy-resource' AND source_key=r.kind||':'||r.id AND resolved_at IS NULL),0),r.id LIMIT ?`).all(Date.now()-STORAGE_DAY,max)){
     if(!within())break;
     if(host.db.prepare('SELECT 1 FROM storage_legacy_imports WHERE kind=? AND subject_id=? AND generation=? AND verified_at IS NOT NULL').get(resource.kind,resource.id,resource.generation))continue;
     try{result.operationsAttempted++;await host.importResource(resource.kind as 'reader'|'voice',String(resource.id),String(resource.user_id));result.legacyImported++;host.catalog.resolveIssue('legacy-resource',`${resource.kind}:${resource.id}`);}
@@ -122,6 +132,21 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
       }
       if(!fs.existsSync(source)){
         if(item.current_version && host.catalog.version(item.user_id,item.current_version).verified_at){host.db.prepare('UPDATE storage_items SET next_attempt_at=? WHERE id=?').run(Date.now()+STORAGE_DAY,item.id);continue;}
+        // A registered original may already be inside its own verified legacy
+        // package. Convert that package under this pass's existing one-object
+        // cap, then require the importer to establish the exact locator/hash.
+        const legacy=host.db.prepare(`SELECT DISTINCT c.id FROM storage_item_links l JOIN files f ON l.kind='file' AND f.id=l.subject_id
+          JOIN conversations c ON c.id=f.conversation_id JOIN conversation_storage s ON s.conversation_id=c.id
+          WHERE l.item_id=? AND l.user_id=? AND c.user_id=? AND c.deleted_at IS NULL AND c.deletion_state='active'
+            AND s.verified_at IS NOT NULL AND s.manifest_json IS NOT NULL`).get(item.id,item.user_id,item.user_id);
+        if(legacy){
+          await host.importConversation(String(legacy.id));result.legacyImported++;
+          const mapped=host.catalog.item(item.user_id,item.id);
+          if(mapped.current_version && host.catalog.version(item.user_id,mapped.current_version).verified_at){
+            host.db.prepare('UPDATE storage_items SET blocked_reason=NULL,failures=0,next_attempt_at=? WHERE id=?').run(Date.now()+STORAGE_DAY,item.id);
+            host.catalog.resolveIssue('archive',item.id);continue;
+          }
+        }
         throw new Error('storage_original_missing_archive_mapping_required');
       }
       if(JSON.parse(item.locator_json).root.startsWith('agy:'))await host.agy.archiveLog(item);else await host.files.archive(item.user_id,item.id);result.filesIsolated++;
@@ -140,6 +165,7 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
     try{
       const home=storageRoot(host.catalog,host.roots,user,'native');if(!fs.existsSync(home))continue;
       const inventory=readLineageInventory(home),ownership=nativeOwnership(host.db,user,executor,inventory);
+      enrollNativeRollouts(host.catalog,user,inventory,ownership);
       for(const entry of inventory.unclassified){
        // Account ownership is known even when a damaged session header cannot
        // establish a thread. Preserve its bytes under a finite recovery window
@@ -170,7 +196,16 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
     const cid=[...conversations][0];
     try{const id=await host.native.archive(cid,process.env.STORAGE_ENGINE_VERSION||'unknown',threadId,orphan?{userId:user,executor}:undefined,inventory);
       if(id){result.nativeUnits++;host.writeIndex(user,'native');}host.catalog.resolveIssue('native-archive',`${cid}:${threadId}`);}
-    catch(e){blocked('native-archive',`${cid}:${threadId}`,user,e);}
+    catch(e){
+      if(e instanceof Error && e.message==='legacy_native_import_required' && available()){
+        try{
+          await host.importConversation(cid);result.legacyImported++;
+          host.catalog.resolveIssue('legacy-import',cid);
+          // Only the prerequisite was handled. Native consistency is checked
+          // again by a later ordinary pass; do not claim a native unit here.
+        }catch(error){blocked('legacy-import',cid,user,error);}
+      }else blocked('native-archive',`${cid}:${threadId}`,user,e);
+    }
   }
    }},
    {name:'agy-native',run:async()=>{
@@ -205,7 +240,7 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
    }},
    {name:'events',run:async()=>{
   for(const job of options.conservative?[]:host.db.prepare(`SELECT j.id,c.user_id FROM jobs j JOIN conversations c ON c.id=j.conversation_id
-    WHERE j.status NOT IN ('running','queued') AND EXISTS(SELECT 1 FROM job_events e WHERE e.job_id=j.id AND e.created_at<?)
+    WHERE c.deleted_at IS NULL AND c.deletion_state='active' AND j.status NOT IN ('running','queued') AND EXISTS(SELECT 1 FROM job_events e WHERE e.job_id=j.id AND e.created_at<?)
     ORDER BY COALESCE((SELECT last_seen_at FROM storage_issues WHERE scope='events' AND source_key=j.id AND resolved_at IS NULL),0),j.created_at LIMIT ?`).all(new Date(Date.now()-30*STORAGE_DAY).toISOString(),max)){
     if(!attempt())break;
     try{const batch=prepareEventBatch(host.catalog,String(job.id),storageRoot(host.catalog,host.roots,String(job.user_id),'events'));

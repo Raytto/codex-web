@@ -1,5 +1,6 @@
 import { garbageCollectConversationRecords } from "./conversation-cold-storage.js";
 import { taskMemoryError, taskMemoryErrorCode, TASK_MEMORY_POLL_MS } from "./task-memory.js";
+import { recoverJobCallbacks, type DurableJobCallback } from "./job-callback-recovery.js";
 import { StorageCatalog } from './storage-catalog.js';
 import type { ClaudeAccountRequest, ClaudeAccountResult } from './claude-account-types.js';
 import { retrySqliteBusy, shortSqliteAttempt } from './sqlite-contention.js';
@@ -529,7 +530,8 @@ export class CodexRunner {
     const agentWorkspace = hostRoot ? this.hostWorkspace(conversation.user_id, conversation.id) : workspace;
     const attachmentContext = this.attachmentContext(uploads, workspace, agentWorkspace, hostRoot);
     const imageInputDecision = decideImageInput(attachmentContext);
-    const effectivePrompt = buildAgentSteerPrompt(prompt, attachmentContext, imageInputDecision);
+    const statusPrompt = prompt;
+    const effectivePrompt = buildAgentSteerPrompt(statusPrompt, attachmentContext, imageInputDecision);
     const selectedImages = imageInputDecision.preload
       ? uploads.filter((file) => isSupportedImageAttachment(file.original_name, file.mime_type))
       : [];
@@ -540,12 +542,12 @@ export class CodexRunner {
     const remoteTurnContext = remoteWorkerId && project && this.remoteWorkers.supportsAgentTurnContext(project.executor_id)
       ? {
           version: 1 as const,
-          userPrompt: prompt,
+          userPrompt: statusPrompt,
           imageInput: imageInputDecision.preload ? "preload" as const : "none" as const,
         }
       : undefined;
     const turnId = remoteWorkerId
-      ? await this.remoteWorkers.steer(jobId, prompt, uploads.map((row) => ({ row, absolutePath: resolveInside(workspace, row.relative_path) })), remoteTurnContext)
+      ? await this.remoteWorkers.steer(jobId, statusPrompt, uploads.map((row) => ({ row, absolutePath: resolveInside(workspace, row.relative_path) })), remoteTurnContext)
       : hostRoot
       ? await this.hostWorkerClient.steer(jobId, effectivePrompt, imageRelativePaths)
       : this.workerClient
@@ -563,7 +565,10 @@ export class CodexRunner {
     const engine = engineForModel(selection.model);
     const controller = new AbortController();
     let executionExitUncertain = false;
-    const eventQueue = new SqliteJobEventQueue(this.db.sqlite, { onFailure: (error) => {
+    const callbackOwner = this.db.getConversation(conversationId);
+    const eventQueue = new SqliteJobEventQueue(this.db.sqlite, {
+      journal: callbackOwner ? { directory: path.join(this.config.dataRoot, 'job-event-spool'), jobId, userId: callbackOwner.user_id } : undefined,
+      onFailure: (error) => {
       executionExitUncertain = true;
       const cause = error.cause as { code?: unknown; errcode?: unknown } | undefined;
       console.error("Job callback persistence failed", { jobId, name: error.name, code: cause?.code, errcode: cause?.errcode });
@@ -779,16 +784,16 @@ export class CodexRunner {
           executionObserved = true;
           this.db.setConversationContextUsage(conversationId, usage);
         },
-        onQuotaUsage: (usage: CodexQuotaUsage) => {
+        onQuotaUsage: (usage: CodexQuotaUsage, observedAt?: string) => {
           executionObserved = true;
-          this.db.setConversationCodexQuota(conversationId, usage);
+          this.db.setConversationCodexQuota(conversationId, usage, observedAt);
           if (!remoteWorkerId && project) this.remoteWorkers.emit("quota_usage", { executorId: project.executor_id });
         },
-        onProgress: (payload: unknown) => {
+        onProgress: (payload: unknown, callbackFeedback?: unknown) => {
           executionObserved = true;
           if (isMeaningfulExecutionProgress(payload)) capacityAttemptHadProgress = true;
           if (containsPersonalContext(payload)) return;
-          const feedback = stageFeedback?.(payload);
+          const feedback = callbackFeedback;
           if (feedback) this.publish(jobId, "progress", feedback);
           if (payload && typeof payload === "object" && "kind" in payload && payload.kind === "input_accepted") {
             const accepted = payload as { threadId?: string; turnId?: string };
@@ -815,22 +820,30 @@ export class CodexRunner {
           this.publish(jobId, "progress", payload);
         },
       };
+      const durable = (kind: DurableJobCallback['kind'], data: unknown, feedback?: unknown): DurableJobCallback => ({
+        kind, data, feedback, observedAt: new Date().toISOString(), sessionId: binding.session.id, engine, executorId,
+        contextRevision: personalContextSnapshot?.revision,
+      });
       const callbacks = {
         onThreadStarted: (threadId: string) => {
           executionObserved = true;
-          eventQueue.enqueue(() => persistenceCallbacks.onThreadStarted(threadId), threadId);
+          eventQueue.enqueue(() => persistenceCallbacks.onThreadStarted(threadId), durable("thread", threadId));
         },
         onContextUsage: (usage: ContextTokenUsage) => {
           executionObserved = true;
-          eventQueue.enqueue(() => persistenceCallbacks.onContextUsage(usage), usage);
+          eventQueue.enqueue(() => persistenceCallbacks.onContextUsage(usage), durable("context", usage));
         },
         onQuotaUsage: (usage: CodexQuotaUsage) => {
           executionObserved = true;
-          eventQueue.enqueue(() => persistenceCallbacks.onQuotaUsage(usage), usage);
+          const event = durable("quota", usage);
+          eventQueue.enqueue(() => persistenceCallbacks.onQuotaUsage(usage, event.observedAt), event);
         },
         onProgress: (payload: unknown) => {
           executionObserved = true;
-          eventQueue.enqueue(() => persistenceCallbacks.onProgress(payload), payload);
+          if (containsPersonalContext(payload)) return;
+          if (isMeaningfulExecutionProgress(payload)) capacityAttemptHadProgress = true;
+          const feedback = stageFeedback?.(payload);
+          eventQueue.enqueue(() => persistenceCallbacks.onProgress(payload, feedback), durable("progress", payload, feedback));
         },
       };
       if (!remoteWorkerId && engine === "codex") {
@@ -1103,6 +1116,10 @@ export class CodexRunner {
       if(executionExitUncertain)await retrySqliteWrite(this.db.sqlite, () => this.db.workflows.executionUncertain(jobId,"执行事件持久化失败，需核验实际执行退出"));
       await retrySqliteWrite(this.db.sqlite, () => this.db.workflows.settled(jobId));
     }
+  }
+
+  recoverDurableCallbacks(): { recovered: number; retained: number } {
+    return recoverJobCallbacks(this.db, this.config.dataRoot, jobId => this.abortControllers.has(jobId));
   }
 
   recoverRemoteJobs(): Promise<void> {

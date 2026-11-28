@@ -23,6 +23,10 @@ export class VoiceRecovery {
   constructor(private readonly send:Sender, private readonly issue:(text:string)=>void) {}
   get bufferedFrames(){return this.pending.length;}
   get synchronizing(){return this.replaying;}
+  discardCapture() {
+    this.pending=[];this.history=[];this.newSpeech=false;this.speaking=false;
+    this.overflow=false;this.replaying=false;this.speechEnd=-1;this.speechEndSeq=-1;
+  }
   freeze(){this.blocked=true;}
   resumePlayback(callId:string,id:number){if(this.ready&&!this.physical&&callId===this.callId&&id===this.recoveryId){this.blocked=false;this.stopped=false;return true;}return false;}
   activity(active:boolean,at:number,start:number) {
@@ -79,7 +83,7 @@ export class VoiceRecovery {
     // Keep 200ms of unsent preroll so render-thread speech detection can veto the
     // first interruption samples before they enter the obsolete model session.
     // Live enforces real-time input pacing. Never drain a recovery backlog in a
-    // burst: at most one captured 100ms frame per the caller's 100ms timer tick.
+    // burst: at most one captured 100ms frame per fresh capture callback.
     if(this.pending.length&&now-this.pending[0]!.at>=.2){
       const f=this.pending.shift()!;
       this.send({type:'audio',callId:this.callId,recoveryId:this.recoveryId,captureSeq:f.seq,audio:f.audio});

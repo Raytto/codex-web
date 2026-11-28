@@ -22,8 +22,8 @@ function digest(db:DatabaseSync,jobId:string,first:number,last:number):{sha256:s
 export function prepareEventBatch(catalog:StorageCatalog,jobId:string,directory:string,budgetBytes=1024**2):Batch|null {
   const old=catalog.db.prepare('SELECT * FROM storage_event_batches WHERE job_id=? AND deleted_at IS NULL ORDER BY created_at LIMIT 1').get(jobId) as Batch|undefined;
   if(old)return old;
-  const job=catalog.db.prepare(`SELECT j.status,c.user_id FROM jobs j JOIN conversations c ON c.id=j.conversation_id WHERE j.id=?`).get(jobId);
-  if(!job || ['running','queued'].includes(String(job.status)))throw new Error('storage_event_job_not_terminal');
+  const job=catalog.db.prepare(`SELECT j.status,c.user_id,c.deleted_at,c.deletion_state FROM jobs j JOIN conversations c ON c.id=j.conversation_id WHERE j.id=?`).get(jobId);
+  if(!job || job.deleted_at || job.deletion_state!=='active' || ['running','queued'].includes(String(job.status)))throw new Error('storage_event_job_not_terminal');
   if(budgetBytes<1024 || budgetBytes>512*1024**2)throw new Error('storage_event_batch_budget');
   budgetBytes=Math.min(budgetBytes,1024**2);
   fs.mkdirSync(directory,{recursive:true,mode:0o700});const id=crypto.randomUUID(),file=path.join(directory,`${id}.jsonl`);
@@ -57,8 +57,8 @@ export function prepareEventBatch(catalog:StorageCatalog,jobId:string,directory:
       // this small bounded range after acquiring it; no stale snapshot delete.
       const old=catalog.db.prepare('SELECT * FROM storage_event_batches WHERE job_id=? AND deleted_at IS NULL ORDER BY created_at LIMIT 1').get(jobId) as Batch|undefined;
       if(old)throw new Error('storage_event_batch_concurrent');
-      const job=catalog.db.prepare(`SELECT j.status,c.user_id FROM jobs j JOIN conversations c ON c.id=j.conversation_id WHERE j.id=?`).get(jobId);
-      if(!job || ['running','queued'].includes(String(job.status)))throw new Error('storage_event_job_became_active');
+      const job=catalog.db.prepare(`SELECT j.status,c.user_id,c.deleted_at,c.deletion_state FROM jobs j JOIN conversations c ON c.id=j.conversation_id WHERE j.id=?`).get(jobId);
+      if(!job || job.deleted_at || job.deletion_state!=='active' || ['running','queued'].includes(String(job.status)))throw new Error('storage_event_job_became_active');
       const actual=digest(catalog.db,jobId,first,last);
       if(actual.sha256!==sha256 || actual.count!==count)throw new Error('storage_event_rows_changed');
       const item=catalog.enroll({userId:String(job.user_id),scope:'events',sourceKey:id,kind:'events',
@@ -85,8 +85,8 @@ export async function archiveEventBatch(lifecycle:StorageFileLifecycle,batch:Bat
     // retain originals and their verified cloud copy for operator reconciliation.
     if(batch.event_count>256 || version.logical_bytes>1024**2)throw new Error('storage_event_legacy_batch_requires_partition');
     return catalog.transaction(()=>{
-      const job=catalog.db.prepare('SELECT status FROM jobs WHERE id=?').get(batch.job_id);
-      if(!job || ['running','queued'].includes(String(job.status)))throw new Error('storage_event_job_became_active');
+      const job=catalog.db.prepare('SELECT j.status,c.deleted_at,c.deletion_state FROM jobs j JOIN conversations c ON c.id=j.conversation_id WHERE j.id=?').get(batch.job_id);
+      if(!job || job.deleted_at || job.deletion_state!=='active' || ['running','queued'].includes(String(job.status)))throw new Error('storage_event_job_became_active');
       const current=digest(catalog.db,batch.job_id,batch.first_seq,batch.last_seq);
       if(current.count && (current.sha256!==batch.sha256 || current.count!==batch.event_count))throw new Error('storage_event_rows_changed');
       const high=catalog.db.prepare('SELECT high_water FROM job_event_sequences WHERE job_id=?').get(batch.job_id);

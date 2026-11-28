@@ -250,9 +250,9 @@ def sandbox(command,cwd,profile,writable,readonly,proxy,env=None,skills_root=Non
         threading.Thread(target=server.serve_forever,daemon=True).start()
         cleanup.callback(server.server_close);cleanup.callback(server.shutdown)
         automation=None
-        if env and env.get('PPAGENT_AUTOMATION_TOKEN') and env.get('PPAGENT_AUTOMATION_JOB_ID'):
+        if env and env.get('CODEX_WEB_AUTOMATION_TOKEN') and env.get('CODEX_WEB_AUTOMATION_JOB_ID'):
             automation=AutomationServer(sock+'.automation',Automation)
-            automation.config={'token':env['PPAGENT_AUTOMATION_TOKEN'],'jobId':env['PPAGENT_AUTOMATION_JOB_ID']}
+            automation.config={'token':env['CODEX_WEB_AUTOMATION_TOKEN'],'jobId':env['CODEX_WEB_AUTOMATION_JOB_ID']}
             threading.Thread(target=automation.serve_forever,daemon=True).start()
             cleanup.callback(automation.server_close);cleanup.callback(automation.shutdown)
         # Host conversations are web-owned 0770 beneath private 0700 parents.
@@ -291,10 +291,10 @@ def sandbox(command,cwd,profile,writable,readonly,proxy,env=None,skills_root=Non
                # tasks/cron need a separate lifecycle adapter before they can be enabled.
                'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS':'1','CLAUDE_CODE_DISABLE_CRON':'1','CLAUDE_CODE_STARTUP_FAILURE_RESULTS':'1'}
         for key,val in (env or {}).items():
-            if key in ('CWW_WORKSPACE_ROOT','CWW_UPLOADS_DIR','CWW_OUTPUTS_DIR','CWW_JOB_RUNTIME','PPAGENT_AUTOMATION_BASE_URL','PPAGENT_AUTOMATION_TOKEN','PPAGENT_AUTOMATION_JOB_ID','PPAGENT_AUTOMATION_RECEIPT_DIR','PPAGENT_WAIT_CLI','PPAGENT_WORKFLOW_CLI','PPAGENT_STORAGE_CLI','PPAGENT_JUDGMENT_CLI','PPAGENT_OPPORTUNITY_CLI','TERM','COLORTERM'):clean[key]=val
+            if key in ('CWW_WORKSPACE_ROOT','CWW_UPLOADS_DIR','CWW_OUTPUTS_DIR','CWW_JOB_RUNTIME','CODEX_WEB_AUTOMATION_BASE_URL','CODEX_WEB_AUTOMATION_TOKEN','CODEX_WEB_AUTOMATION_JOB_ID','CODEX_WEB_AUTOMATION_RECEIPT_DIR','CODEX_WEB_WAIT_CLI','PPAGENT_WORKFLOW_CLI','CODEX_WEB_STORAGE_CLI','CODEX_WEB_JUDGMENT_CLI','CODEX_WEB_OPPORTUNITY_CLI','TERM','COLORTERM'):clean[key]=val
         for key in ['HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy']:clean[key]='http://127.0.0.1:18080'
         clean['NO_PROXY']=clean['no_proxy']='127.0.0.1'
-        if automation:clean['PPAGENT_AUTOMATION_BASE_URL']='http://127.0.0.1:18081'
+        if automation:clean['CODEX_WEB_AUTOMATION_BASE_URL']='http://127.0.0.1:18081'
         prepared=['/usr/bin/unshare','--mount','--propagation','private','/usr/bin/python3',os.path.realpath(__file__),'--prepare-mounts',json.dumps(mounts),'--',*args]
         try:child=subprocess.Popen(prepared,env=clean,pass_fds=tuple(pinned))
         finally:close_pinned()

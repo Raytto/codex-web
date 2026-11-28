@@ -5,9 +5,12 @@ import { CornerUpLeft, LoaderCircle } from "lucide-react";
 import type { Message } from "../api";
 import { sanitizeAgentMarkdown } from "../agent-content";
 import type { ConversationMessageVariant } from "./conversation-types";
+import { ReplyStatusLink } from "../reply-status-label";
+
+const markdownComponents = { a: ReplyStatusLink };
 
 export function ConversationMarkdown({ content, className = "markdown" }: { content: string; className?: string }) {
-  return <div className={className}><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>{sanitizeAgentMarkdown(content)}</ReactMarkdown></div>;
+  return <div className={className}><ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents} skipHtml>{sanitizeAgentMarkdown(content)}</ReactMarkdown></div>;
 }
 
 export function ConversationQuote({ excerpt, className = "message-reference", label }: { excerpt: string; className?: string; label?: string }) {

@@ -1,5 +1,26 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {conversationThreadReferences,parentFrom,type LineageInventory} from './conversation-lineage.js';
+import path from 'node:path';
+import type {StorageCatalog} from './storage-catalog.js';
+
+/** Register real rollout paths before they become eligible for a unit. Without
+ * this inventory, old unregistered files cannot acquire an access watch and
+ * remain invisible to coverage reports. Unknown access begins at enrollment;
+ * scanning never backdates or renews an existing item's usage timestamp. */
+export function enrollNativeRollouts(catalog:StorageCatalog,userId:string,inventory:LineageInventory,ownership:ReturnType<typeof nativeOwnership>):number{
+ let enrolled=0;
+ for(const rollout of inventory.rollouts){
+  const owners=ownership.references.get(rollout.id)??new Set<string>();
+  const recoveryDependency=owners.size!==1 || [...owners].some(cid=>Boolean(catalog.db.prepare(`SELECT 1 FROM job_recovery_checkpoints cp
+    JOIN jobs j ON j.id=cp.job_id WHERE j.conversation_id=? LIMIT 1`).get(cid)));
+  const item=catalog.enroll({userId,scope:'native-rollout',sourceKey:rollout.relativePath,kind:'native-history',
+    locator:{root:'native',path:rollout.relativePath},name:path.basename(rollout.relativePath),recoveryDependency});
+  for(const cid of owners)if(!catalog.db.prepare("SELECT 1 FROM storage_item_links WHERE user_id=? AND item_id=? AND kind='native-conversation' AND subject_id=?")
+    .get(userId,item.id,cid))catalog.link(userId,item.id,'native-conversation',cid);
+  enrolled++;
+ }
+ return enrolled;
+}
 
 /** A parent/child component belongs to one conversation only when all known
  * business references agree. This repairs missing parent/child mappings without

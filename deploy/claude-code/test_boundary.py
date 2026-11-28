@@ -97,8 +97,8 @@ assert not pathlib.Path('/root/.claude').exists()
    home=pathlib.Path(root)/'profile';home.mkdir();nested=home/'login-workspace';nested.mkdir()
    with self.assertRaisesRegex(ValueError,'overlaps protected host infrastructure'):
     b.sandbox(['/usr/bin/true'],str(nested),str(home),[],[],('127.0.0.1',9))
-   code='import os,pathlib;assert os.getcwd()==os.environ["HOME"];assert not pathlib.Path("/root/.claude/.credentials.json").exists();pathlib.Path("auth-probe").write_text("profile-only")'
-   self.assertEqual(b.sandbox(['/usr/bin/python3','-c',code],str(home),str(home),[],[],('127.0.0.1',9)),0)
+   code='import os,pathlib;assert os.getcwd()==os.environ["HOME"];assert os.environ["CODEX_WEB_AUTOMATION_JOB_ID"]=="synthetic-job";assert os.environ["CODEX_WEB_WAIT_CLI"]=="synthetic-cli";assert "UNRELATED_SECRET" not in os.environ;assert not pathlib.Path("/root/.claude/.credentials.json").exists();pathlib.Path("auth-probe").write_text("profile-only")'
+   self.assertEqual(b.sandbox(['/usr/bin/python3','-c',code],str(home),str(home),[],[],('127.0.0.1',9),{'CODEX_WEB_AUTOMATION_JOB_ID':'synthetic-job','CODEX_WEB_WAIT_CLI':'synthetic-cli','UNRELATED_SECRET':'must-not-forward'}),0)
    self.assertEqual((home/'auth-probe').read_text(),'profile-only')
  @unittest.skipUnless(os.getuid()==0 and pathlib.Path('/usr/bin/bwrap').exists(),'host boundary requires root and bwrap')
  def test_real_child_and_descendants_cannot_bypass(self):

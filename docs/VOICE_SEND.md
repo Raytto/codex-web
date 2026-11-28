@@ -97,3 +97,22 @@ held requests to cover parallel text, voice and files, stale completion, retry,
 proofreading, sidebar priority and mobile layout. Production ASR/model validation
 is a separate authenticated acceptance step. Real iOS microphone behavior remains
 a device-test boundary.
+
+
+## Long recording recovery
+
+Explicit voice retry retains the original submission, pending prompt, audio and task
+selection. It uses the duration-aware waiting and request-level backup policy described
+in [transcription providers](VOICE_TRANSCRIPTION_PROVIDERS.md#duration-aware-waiting-and-request-level-egress-recovery).
+A successful upstream diagnostic alone is not task recovery: verify the original receipt
+is completed, the original pending prompt materializes once, its transcript links to one
+real user message/job, and processing actually starts. Never rewrite queue/database state
+or send the same recording as a new user message to work around a failed receipt.
+
+## Send during recognition
+
+After stopping a recording, Send and Enter can hand the existing recognition
+request to the durable pending queue. The editor becomes available for the next
+draft. Refresh, cancellation and explicit retry retain one recording and one
+queue item; late results cannot overwrite the next draft. Attachments and the
+original model selection remain linked. This does not start a second ASR call.

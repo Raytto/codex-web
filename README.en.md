@@ -212,3 +212,7 @@ This page follows the implementation on public `main`. Historical updates and mi
 Complete tasks retain ownership across Jobs, durable waits and repairs. `MAX_ACTIVE_WORKFLOWS=-1` defaults to unlimited complete tasks; an explicit positive integer imposes a cap. Single-conversation serialization and Job, executor, memory and disk guards remain active. See [complete task ownership](docs/COMPLETE_WORKFLOWS.md).
 
 Brand, icon, theme and base path now use shared runtime configuration instead of scattered frontend strings. The browser receives only a public allowlist. Recreate the app after changing runtime settings; no asset rebuild is needed for branding. See [configuration ownership and precedence](docs/INSTANCE_CONFIGURATION.md).
+
+## Current update
+
+Send a recording into the durable queue while recognition continues, keep the next draft available, and preview files without losing call ownership. Durable progress receipts survive contention; external queues notify the original owner. Optional reply badges color unread results, and configured Claude nodes expose their own account usage. The base install remains unchanged; see [upgrade and migration](docs/UPGRADE_20261128.md).

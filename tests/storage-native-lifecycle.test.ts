@@ -10,8 +10,50 @@ import {AppDatabase,LEGACY_USER_ID} from '../server/db.js';
 import {StorageCatalog} from '../server/storage-catalog.js';
 import {StorageChunkStore} from '../server/storage-chunks.js';
 import {storagePolicy,STORAGE_DAY} from '../server/storage-lifecycle-policy.js';
-import {StorageNativeLifecycle,nativeUnitSuccessor} from '../server/storage-native-lifecycle.js';
+import {StorageNativeLifecycle,nativeUnitSuccessor,collectNativeFamily} from '../server/storage-native-lifecycle.js';
+import {readLineageInventory,collectConversationLineage} from '../server/conversation-lineage.js';
+import {nativeOwnership,enrollNativeRollouts} from '../server/storage-native-ownership.js';
 import {nativeHistoryDefinition,nativeHistoryDigests,snapshotNativeHistoryPage,removeNativeHistoryParts,restoreNativeHistoryPage} from '../server/storage-native-partitions.js';
+
+test('live family keeps its ownership checks while an unrelated historical rollout is missing',()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'native-family-scope-')),db=new AppDatabase(path.join(root,'data'),undefined,false);
+ try{
+  const cid=crypto.randomUUID(),old=crypto.randomUUID(),live=crypto.randomUUID(),child=crypto.randomUUID(),other=crypto.randomUUID();
+  db.createConversation(cid,'family');db.createConversation(other,'other owner');
+  const project=crypto.randomUUID(),now=new Date().toISOString();db.sqlite.prepare('INSERT INTO projects(id,user_id,name,root_path,executor_id,is_default,sort_order,created_at,updated_at) VALUES(?,?,?,?,?,0,0,?,?)').run(project,LEGACY_USER_ID,'fixture',root,'tenant-local',now,now);
+  db.sqlite.prepare('UPDATE conversations SET project_id=? WHERE id IN (?,?)').run(project,cid,other);
+  db.sqlite.prepare('UPDATE conversations SET codex_thread_id=? WHERE id=?').run(live,cid);
+  const home=path.join(root,'home');fs.mkdirSync(path.join(home,'sessions'),{recursive:true});
+  const index=new DatabaseSync(path.join(home,'state_5.sqlite'));
+  index.exec('CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,source TEXT)');
+  for(const id of [old,live,child]){
+   const file=path.join(home,'sessions',id+'.jsonl'),source=id===child?{subagent:{thread_spawn:{parent_thread_id:live}}}:'exec';
+   if(id!==old)fs.writeFileSync(file,JSON.stringify({type:'session_meta',payload:{id,source}})+'\n');
+   index.prepare('INSERT INTO threads VALUES(?,?,?)').run(id,file,JSON.stringify(source));
+  }
+  index.close();
+  const catalog=new StorageCatalog(db.sqlite),inventory=readLineageInventory(home);
+  const executorId=String(db.sqlite.prepare('SELECT executor_id FROM projects WHERE id=(SELECT project_id FROM conversations WHERE id=?)').get(cid)!.executor_id);
+  const scope={conversationId:cid,userId:LEGACY_USER_ID,executorId,codexHome:home};
+  const refs=nativeOwnership(db.sqlite,LEGACY_USER_ID,executorId,inventory).references;refs.set(old,new Set([cid]));
+  assert.ok(collectConversationLineage(db.sqlite,scope,[],inventory,refs).reasons.includes('lineage_rollout_missing'));
+  const family=collectNativeFamily(catalog,scope,live,[],inventory,refs);
+  assert.deepEqual(family.reasons,[]);assert.deepEqual(new Set(family.lineage.threads.map(t=>t.id)),new Set([live,child]));
+  const mapped=collectNativeFamily(catalog,scope,old,[`sessions/${old}.jsonl`],inventory,refs);
+  assert.deepEqual(mapped.reasons,[]);assert.deepEqual(mapped.lineage.threads[0].paths,[`sessions/${old}.jsonl`]);
+  const wrong=collectNativeFamily(catalog,scope,old,[`sessions/unrelated.jsonl`],inventory,refs);
+  assert.ok(wrong.reasons.includes('lineage_rollout_missing'));assert.deepEqual(wrong.lineage.threads[0].paths,[]);
+  refs.set(child,new Set([cid,other]));
+  assert.ok(collectNativeFamily(catalog,scope,live,[],inventory,refs).reasons.includes('shared_codex_thread'));
+  const ownership=nativeOwnership(db.sqlite,LEGACY_USER_ID,executorId,inventory);
+  assert.equal(enrollNativeRollouts(catalog,LEGACY_USER_ID,inventory,ownership),2);
+  const registered=db.sqlite.prepare("SELECT id,last_used_at,enrolled_at,time_basis,current_version FROM storage_items WHERE scope='native-rollout' ORDER BY id").all();
+  assert.equal(registered.length,2);
+  for(const row of registered){assert.equal(row.last_used_at,row.enrolled_at);assert.equal(row.time_basis,'migration-t0-unknown-access');assert.equal(row.current_version,null);}
+  enrollNativeRollouts(catalog,LEGACY_USER_ID,inventory,ownership);
+  assert.deepEqual(db.sqlite.prepare("SELECT id,last_used_at,enrolled_at,time_basis,current_version FROM storage_items WHERE scope='native-rollout' ORDER BY id").all(),registered);
+ }finally{db.close();fs.rmSync(root,{recursive:true,force:true});}
+});
 
 test('installed native schema cleanup trigger preserves another thread and exact pages across removal and restore',async()=>{
  const home=fs.mkdtempSync(path.join(os.tmpdir(),'pp-real-native-schema-')),db=new DatabaseSync(path.join(home,'thread_history_1.sqlite'));

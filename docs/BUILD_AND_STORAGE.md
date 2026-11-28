@@ -62,7 +62,7 @@ CODEX_WEB_VERIFY_BUILD=1 ./scripts/build-image.sh
 
 This runs the same Docker test stage before building the application. No tagged test image is loaded; the dedicated builder's test layers are removed at the end. Allow additional time, disk and memory. On a 4 GiB server, stop or schedule around application workloads while building; swap can prevent memory exhaustion but is **host capacity**, not image content. Do not remove a working swapfile to meet an application disk target. A larger separate build host is another option; transfer/pull the exact reviewed image and record its digest.
 
-`CODEX_CLI_VERSION` defaults to `0.171.0`; only a numeric version is accepted by the helper. `UV_VERSION` and the managed Python patch version are pinned in the Dockerfile. The Node base is a tag, so record its resolved digest, platform, source SHA and build arguments for every capacity comparison. A later OS package/base refresh may change byte totals; exact bit-for-bit reproduction additionally requires a fixed base digest and package repository snapshot.
+`CODEX_CLI_VERSION` defaults to `0.172.0`; only a numeric version is accepted by the helper. `UV_VERSION` and the managed Python patch version are pinned in the Dockerfile. The Node base is a tag, so record its resolved digest, platform, source SHA and build arguments for every capacity comparison. A later OS package/base refresh may change byte totals; exact bit-for-bit reproduction additionally requires a fixed base digest and package repository snapshot.
 
 ## Disk accounting
 

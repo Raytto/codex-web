@@ -206,3 +206,10 @@ Follow the [upgrade notes](UPGRADE_20261030.md) for the additive opportunity que
 Live steering now requires Codex with the same model and reasoning effort as the active turn. Antigravity additions stay queued; the composer explains image-file handling and the bounded cross-engine context handoff. Login and conversation menus scroll on short displays, chat text keeps the chosen size, and opportunity sidebar navigation stays in its section menu. This update has no new database migration, environment key, default dependency or Worker protocol. Follow [upgrade checks](UPGRADE_20261104.md); username/password login stays available.
 
 Current upgrade and verification checklist: [voice, execution ownership and build update](UPGRADE_20261114.md).
+
+## Current migration checks
+
+The minimum installation commands remain unchanged. Before an existing-site
+upgrade, follow [the November 28 checklist](UPGRADE_20261128.md) for additive
+continuation/callback/reply migrations, bounded transcription, recovery files and
+rollback. Optional integrations retain empty credentials and explicit setup.

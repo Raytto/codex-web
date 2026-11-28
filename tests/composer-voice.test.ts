@@ -84,3 +84,61 @@ test("draft voice links survive database reopening and clear without deleting or
   assert.deepEqual(db.getComposerDraftVoiceTranscriptionIds(conversation.id), []);
   assert.ok((db.sqlite.prepare("SELECT * FROM voice_transcriptions WHERE id=?").get(id) as VoiceTranscriptionRow | undefined));
 });
+
+for (const timing of ['recognizing', 'recognized', 'queue-first', 'failed'] as const) {
+  test(`draft recognition can hand off to the durable queue: ${timing}`, async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-handoff-'));
+    let release!: () => void, started!: () => void, calls = 0;
+    const gate = new Promise<void>(r => { release = r; });
+    const began = new Promise<void>(r => { started = r; });
+    t.mock.method(TranscriptionService.prototype, 'transcribe', async () => {
+      calls++; started(); await gate;
+      if (timing === 'failed' && calls === 1) throw new Error('controlled ASR failure');
+      return 'spoken handoff fixture';
+    });
+    const instance = createApp({ projectRoot: process.cwd(), dataRoot: path.join(root, 'data'), tenantRoot: path.join(root, 'tenants'),
+      username: 'pp', passwordHash: bcrypt.hashSync('handoff-test', 4), sessionSecret: 'handoff-test-secret-at-least-32-characters', queueAutoStart: false });
+    t.after(async () => { release(); instance.beginShutdown(); await instance.waitForBackgroundTasks(); instance.db.close(); fs.rmSync(root, { recursive: true, force: true }); });
+    const agent = request.agent(instance.app);
+    const login = await agent.post('/api/auth/login').send({ username: 'pp', password: 'handoff-test' }).expect(200);
+    const csrf = login.body.csrfToken, id = instance.db.createConversation(crypto.randomUUID(), 'handoff fixture').id;
+    const recordingId = crypto.randomUUID(), audio = Buffer.from('handoff audio fixture');
+    const transcribe = () => agent.post('/api/transcriptions').set('X-CSRF-Token', csrf)
+      .field('conversationId', id).field('clientRecordingId', recordingId)
+      .attach('audio', audio, { filename: 'fixture.webm', contentType: 'audio/webm' }).then(r => r);
+    const send = (bytes = audio) => agent.post(`/api/conversations/${id}/voice-messages`).set('X-CSRF-Token', csrf)
+      .field('clientRecordingId', recordingId).field('message', 'typed context')
+      .attach('audio', bytes, { filename: 'fixture.webm', contentType: 'audio/webm' });
+    let draft: ReturnType<typeof transcribe> | undefined;
+    if (timing !== 'queue-first') { draft = transcribe(); await began; }
+    if (timing === 'recognized') { release(); assert.equal((await draft!).status, 200); }
+    const accepted = await send().expect(202);
+    const pendingId = accepted.body.pendingPrompt.id;
+    if (timing === 'queue-first') { await began; draft = transcribe(); }
+    assert.equal((await send().expect(202)).body.pendingPrompt.id, pendingId);
+    await send(Buffer.from('different audio')).expect(409);
+    if (timing !== 'recognized') {
+      assert.equal(instance.db.getPendingPrompt(pendingId)?.voiceSubmission?.state, 'processing');
+      assert.equal(instance.db.listMessages(id).length, 0);
+    }
+    release(); await draft; await instance.waitForBackgroundTasks();
+    if (timing === 'failed') {
+      assert.equal(instance.db.getPendingPrompt(pendingId)?.voiceSubmission?.state, 'failed');
+      await agent.post(`/api/conversations/${id}/pending-prompts/${pendingId}/retry-voice`).set('X-CSRF-Token', csrf).expect(202);
+      await instance.waitForBackgroundTasks();
+    }
+    assert.equal(calls, timing === 'failed' ? 2 : 1, 'reuse in-flight/result, never duplicate recognition');
+    const pending = instance.db.getPendingPrompt(pendingId)!;
+    assert.equal(pending.voiceSubmission?.state, 'completed');
+    assert.equal(pending.content, 'typed context\nspoken handoff fixture');
+    const transcript = instance.db.getVoiceTranscriptionByClientRecordingId(LEGACY_USER_ID, recordingId)!;
+    assert.equal(transcript.pending_prompt_id, pendingId);
+    assert.equal((instance.db.sqlite.prepare('SELECT count(*) AS n FROM voice_transcriptions WHERE client_recording_id=?').get(recordingId) as { n: number }).n, 1);
+    assert.equal(fs.readdirSync(path.join(root, 'data', 'voice-recordings'), { recursive: true }).filter(name => fs.statSync(path.join(root, 'data', 'voice-recordings', String(name))).isFile()).length, 1, 'handoff removes the redundant draft audio');
+    assert.equal(instance.db.listPendingPrompts(id).length, 1);
+    instance.db.materializePendingPrompt(pendingId, crypto.randomUUID(), crypto.randomUUID());
+    await send().expect(202);
+    assert.equal(instance.db.listMessages(id).length, 1);
+    assert.equal(instance.db.listPendingPrompts(id).length, 0);
+  });
+}

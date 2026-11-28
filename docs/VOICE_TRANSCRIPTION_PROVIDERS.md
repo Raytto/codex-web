@@ -39,3 +39,37 @@ The OpenAI adapter sends bounded prose context as `prompt`, validated literal te
 Dynamic prose defaults to 2000 approximate tokens with the latest ten user/assistant messages. Weighted allocation keeps both the beginning and latest conclusion of long sources; an empty conversation may include its project title. Literal keywords are selected independently, capped at 200 terms, with account/project suppression respected. These controls do not grant a provider key or change any account's endpoint/model. Inspect actual provider/model diagnostics and test your own short recording after changing explicit settings.
 
 正文默认2000近似token、最近10条对话，长资料保留开头与结论；空会话可使用项目名。术语最多200项，去重、禁用词和关键词预算独立生效。已有环境覆盖继续优先；这不等于真实识别质量或付费接口验收。
+
+
+## Duration-aware waiting and request-level egress recovery
+
+The server measures decoded PCM duration, including the original duration before
+long-silence trimming. For each duration bucket (<30 s, 30–120 s, >=120 s), it uses
+recent seven-day completed submissions from the same provider/model (up to 200),
+plus bounded in-process measurements. With at least eight samples, the rate is
+the bucket's p95 elapsed/audio ratio, floored at 1.6; sparse buckets use 1.6.
+Persisted elapsed time includes queueing, preparation and retries and is conservative,
+not a claim about model inference speed. Failed requests are missing from successful
+history, so the fallback floor must not be removed based on a fast successful tail.
+
+Per-attempt budget is `max(TRANSCRIPTION_TIMEOUT_MS, (15 + duration_seconds * rate)
+* 1000 * 1.75)`, capped at 30 minutes. The default configured 120 seconds is now a
+minimum per attempt, not the total retry deadline. Total budget reserves the complete
+budget for every allowed attempt plus backoff. For sparse history, 10/78/261.0255 s
+recordings receive 120/244.650/757.122 s per attempt. This adds 75% redundancy to the
+estimated duration and fixed overhead. Both adapters use this policy; the old 90-second
+attempt cap is removed. Cancellation also interrupts backoff. Temporary signed audio
+remains valid for the bounded retry window and is deleted after recognition finishes.
+
+When `OPENAI_TRANSCRIPTION_PROXY=codex`, initial selection retains the shared primary
+then backup policy. A retryable real request failure (including 5xx or transport timeout)
+now pins subsequent attempts to the configured existing backup. A healthy unauthenticated
+probe alone cannot prove that a long authenticated upload will work. Explicit proxy URLs
+and explicit direct mode retain their configured route. Missing backup fails closed;
+no shared proxy configuration, other service routing or provider/model is changed.
+
+Diagnostics distinguish proxy selection, TLS connection, local upload flush, actual
+response headers, response completion and application completion. Upload flush is not
+proof of provider receipt. Connection establishment has a 30-second bound and upload
+inactivity a 60-second bound (progress resets it); model processing uses the duration budget. Only safe request IDs,
+error codes, status, byte counts and elapsed times are logged, never keys or transcripts.

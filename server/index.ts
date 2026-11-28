@@ -59,6 +59,8 @@ let stopping = false;
 let publicationRecovery: Promise<void> | undefined;
 const publicationRecoveryTimer = setInterval(() => {
   if (stopping || publicationRecovery) return;
+  // The journal is a persistence queue only; never re-run a failed model turn.
+  try { runner.recoverDurableCallbacks(); } catch { logger.warn("Durable progress recovery deferred"); }
   publicationRecovery = runner.recoverJobFinalizations({ committedOnly: true }).then(report => {
     if (report.published || report.errors.length) logger[report.errors.length ? "warn" : "info"](report, "Committed Job publication recovery");
   }).catch(error => logger.error({ error }, "Committed Job publication recovery failed"))

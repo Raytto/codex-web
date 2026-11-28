@@ -16,7 +16,7 @@ export function useClaudeAccounts(executorId: string, onComplete: () => void) {
   const completed = useRef(onComplete);
   completed.current = onComplete;
 
-  const changed = useCallback(() => window.dispatchEvent(new CustomEvent("pp-agent-models-changed", { detail: { executorId } })), [executorId]);
+  const changed = useCallback(() => window.dispatchEvent(new CustomEvent("codex-web-models-changed", { detail: { executorId } })), [executorId]);
   const refresh = useCallback(async () => {
     const current = generation.current;
     setRefreshing(true);

@@ -2,7 +2,7 @@ import { buildAskAgentDraft } from "../src/ask-agent-selection.js";
 import { stripTaskRecoveryPrompt } from "./task-recovery.js";
 
 const normalize = (text: string): string => text.replace(/\r\n?/g, "\n").trim();
-const tags = ["pp_agent_complete_workflow", "pp_agent_personal_context", "codex_web_wait_automation", "pp_agent_storage_context"];
+const tags = ["pp_agent_reply_status", "pp_agent_complete_workflow", "pp_agent_personal_context", "codex_web_wait_automation", "pp_agent_storage_context"];
 
 /** Comparison only. Never apply this to a user's stored/displayed message. Complete,
  * known wrappers are execution metadata; unknown or truncated blocks remain text. */

@@ -1,8 +1,9 @@
-import { reportBackgroundError } from './sqlite-contention.js';
+import { isSqliteBusy, reportBackgroundError, retrySqliteBusy, shortSqliteAttempt } from './sqlite-contention.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawn,type ChildProcessWithoutNullStreams} from 'node:child_process';
 import readline from 'node:readline';
+import {setTimeout as delay, setImmediate as yieldLoop} from 'node:timers/promises';
 import {StorageCatalog,type StorageItem} from './storage-catalog.js';
 import {storageRoot,type StorageRoots} from './storage-inventory.js';
 import {safeStorageMember} from './storage-file-lifecycle.js';
@@ -11,15 +12,17 @@ import {storageMetadataRows} from './storage-scan.js';
 
 /** Observation loss is a separate, explicit safety deadline, never fake use.
  * A recovered monitor closes each gap once. Scans/retries cannot extend it. */
-export function openStorageUsageGap(catalog:StorageCatalog,ids:string[]):void{
+export function openStorageUsageGap(catalog:StorageCatalog,ids:string[],startedAt=catalog.now()):void{
+ catalog.transaction(()=>{
  const prior=catalog.db.prepare("SELECT value_json FROM storage_scan_state WHERE name='access-gap'").get();
- const existing=prior?JSON.parse(String(prior.value_json)):{items:[],startedAt:catalog.now()};
+ const existing=prior?JSON.parse(String(prior.value_json)):{items:[],startedAt};
  const gap={...existing,items:[...new Set([...existing.items,...ids])]};
  // A newly observed loss/restart extends the real gap. Plain close retries
  // retain their fixed deadline, but a new loss must not reuse an old one.
  delete gap.closedAt;
  catalog.db.prepare("INSERT INTO storage_scan_state VALUES('access-gap',?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(JSON.stringify(gap),catalog.now());
  catalog.issue('access-monitor','queue',null,'storage_usage_observation_gap');
+ },'storage_usage_gap_open');
 }
 export function closeStorageUsageGap(catalog:StorageCatalog):void{
  if(!catalog.db.prepare("SELECT 1 FROM storage_scan_state WHERE name='access-gap'").get())return;
@@ -78,33 +81,90 @@ export function reconcileStorageUsageMarker(catalog:StorageCatalog,root:string,i
 }
 export class StorageAccessMonitor{
   private child?:ChildProcessWithoutNullStreams;private timer?:ReturnType<typeof setInterval>;
-  private stopping=false;
+  private stopping=false;private failed=false;private started=false;
+  private pending:Promise<void>=Promise.resolve();private pendingBytes=0;private refreshing=false;
   constructor(readonly catalog:StorageCatalog,readonly roots:StorageRoots,readonly markerRoot:string,readonly helper:string,readonly onFailure?:()=>void){}
   start():void{
-    if(this.child)throw new Error('storage_access_monitor_running');
+    if(this.started)throw new Error('storage_access_monitor_running');this.started=true;
     fs.mkdirSync(this.markerRoot,{recursive:true,mode:0o700});
-    const prior=this.catalog.db.prepare("SELECT value_json FROM storage_scan_state WHERE name='access-monitor'").get();
-    if(prior)openStorageUsageGap(this.catalog,JSON.parse(String(prior.value_json)).items??[]);
+    const startedAt=this.catalog.now();
+    this.enqueue('start',()=>{
+      const prior=this.catalog.db.prepare("SELECT value_json FROM storage_scan_state WHERE name='access-monitor'").get();
+      if(prior)openStorageUsageGap(this.catalog,JSON.parse(String(prior.value_json)).items??[],startedAt);
+      // Spawn only after the idempotent database setup succeeds. A later
+      // refresh retry must never create another helper or reopen this gap.
+      if(!this.stopping)this.attach();
+    });
+  }
+  private attach():void{
     const child=spawn('python3',['-u',this.helper,this.markerRoot],{env:{...process.env,PPAGENT_STORAGE_MAINTENANCE:'1'},stdio:['pipe','pipe','pipe']});this.child=child;
     const lines=readline.createInterface({input:child.stdout});
     lines.on('line',line=>{try{
-      const event=JSON.parse(line);
-      if(event.event==='used')recordStorageUsage(this.catalog,event);
-      else if(event.event==='ready'){
-        closeStorageUsageGap(this.catalog);this.status({ready:true,watched:event.watched,items:event.items});
-        this.catalog.resolveIssue('access-monitor','process');
-      }
-      else if(event.event==='overflow'){
-       const previous=this.catalog.db.prepare("SELECT value_json FROM storage_scan_state WHERE name='access-monitor'").get();
-       openStorageUsageGap(this.catalog,previous?JSON.parse(String(previous.value_json)).items??[]:[]);this.status({ready:false});
-      }else this.catalog.issue('access-monitor',event.itemId??'queue',null,'storage_access_watch_failed');
+      const event=JSON.parse(line),receivedAt=this.catalog.now();
+      this.enqueue(['used','ready','overflow'].includes(event.event)?event.event:'watch_error',()=>{
+        if(event.event==='used')recordStorageUsage(this.catalog,event);
+        else if(event.event==='ready'){
+          if(this.stopping || child.exitCode!==null || child.signalCode!==null)return;
+          closeStorageUsageGap(this.catalog);
+          this.catalog.transaction(()=>{
+            this.status({ready:true,watched:event.watched,items:event.items});
+            this.catalog.resolveIssue('access-monitor','process');
+          },'storage_monitor_ready');
+        }else if(event.event==='overflow'){
+          const previous=this.catalog.db.prepare("SELECT value_json FROM storage_scan_state WHERE name='access-monitor'").get();
+          openStorageUsageGap(this.catalog,previous?JSON.parse(String(previous.value_json)).items??[]:[],receivedAt);this.status({ready:false});
+        }else this.catalog.issue('access-monitor',event.itemId??'queue',null,'storage_access_watch_failed');
+      },Buffer.byteLength(line));
     }catch(error){this.fail(error);}});
     child.stderr.resume(); // Child diagnostics must never dump process environment.
-    child.on('exit',()=>{try{this.status({ready:false});this.catalog.issue('access-monitor','process',null,'storage_access_monitor_stopped');}catch(error){reportBackgroundError('storage_monitor_exit',error);}if(this.timer)clearInterval(this.timer);if(!this.stopping)this.onFailure?.();});
-    child.on('error',()=>this.onFailure?.());
-    this.refresh();this.timer=setInterval(()=>{try{this.refresh();}catch(error){this.fail(error);}},60_000);
+    child.on('exit',()=>{
+      this.enqueue('exit',()=>this.catalog.transaction(()=>{this.status({ready:false});this.catalog.issue('access-monitor','process',null,'storage_access_monitor_stopped');},'storage_monitor_exit'));
+      if(this.timer)clearInterval(this.timer);if(!this.stopping)this.onFailure?.();
+    });
+    child.on('error',error=>this.fail(error));child.stdin.on('error',error=>{if(!this.stopping)this.fail(error);});
+    this.queueRefresh();this.timer=setInterval(()=>this.queueRefresh(),60_000);
+  }
+  /** Keep every usage event in order, including different readers of one item.
+   * Markers are already fsynced by the helper. While SQLite is busy the helper
+   * keeps observing/allowing reads; no synthetic observation gap is created.
+   * Heartbeats cannot overtake usage or a real overflow reconciliation. */
+  private enqueue(operation:string,run:()=>void|Promise<void>,bytes=1,steps=false):void{
+    if(this.failed)return;
+    if(this.pendingBytes+bytes>8*1024*1024){this.fail(new Error('storage_monitor_pending_budget'));return;}
+    this.pendingBytes+=bytes;
+    this.pending=this.pending.then(async()=>{
+      if(this.failed)return;
+      if(steps)await run();
+      else await this.writeStep(operation,run as ()=>void);
+    }).catch(error=>this.fail(error)).finally(()=>{this.pendingBytes-=bytes;});
+  }
+  private queueRefresh():void{
+    if(this.stopping || this.failed || this.refreshing)return;
+    this.refreshing=true;
+    this.enqueue('refresh',async()=>{await this.refreshIncrementally();this.refreshing=false;},1,true);
+  }
+  /** A busy writer is backpressure, not loss of fanotify coverage. Keep the
+   * ordered, bounded queue and the live helper; restarting cannot release
+   * somebody else's writer. Budget expiry stays visible and ready/heartbeat
+   * cannot overtake unapplied usage. Non-BUSY errors and capacity still fail
+   * closed. Each retry is one resumable DB step, never a whole filesystem scan. */
+  private async writeStep<T>(operation:string,run:()=>T):Promise<T>{
+    const started=Date.now();let windows=0;
+    for(;;){
+      try{
+        const result=await retrySqliteBusy(()=>shortSqliteAttempt(this.catalog.db,run),{label:`storage_monitor_${operation}`,maxMs:45_000,attempts:96});
+        if(windows)console.warn(JSON.stringify({event:'storage_monitor_writer_recovered',operation,waitMs:Date.now()-started,windows,pendingBytes:this.pendingBytes}));
+        return result;
+      }catch(error){
+        if(!isSqliteBusy(error)||this.stopping||this.failed)throw error;
+        windows++;
+        console.error(JSON.stringify({event:'storage_monitor_writer_blocked',operation,waitMs:Date.now()-started,windows,pendingBytes:this.pendingBytes,code:'SQLITE_BUSY'}));
+        await delay(1000);
+      }
+    }
   }
   private fail(error:unknown):void{
+    if(this.failed)return;this.failed=true;
     reportBackgroundError('storage_access_monitor',error);
     if(this.timer)clearInterval(this.timer);
     // Markers are durable before fanotify allows the read. Fail closed and
@@ -120,7 +180,13 @@ export class StorageAccessMonitor{
   refresh():void{
     const files:Array<{id:string;userId:string;path:string}>=[];
     for(const item of storageMetadataRows(this.catalog.db,"SELECT rowid AS _storage_rowid,* FROM storage_items WHERE kind NOT IN ('events') AND scope!='backup-material'") as unknown as IterableIterator<StorageItem>){
-      try{const locator=JSON.parse(item.locator_json);if(locator.root==='native-snapshots')continue;
+      files.push(...this.refreshItem(item));
+    }
+    this.sendWatch(files);
+  }
+  private refreshItem(item:StorageItem):Array<{id:string;userId:string;path:string}>{
+    const files:Array<{id:string;userId:string;path:string}>=[];
+      try{const locator=JSON.parse(item.locator_json);if(locator.root==='native-snapshots')return files;
         const file=safeStorageMember(storageRoot(this.catalog,this.roots,item.user_id,locator.root),locator.path);
         if(fs.existsSync(file) && fs.lstatSync(file).isFile())files.push({id:item.id,userId:item.user_id,path:file});
         // WAL writes are usage of the same native unit, never separate files
@@ -128,11 +194,33 @@ export class StorageAccessMonitor{
         if(locator.root.startsWith('agy:') && locator.path.endsWith('.db') && fs.existsSync(file+'-wal') && fs.lstatSync(file+'-wal').isFile())
           files.push({id:item.id,userId:item.user_id,path:file+'-wal'});
         reconcileStorageUsageMarker(this.catalog,this.markerRoot,item);
-      }catch(e){this.catalog.issue('access-monitor',item.id,item.user_id,e instanceof Error?e.message:'storage_watch_failed');}
-    }
+      }catch(e){if(isSqliteBusy(e))throw e;this.catalog.issue('access-monitor',item.id,item.user_id,e instanceof Error?e.message:'storage_watch_failed');}
+    return files;
+  }
+  private sendWatch(files:Array<{id:string;userId:string;path:string}>):void{
     const jobs=Object.fromEntries(this.catalog.db.prepare('SELECT j.id,c.user_id FROM jobs j JOIN conversations c ON c.id=j.conversation_id').all().map(r=>[r.id,r.user_id]));
     this.child?.stdin.write(JSON.stringify({files,jobs})+'\n');
   }
+  private async refreshIncrementally():Promise<void>{
+    const files:Array<{id:string;userId:string;path:string}>=[];
+    const end=Number(await this.writeStep('refresh_cursor',()=>this.catalog.db.prepare('SELECT COALESCE(MAX(rowid),0) n FROM storage_items').get()!.n));
+    let after=0;
+    while(after<end){
+      const page=await this.writeStep('refresh_page',()=>this.catalog.db.prepare("SELECT rowid AS cursor,* FROM storage_items WHERE rowid>? AND rowid<=? AND kind!='events' AND scope!='backup-material' ORDER BY rowid LIMIT 128").all(after,end)) as unknown as Array<StorageItem&{cursor:number}>;
+      if(!page.length)break;
+      for(const item of page)files.push(...await this.writeStep('refresh_item',()=>this.refreshItem(item)));
+      after=page.at(-1)!.cursor;
+      // Drain helper notifications between pages, including separate readers
+      // of the same item. Do not close a read iterator across SQLite writes.
+      await yieldLoop();
+    }
+    await this.writeStep('refresh_watch',()=>this.sendWatch(files));
+  }
   async stop():Promise<void>{this.stopping=true;if(this.timer)clearInterval(this.timer);const child=this.child;
-    if(!child || child.exitCode!==null)return;await new Promise<void>(resolve=>{child.once('close',()=>resolve());child.stdin.end();});}
+    if(child && child.exitCode===null && child.signalCode===null)await new Promise<void>(resolve=>{child.once('close',()=>resolve());child.stdin.end();});
+    // Exit adds its final status behind already received usage. Do not close
+    // SQLite while a retry still owns it. Fatal/budget failure skips queued
+    // writes and preserves fsynced markers for the genuine restart gap.
+    await this.pending;
+  }
 }

@@ -1,5 +1,7 @@
 import { personalMemoryConfigured } from "./personal-memory.js";
 import { availableHostMemory, memoryDispatchBlock, TASK_MEMORY_POLL_MS, MEMORY_WAIT_MESSAGE, MEMORY_GUARD_MESSAGE } from "./task-memory.js";
+import { workflowReceipt } from "./workflow-receipt.js";
+import { WorkflowContinuations } from "./workflow-continuation.js";
 import { ConversationChoiceReplies } from './conversation-choices.js';
 import { isVoicePending, publicVoicePending, realtimeVoicePriority } from './voice-presentation.js';
 import { guardedCallback, isSqliteBusy, startupSqliteRetry } from './sqlite-contention.js';
@@ -275,7 +277,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     const seq = db.appendEvent(jobId, eventType, payload);
     // Mirror actual queue/Job transitions; models do not author lifecycle facts.
     const dotTask=db.sqlite.prepare('SELECT user_id,id FROM dot_tasks WHERE conversation_id=(SELECT conversation_id FROM jobs WHERE id=?)').get(jobId) as {user_id:string;id:string}|undefined;
-    if (dotTask) dotStore.reconcile(dotTask.user_id);
+    if (dotTask && eventType !== "progress") dotStore.reconcile(dotTask.user_id);
 
     const livePayload = {
       ...(payload && typeof payload === "object" ? payload : { payload }),
@@ -433,11 +435,19 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     }
     return { conversation, state: "error" };
   }
-  const transcription = new TranscriptionService(config);
+  const transcription = new TranscriptionService(config, undefined, undefined, undefined, undefined, () => {
+    const identity = transcriptionIdentity(config);
+    return db.sqlite.prepare(`SELECT t.usage_seconds AS audioSeconds,
+      (julianday(v.updated_at)-julianday(v.created_at))*86400000 AS elapsedMs
+      FROM voice_submissions v JOIN voice_transcriptions t ON t.id=v.id
+      WHERE v.state='completed' AND t.provider=? AND t.model=? AND t.usage_seconds>0
+        AND v.created_at>=? ORDER BY v.created_at DESC LIMIT 200`)
+      .all(identity.provider, identity.model, new Date(Date.now()-7*86400000).toISOString()) as {audioSeconds:number;elapsedMs:number}[];
+  });
   const voiceSubmissions = initialize("voice_submission_startup", () => new VoiceSubmissionService(config, db, transcription, (id) => {
     const conversation = db.getConversation(id);
     if (conversation && !conversation.deleted_at) publishConversationChanged(conversation);
-  }, () => { if (config.queueAutoStart) scheduleQueuePump(); }, deliverPendingPrompt));
+  }, () => { if (config.queueAutoStart) scheduleQueuePump(); }, deliverPendingPrompt, (userId, recordingId) => voiceTranscriptionInFlight.get(`${userId}:${recordingId}`)));
   const opportunityVoice = initialize("opportunity_voice_startup", () => new OpportunityVoiceService(config, db, transcription));
   const voiceTranscriptionInFlight = new Map<string, Promise<{ text: string; transcriptionId: string }>>();
   const conversationTitles = new ConversationTitleService((userId, executorId, prompt, timeoutMs, engineId) => runner.generateConversationTitle(userId, executorId, prompt, timeoutMs, engineId));
@@ -839,7 +849,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     const remoteTurnId = conversation.codex_thread_id ? db.getLatestRemoteTurnId(conversation.id) : null;
     const remoteActivities = conversation.codex_thread_id ? db.listRemoteThreadActivities(conversation.id, 50, remoteTurnId) : [];
     return {
-      workflow: workflow ? {...workflow, recovery: db.workflows.recoveryStatus(workflow.id), waitingFor: db.workflows.waitingFor(conversation.id)} : null,
+      workflow: workflow ? {...workflow, recovery: db.workflows.recoveryStatus(workflow.id), waitingFor: db.workflows.waitingFor(conversation.id), waitDetails: workflowWaitDetails(conversation.id)} : null,
       workflowCapacity: config.maxActiveWorkflows,
       conversationStatus: conversation.status,
       externalStatus: conversation.external_status,
@@ -875,6 +885,10 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     if (wakeSchedulerBusy || shuttingDown) return;
     wakeSchedulerBusy = true;
     try {
+      if (!codexUpdateMaintenanceActive()) {
+        db.workflows.admitExternal();
+        await new WorkflowContinuations(db.sqlite).dispatch();
+      }
       // A local deployment supervisor can close the same ledger while Web is idle.
       // Reconcile database events, not model polling or an expiring business lease.
       if (config.maxActiveWorkflows > 0) {
@@ -1353,6 +1367,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     queuePumpBusy = true;
     try {
       db.workflows.reconcileUnstarted();
+      db.workflows.admitExternal();
       for (;;) {
         if (shuttingDown) break;
         if (codexUpdateMaintenanceActive()) {
@@ -1860,7 +1875,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
         }
         workflow=db.workflows.requestClose(job.id,Number(req.body?.revision),req.body?.evidence);
       } else if(action!=="status")throw new Error("action 必须是 status、phase、block 或 complete");
-      return res.json({workflow,capacity:config.maxActiveWorkflows,completionSchema:{revision:"先 status 获取当前 revision",evidence:{kind:"design | artifact | deployment",summary:"目标与实际结果",functionalVerified:true,cleanupVerified:true,backgroundWorkFinished:true,checks:[{name:"实际验证项目",passed:true}],releases:"deployment 必填 [{instance: 注册实例名, requestId: 发布编号, sha: 完整SHA}]；必须已有 accepted/cleaned 回执"}},releaseRule:"complete 只申请完成；关联执行退出且无等待/排队指令后，服务端才释放名额"});
+      return res.json(workflowReceipt(workflow, action, config.maxActiveWorkflows));
     }catch(error){return res.status(409).json({error:error instanceof Error?error.message:"工作流操作失败"});}
   });
 
@@ -1975,6 +1990,8 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       const baseUrl = config.publicBaseUrl.replace(/\/$/, "") || `http://127.0.0.1:${config.port}${config.basePath}`;
       return res.status(201).json({
         wakePlan: publicWakePlan(plan),
+        sourceWorkflowId: db.workflows.forEntity("job",job.id)?.id,
+        sourceConversationId: job.conversation_id,
         targetConversation: targetConversation ? { id: targetConversation.id, title: targetConversation.title, projectId: targetConversation.project_id } : undefined,
         signal: eventToken ? { url: `${baseUrl}/api/automation/wake-plans/${encodeURIComponent(plan.id)}/events`, token: eventToken } : undefined,
       });
@@ -2616,6 +2633,16 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     const context = claudeAccountContext(req, res); if (!context) return;
     try { const result = await runner.claudeAccounts(context.userId, { action: "list" }, context.executorId); return res.json(result.state); }
     catch (error) { return res.status(400).json({ error: error instanceof Error ? error.message : "Claude Code 账号读取失败。" }); }
+  });
+  api.get("/claude-accounts/usage", async (req, res) => {
+    const context = claudeAccountContext(req, res); if (!context) return;
+    if ((req.query.refresh !== undefined && req.query.refresh !== "1") || (req.query.executorId !== undefined && typeof req.query.executorId !== "string")) return res.status(400).json({ error: "Claude Code 用量查询参数无效。" });
+    if (context.executorId !== HOST_EXECUTOR_ID) return res.status(409).json({ error: "此节点尚不支持 Claude Code 用量，不会借用服务器账号。" });
+    try {
+      const result = await runner.claudeAccounts(context.userId, { action: "usage", refresh: req.query.refresh === "1" }, context.executorId);
+      if (!result.usage) return res.status(503).json({ error: "当前节点尚未提供 Claude Code 用量。" });
+      return res.json(result.usage);
+    } catch { return res.status(503).json({ error: "Claude Code 用量暂不可用，请稍后刷新。" }); }
   });
   api.post("/claude-accounts/logins", claudeAccountLoginLimiter, async (req, res) => {
     const context = claudeAccountContext(req, res); if (!context) return;
@@ -3325,6 +3352,19 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     return res.json({ rolloutBytes });
   });
 
+  function workflowWaitDetails(conversationId:string) {
+    const owner=db.workflows.waitingOwner(conversationId);
+    if(!owner)return null;
+    const continuation=new WorkflowContinuations(db.sqlite).info(owner.id);
+    return {id:owner.id,title:owner.title,phase:owner.phase,reason:owner.reason,updatedAt:owner.updated_at,
+      external:Boolean(owner.source_key),continuation:continuation??null};
+  }
+  api.post("/workflows/:id/retry-continuation", (req,res) => {
+    try {
+      new WorkflowContinuations(db.sqlite).retry(String(req.params.id),(res.locals.session as SessionRow).user_id);
+      return res.json({ok:true});
+    } catch { return res.status(409).json({error:'无法重试；请在原会话核验接续状态'}); }
+  });
   api.get("/workflows", (req,res) => {
     const session=res.locals.session as SessionRow;
     return res.json({capacity:config.maxActiveWorkflows,workflows:db.workflows.list(session.user_id).map(w=>({...w,recovery:db.workflows.recoveryStatus(w.id)}))});
@@ -3998,6 +4038,17 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       }
       const receipt = db.getVoiceTranscriptionReceipt(session.user_id, clientRecordingId);
       if (receipt && (receipt.audio_bytes !== audioBytes || receipt.audio_sha256 !== audioSha256)) return res.status(409).json({ error: "同一录音 ID 对应了不同音频内容。" });
+      const queuedVoice = voiceSubmissions.get(session.user_id, clientRecordingId);
+      if (queuedVoice) {
+        const queuedAudio = JSON.parse(queuedVoice.audio_json) as PersistedVoiceRecording;
+        if (queuedAudio.bytes !== audioBytes || queuedAudio.sha256 !== audioSha256) return res.status(409).json({ error: "同一录音 ID 对应了不同音频内容。" });
+        // Send can reach the server just before the original upload handler.
+        // Let the durable queue own that race instead of starting a second ASR.
+        await voiceSubmissions.pump();
+        const completed = db.getVoiceTranscriptionByClientRecordingId(session.user_id, clientRecordingId);
+        if (completed) return res.json({ text: completed.raw_text, transcriptionId: completed.id });
+        return res.status(409).json({ error: "录音已交给待发送队列，请在队列中查看或重试。" });
+      }
       if (receipt?.state === "processing") {
         const pending = voiceTranscriptionInFlight.get(`${session.user_id}:${clientRecordingId}`);
         if (pending) return res.json(await pending);

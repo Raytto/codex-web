@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
+import https from "node:https";
+import net, { type AddressInfo, type Socket } from "node:net";
+import http from "node:http";
+import type { IncomingMessage } from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { loadConfig } from "../server/config.js";
@@ -90,4 +94,59 @@ test("ten minutes survives real PCM conversion below provider size cap without t
   const name=crypto.randomUUID()+".wav", original=wav(600);fs.writeFileSync(path.join(service.audioRoot,name),original);
   assert.equal(await service.transcribe(name),"tail present");assert.ok(bytes>=19_200_000&&bytes<OPENAI_TRANSCRIPTION_MAX_BYTES);
   assert.deepEqual(fs.readFileSync(path.join(service.audioRoot,name)),original);
+});
+
+test("long audio survives a slow 500 followed by a response beyond the old 90/120 second caps", async t => {
+ const f=setup(t); const seen:number[]=[]; const timeout=AbortSignal.timeout.bind(AbortSignal);
+ t.mock.method(AbortSignal,"timeout",(ms:number)=>{seen.push(ms);return timeout(Math.max(1,ms/1000));});
+ let calls=0;
+ const result=await transcribeOpenAI({...f,prompt:"",keywords:[],options:{},timing:()=>{},retryDelays:[0],
+ budget:{attemptMs:200000,totalMs:400000,audioSeconds:261,samples:0,rate:1.6,redundancy:1.75},
+ fetch:(async(_u,init)=>{const n=++calls;await new Promise<void>((resolve,reject)=>{const timer=setTimeout(resolve,n===1?80:110);init!.signal!.addEventListener("abort",()=>{clearTimeout(timer);reject(new Error("timeout"));},{once:true});});return n===1?Response.json({},{status:500}):Response.json({text:"complete"});}) as typeof fetch});
+ assert.equal(result,"complete");assert.equal(calls,2);assert.deepEqual(seen,[200000,200000]);
+});
+
+test("real request failure switches only codex traffic to the existing backup, never direct", async t => {
+ const f=setup(t), routes:string[]=[];
+ const result=await transcribeOpenAI({...f,config:{...f.config,openaiTranscriptionProxy:"codex"},prompt:"",keywords:[],options:{},timing:()=>{},retryDelays:[0,0],
+ transport:async(_url,_init,proxy)=>{routes.push(proxy);return routes.length===1?Response.json({},{status:500}):Response.json({text:"recovered"});}});
+ assert.equal(result,"recovered");assert.deepEqual(routes,["codex","codex-backup"]);
+ routes.length=0;
+ await assert.rejects(()=>transcribeOpenAI({...f,config:{...f.config,openaiTranscriptionProxy:"codex"},prompt:"",keywords:[],options:{},timing:()=>{},retryDelays:[0,0],
+ transport:async(_url,_init,proxy)=>{routes.push(proxy);throw new Error("unreachable");}}),/无法连接/);
+ assert.deepEqual(routes,["codex","codex-backup","codex-backup"]);
+});
+
+for (const proxyMode of [false,true]) test(`native HTTPS ${proxyMode ? "CONNECT" : "direct"} upload timeout is disarmed after finish while a slow model is still processing`, async t => {
+ const fixture=JSON.parse(fs.readFileSync(new URL("./fixtures/egress-test-tls.json",import.meta.url),"utf8"));
+ const sockets=new Set<Socket>();
+ const origin=https.createServer(fixture,(req,res)=>{req.resume();req.once("end",()=>setTimeout(()=>{res.setHeader("connection","close");res.end(JSON.stringify({text:"slow complete"}));},100));});
+ origin.on("connection",socket=>{sockets.add(socket);socket.once("close",()=>sockets.delete(socket));});
+ await new Promise<void>(resolve=>origin.listen(0,"127.0.0.1",resolve));
+ t.after(async()=>{for(const s of sockets)s.destroy();await new Promise<void>(resolve=>origin.close(()=>resolve()));});
+ let proxy="direct";
+ if(proxyMode){
+  const tunnel=http.createServer();tunnel.on("connect",(_req,downstream,head)=>{
+   const upstream=net.connect((origin.address() as AddressInfo).port,"127.0.0.1",()=>{downstream.write("HTTP/1.1 200 Connection established\r\n\r\n");if(head.length)upstream.write(head);downstream.pipe(upstream).pipe(downstream);});
+   sockets.add(downstream);sockets.add(upstream);downstream.on("error",()=>upstream.destroy());upstream.on("error",()=>downstream.destroy());
+  });
+  await new Promise<void>(resolve=>tunnel.listen(0,"127.0.0.1",resolve));
+  t.after(()=>new Promise<void>(resolve=>tunnel.close(()=>resolve())));
+  proxy=`http://127.0.0.1:${(tunnel.address() as AddressInfo).port}`;
+ }
+ let client:ReturnType<typeof https.request>|undefined;
+ const realRequest=https.request;
+ t.mock.method(https,"request",(url:string,options:https.RequestOptions,callback:(res:IncomingMessage)=>void)=>{
+  assert.equal(new URL(url).hostname,"127.0.0.1");
+  const req=realRequest(url,{...options,ca:fixture.cert,checkServerIdentity:()=>undefined},callback);
+  client=req;
+  const setTimeout=req.setTimeout.bind(req);
+  t.mock.method(req,"setTimeout",(ms:number,callback?:()=>void)=>setTimeout(ms===60000?25:ms,callback));
+  return req;
+ });
+ const stages:string[]=[];
+ const response=await openaiTranscriptionFetch(`https://127.0.0.1:${(origin.address() as AddressInfo).port}/transcribe`,
+  {method:"POST",body:"audio-fixture",signal:AbortSignal.timeout(2000)},proxy,stage=>{stages.push(stage);if(stage==="upload_flushed")assert.equal(client?.socket?.timeout,0);});
+ assert.equal((await response.json()).text,"slow complete");
+ assert.ok(stages.indexOf("upload_flushed")<stages.indexOf("response_headers"));
 });

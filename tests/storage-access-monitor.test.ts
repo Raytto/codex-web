@@ -71,6 +71,85 @@ test('replayed durable usage markers remain read-only under another real SQLite 
 import {STORAGE_DAY} from '../server/storage-lifecycle-policy.js';
 import {reconcileStorageObjectLease,storageProcessIdentity} from '../server/storage-host.js';
 
+test('observer retries real SQLite contention in order without losing readers or creating a false gap',async()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'storage-monitor-busy-')),file=path.join(root,'db.sqlite'),helper=path.join(root,'helper.py');
+ const db=new DatabaseSync(file);db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=1');migrateStorageLifecycle(db);
+ db.exec('CREATE TABLE users(id TEXT); CREATE TABLE jobs(id TEXT,conversation_id TEXT); CREATE TABLE conversations(id TEXT,user_id TEXT)');
+ const user=crypto.randomUUID();db.prepare('INSERT INTO users VALUES(?)').run(user);
+ const catalog=new StorageCatalog(db),item=catalog.enroll({userId:user,scope:'test',sourceKey:'file',kind:'file',name:'file',locator:{root:'native',path:'file'},trustedUsedAt:Date.now()-60*STORAGE_DAY});fs.writeFileSync(path.join(root,'file'),'fixture');
+ const events=path.join(root,'events.json');fs.writeFileSync(helper,`import sys,json,os\nfor line in sys.stdin:\n c=json.loads(line)\n if os.path.exists(${JSON.stringify(events)}):\n  for e in json.load(open(${JSON.stringify(events)})): print(json.dumps(e),flush=True)\n print(json.dumps(dict(event='ready',watched=len(c['files']),items=[f['id'] for f in c['files']])),flush=True)\n`);
+ const peer=new DatabaseSync(file);let failures=0;
+ const monitor=new StorageAccessMonitor(catalog,{dataRoot:root,tenantRoot:root,hostRootCodexHome:root,hostUserId:user},path.join(root,'markers'),helper,()=>failures++);
+ const until=async(check:()=>boolean)=>{const end=Date.now()+5000;while(!check()){if(Date.now()>end)throw Error('observer_test_timeout');await delay(20);}};
+ try{
+  monitor.start();await until(()=>Boolean(db.prepare("SELECT 1 FROM storage_scan_state WHERE name='access-monitor'").get()));
+  const first=Date.now()-100,last=Date.now(),identities=[crypto.randomUUID()+':12:34',crypto.randomUUID()+':56:78'];
+  const values=identities.map((processIdentity,n)=>({event:'used',itemId:item.id,userId:user,at:n?last:first,evidence:'tool-read',processIdentity,jobId:null}));
+  fs.writeFileSync(events,JSON.stringify(values));
+  const before=db.prepare("SELECT updated_at FROM storage_scan_state WHERE name='access-monitor'").get()!.updated_at;
+  peer.exec('BEGIN IMMEDIATE');monitor.refresh();await delay(700);
+  assert.equal(failures,0,'transient contention must not kill the helper');
+  assert.equal(catalog.item(user,item.id).last_used_at,item.last_used_at);
+  assert.equal(db.prepare("SELECT updated_at FROM storage_scan_state WHERE name='access-monitor'").get()!.updated_at,before,'ready cannot overtake queued usage');
+  peer.exec('COMMIT');await until(()=>catalog.item(user,item.id).last_used_at===last);
+  await until(()=>db.prepare('SELECT count(*) n FROM storage_leases WHERE item_id=?').get(item.id)!.n===2);
+  assert.equal(failures,0);assert.equal(catalog.item(user,item.id).usage_not_before,0);
+  assert.equal(db.prepare("SELECT 1 FROM storage_scan_state WHERE name='access-gap'").get(),undefined);
+  assert.equal(Number(db.prepare('PRAGMA busy_timeout').get()!.timeout),1,'short attempts restore the original setting');
+ }finally{if(peer.isTransaction)peer.exec('ROLLBACK');await monitor.stop();peer.close();db.close();fs.rmSync(root,{recursive:true,force:true});}
+});
+
+for(const heldMs of [500,47_000])test(`startup contention ${heldMs}ms keeps the real gap start and never announces ready before reconciliation`,{timeout:70_000},async()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'storage-monitor-start-busy-')),file=path.join(root,'db.sqlite'),helper=path.join(root,'helper.py');
+ fs.writeFileSync(helper,"import sys,json\nfor line in sys.stdin:\n print(json.dumps(dict(event='ready',watched=0,items=[])),flush=True)\n");
+ const db=new DatabaseSync(file);db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=1');migrateStorageLifecycle(db);db.exec('CREATE TABLE jobs(id TEXT,conversation_id TEXT); CREATE TABLE conversations(id TEXT,user_id TEXT)');
+ const catalog=new StorageCatalog(db),item=catalog.enroll({userId:'owner',scope:'test',sourceKey:'event',kind:'events',name:'event',locator:{root:'events',path:'event'},trustedUsedAt:Date.now()-60*STORAGE_DAY});
+ db.prepare("INSERT INTO storage_scan_state VALUES('access-monitor',?,?)").run(JSON.stringify({ready:false,items:[item.id]}),Date.now());
+ const peer=new DatabaseSync(file);let failures=0;const start=Date.now();
+ const monitor=new StorageAccessMonitor(catalog,{dataRoot:root,tenantRoot:root,hostRootCodexHome:root,hostUserId:crypto.randomUUID()},path.join(root,'markers'),helper,()=>failures++);
+ try{
+  peer.exec('BEGIN IMMEDIATE');monitor.start();await delay(heldMs);assert.equal(failures,0);
+  assert.equal(JSON.parse(String(db.prepare("SELECT value_json FROM storage_scan_state WHERE name='access-monitor'").get()!.value_json)).ready,false);
+  peer.exec('COMMIT');const end=Date.now()+5000;
+  while(!JSON.parse(String(db.prepare("SELECT value_json FROM storage_scan_state WHERE name='access-monitor'").get()!.value_json)).ready){if(Date.now()>end)throw Error('startup_retry_timeout');await delay(20);}
+  const gap=JSON.parse(String(db.prepare("SELECT details_json FROM storage_audit WHERE item_id=? AND action='usage_observation_gap'").get(item.id)!.details_json));
+  assert.ok(gap.from>=start&&gap.from<start+100,'gap begins at actual start, not after writer release');
+  assert.ok(gap.to>start+400);assert.equal(catalog.item('owner',item.id).last_used_at,item.last_used_at);assert.equal(failures,0);
+ }finally{if(peer.isTransaction)peer.exec('ROLLBACK');await monitor.stop();peer.close();db.close();fs.rmSync(root,{recursive:true,force:true});}
+});
+
+for(const heldMs of [11_000,47_000])test(`real observer retains kernel access events through a ${heldMs}ms writer`,{timeout:70_000},async t=>{
+ const capability=/^CapEff:\s*([0-9a-f]+)/m.exec(fs.readFileSync('/proc/self/status','utf8'))?.[1];
+ if(!capability || !(BigInt('0x'+capability)&(1n<<21n))){t.skip('Real observer contention requires host CAP_SYS_ADMIN');return;}
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'storage-observer-live-busy-')),file=path.join(root,'db.sqlite'),source=path.join(root,'original');fs.writeFileSync(source,'isolated acceptance fixture');
+ const db=new DatabaseSync(file);db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=10000');migrateStorageLifecycle(db);
+ db.exec('CREATE TABLE users(id TEXT); CREATE TABLE jobs(id TEXT,conversation_id TEXT); CREATE TABLE conversations(id TEXT,user_id TEXT)');
+ const user=crypto.randomUUID(),cid=crypto.randomUUID(),job=crypto.randomUUID();db.prepare('INSERT INTO users VALUES(?)').run(user);db.prepare('INSERT INTO jobs VALUES(?,?)').run(job,cid);db.prepare('INSERT INTO conversations VALUES(?,?)').run(cid,user);
+ const catalog=new StorageCatalog(db),item=catalog.enroll({userId:user,scope:'test',sourceKey:'original',kind:'file',name:'fixture',locator:{root:'native',path:'original'},trustedUsedAt:Date.now()-60*STORAGE_DAY});
+ // The same bounded, isolated kernel test can verify the installed production
+ // module after deployment, without locking or changing the production DB.
+ const Monitor=process.env.PP_STORAGE_MONITOR_PROBE_MODULE?(await import(process.env.PP_STORAGE_MONITOR_PROBE_MODULE)).StorageAccessMonitor:StorageAccessMonitor;
+ const peer=new DatabaseSync(file);let failures=0;
+ const monitor=new Monitor(catalog,{dataRoot:root,tenantRoot:root,hostRootCodexHome:root,hostUserId:user},path.join(root,'markers'),process.env.PP_STORAGE_MONITOR_PROBE_HELPER??path.join(process.cwd(),'deploy/storage-access-monitor.py'),()=>failures++);
+ const until=async(check:()=>boolean)=>{const end=Date.now()+5000;while(!check()){if(Date.now()>end)throw Error('real_observer_timeout');await delay(20);}};
+ try{
+  monitor.start();await until(()=>JSON.parse(String(db.prepare("SELECT value_json FROM storage_scan_state WHERE name='access-monitor'").get()?.value_json??'{}')).ready===true);
+  const acquired=Date.now();peer.exec('BEGIN IMMEDIATE');
+  for(let i=0;i<2;i++){
+   const reader=spawn(process.execPath,['-e','require("node:fs").readFileSync(process.argv[1])',source],{env:{...process.env,CODEX_WEB_AUTOMATION_JOB_ID:job,PPAGENT_STORAGE_MAINTENANCE:'0'},stdio:'ignore'});
+   const [code]=await once(reader,'exit');assert.equal(code,0);
+  }
+  await delay(Math.max(0,heldMs-(Date.now()-acquired)));
+  assert.equal(failures,0,'a writer exceeding the former timeout must not restart the observer');
+  const marker=JSON.parse(fs.readFileSync(path.join(root,'markers',item.id+'.json'),'utf8'));
+  assert.equal(catalog.item(user,item.id).last_used_at,item.last_used_at);
+  peer.exec('COMMIT');await until(()=>db.prepare('SELECT count(*) n FROM storage_leases WHERE item_id=?').get(item.id)!.n===2);
+  assert.equal(catalog.item(user,item.id).last_used_at,marker.at);assert.equal(catalog.item(user,item.id).usage_not_before,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM storage_audit WHERE action='usage_observation_gap'").get()!.n,0);
+  assert.equal(failures,0);console.info(JSON.stringify({event:'observer_real_writer_acceptance',writerHeldMs:Date.now()-acquired,readersPreserved:2,falseGaps:0,failures}));
+ }finally{if(peer.isTransaction)peer.exec('ROLLBACK');await monitor.stop();peer.close();db.close();fs.rmSync(root,{recursive:true,force:true});}
+});
+
 test('fanotify notification backpressure cannot hold a real SQLite writer behind a file permission request',{timeout:20_000},async t=>{
  const capability=/^CapEff:\s*([0-9a-f]+)/m.exec(fs.readFileSync('/proc/self/status','utf8'))?.[1];
  if(!capability || !(BigInt('0x'+capability)&(1n<<21n))){t.skip('Real fanotify contention requires host CAP_SYS_ADMIN');return;}
@@ -175,4 +254,27 @@ test('monitor gaps defer only the affected objects once, preserve true use dates
   now+=1000;recordStorageUsage(c,{itemId:item.id,userId:'owner',at:now,evidence:'tool-read',processIdentity:identity,jobId:null});
   assert.equal(db.prepare('SELECT count(*) n FROM storage_leases WHERE released_at IS NULL').get()!.n,1);
  }finally{db.close();fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('refresh resumes the contended item without replaying already scanned roots',async()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'storage-refresh-cursor-')),file=path.join(root,'db.sqlite'),helper=path.join(root,'helper.py');
+ fs.writeFileSync(helper,"import sys,json\nfor line in sys.stdin:\n print(json.dumps(dict(event='ready',watched=0,items=[])),flush=True)\n");
+ const db=new DatabaseSync(file);db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=1');migrateStorageLifecycle(db);
+ db.exec('CREATE TABLE jobs(id TEXT,conversation_id TEXT); CREATE TABLE conversations(id TEXT,user_id TEXT)');
+ const catalog=new StorageCatalog(db),peer=new DatabaseSync(file),ids:string[]=[];
+ for(let i=0;i<160;i++)ids.push(catalog.enroll({userId:'owner',scope:'fixture',sourceKey:String(i),kind:'file',name:'fixture',locator:{root:'conversation:'+crypto.randomUUID(),path:'absent'},trustedUsedAt:Date.now()}).id);
+ const issue=catalog.issue.bind(catalog),seen=new Map<string,number>();let injected=false,failures=0,unlock:ReturnType<typeof setTimeout>|undefined;
+ catalog.issue=(scope,key,user,reason)=>{
+  seen.set(key,(seen.get(key)??0)+1);
+  if(key===ids[150]&&!injected){injected=true;peer.exec('BEGIN IMMEDIATE');unlock=setTimeout(()=>peer.exec('COMMIT'),350);}
+  issue(scope,key,user,reason);
+ };
+ const monitor=new StorageAccessMonitor(catalog,{dataRoot:root,tenantRoot:root,hostRootCodexHome:root,hostUserId:crypto.randomUUID()},path.join(root,'markers'),helper,()=>failures++);
+ try{
+  monitor.start();const end=Date.now()+10000;
+  while(!JSON.parse(String(db.prepare("SELECT value_json FROM storage_scan_state WHERE name='access-monitor'").get()?.value_json??'{}')).ready){if(Date.now()>end)throw Error('refresh_cursor_timeout');await delay(20);}
+  assert.ok(injected);assert.ok((seen.get(ids[150])??0)>1);
+  for(const id of ids.filter((_,i)=>i!==150))assert.equal(seen.get(id),1,'completed item must not be replayed');
+  assert.equal(failures,0);assert.equal(db.prepare("SELECT count(*) n FROM storage_issues WHERE scope='access-monitor' AND resolved_at IS NULL").get()!.n,160);
+ }finally{if(unlock)clearTimeout(unlock);if(peer.isTransaction)peer.exec('ROLLBACK');await monitor.stop();peer.close();db.close();fs.rmSync(root,{recursive:true,force:true});}
 });

@@ -34,7 +34,7 @@ export const hasTable = (db: DatabaseSync, table: string) => Boolean(db.prepare(
 /** Match only canonical members of this Home. The tenant mount alias is
  * scoped to the same account and executor; metadata, inode and graph checks
  * still establish ownership before an index row can be archived/restored. */
-function indexPathKind(scope: Pick<LineageScope, "userId" | "executorId" | "codexHome">, indexed: unknown, relative: string): "native" | "tenant" | "legacy" | null {
+export function indexPathKind(scope: Pick<LineageScope, "userId" | "executorId" | "codexHome">, indexed: unknown, relative: string): "native" | "tenant" | "legacy" | null {
   if (!/^(sessions|archived_sessions)\//.test(relative) || relative.split("/").some((part) => !part || part === "." || part === "..")) return null;
   if (indexed === `${scope.codexHome}/${relative}`) return "native";
   const tenantSuffix = `/tenants/${scope.userId}/codex-home`;

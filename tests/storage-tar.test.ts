@@ -27,5 +27,10 @@ test('streams a real age/tar archive, validates every member and materializes on
     // is explicit so a failed verification can never be mistaken for success.
     fs.unlinkSync(target);
     await assert.rejects(verifyTarStream({...options,stream:fs.createReadStream(encrypted),members:{...members,'missing':{size:1,sha256:'0'.repeat(64)}}}),/verification_failed/);
+    const noTargets=Object.fromEntries(Object.entries(members).map(([name,{size,sha256}])=>[name,{size,sha256}]));
+    for(const message of ['storage_cloud_api_network','database is locked']){
+      await assert.rejects(verifyTarStream({...options,members:noTargets,stream:fs.createReadStream(encrypted),onMember:async()=>{throw new Error(message);}}),{message});
+    }
+    await assert.rejects(verifyTarStream({...options,members:noTargets,stream:fs.createReadStream(encrypted),onMember:async()=>{throw new Error('private provider URL must not enter diagnostics');}}),{message:'storage_archive_stream_verification_failed'});
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });

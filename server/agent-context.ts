@@ -41,12 +41,12 @@ const EXCEL_ATTACHMENT_RULES = [
   "- 尽量保留公式、样式和工作簿结构；保存后重新打开，核对工作表、关键数据、公式及错误。",
 ].join("\n");
 
-const WEB_DELIVERY_RULES = "HTML 交付展示类型：报告保持 reader；需要运行脚本的交互/演示网页必须是 5 MiB 以内的自包含 HTML，所有脚本、CSS、图片、字体与数据内嵌。将最终 HTML 及同名追加 .pp-agent.json 的声明文件一同写入 CWW_OUTPUTS_DIR（如 demo.html.pp-agent.json），JSON 为 {\"presentation_mode\":\"web\",\"sha256\":\"最终 HTML 的完整 SHA-256\"}。报告可同样声明 reader。HTML 中 pp-agent-view meta 仅为提示，不能代替声明；旧文件/仅标记文件仍按阅读器处理。平台完整回传校验后才登记，默认私有。音视频也必须以内嵌 data URL 提供；a/area 的 href 仅允许 #页内锚点，资料来源的外链放在最终聊天回复中，不放入交互 HTML。MP3 等独立成品直接作为附件交付，不在网页内做下载链接。首版无后端、登录、外部 API、外部资源、实时协作或 localStorage；状态仅在本次页面中。需要导出时，仅在用户点击中调用 window.ppAgent.exportFile(\"结果.json\", JSON.stringify(data))，支持 json/csv/txt、UTF-8 文本 1 MiB 以内，平台确认下载；不支持静默存储。用真实按钮验证交互后交付，不把限制内不可用的功能声称成功。声明文件是协议材料，不作为用户附件链接。";
+const WEB_DELIVERY_RULES = "HTML 交付展示类型：报告用 reader；脚本交互/演示用 web：单个自包含 HTML ≤5 MiB，脚本、CSS、图片、字体、数据全内嵌，音视频用 data URL。最终 HTML 与同名追加 .pp-agent.json 的声明同放 CWW_OUTPUTS_DIR，声明为 {\"presentation_mode\":\"web\",\"sha256\":\"最终 HTML 的完整 SHA-256\"}；报告可声明 reader。pp-agent-view meta 仅提示，不能替代声明；旧文件/仅 meta 仍按 reader。平台完整回传校验后登记，默认私有。web 内 a/area href 仅允许 #页内锚点；来源外链放最终回复。MP3 等独立成品直接作附件，不在网页内做下载链接。首版无后端、登录、外部 API/资源、实时协作、localStorage；状态仅存本页。导出仅由用户点击调用 window.ppAgent.exportFile(\"结果.json\", JSON.stringify(data))，限 json/csv/txt、UTF-8 文本 ≤1 MiB，平台确认下载，禁止静默存储。交付前用真实按钮验证，不声称不可用功能成功；声明文件不作附件链接。";
 
 const SKILL_LOCATOR_RULES = [
   WEB_DELIVERY_RULES,
-  "技能读取规则：运行时提供的 Available skills 清单中的 source locator 是权威文件路径。使用某个技能时，必须按清单给出的完整路径读取其 SKILL.md，并按该文件中的相对路径读取 references、assets 和 scripts。",
-  "不要把账号级技能改写到 .system/<skill-name>、不要只在项目根的 .agents/skills 中查找，也不要因为项目目录里没有该文件就判断技能缺失；账号级技能通常位于当前 CODEX_HOME/skills/<skill-name>/。",
+  "技能读取规则：Available skills 的 source locator 是权威文件路径；按完整路径读 SKILL.md，按其相对路径读 references/assets/scripts。",
+  "不要把账号级技能改写到 .system/<skill-name> 或仅在项目 .agents/skills 查找；项目中缺文件不代表技能缺失，账号技能通常在 CODEX_HOME/skills/<skill-name>/。",
 ].join("\n");
 
 type TurnPromptOptions = {

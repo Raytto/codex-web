@@ -1,4 +1,6 @@
 import { TRANSCRIPTION_FIXED_TERMS, TRANSCRIPTION_MAX_KEYWORDS, normalizeTranscriptionKeyword } from './transcription-keywords.js';
+import { setTimeout as retryDelay } from "node:timers/promises";
+import { transcriptionBudget, type TranscriptionBudget, type TranscriptionSpeedSample } from "./transcription-budget.js";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -12,9 +14,8 @@ export { TranscriptionError } from "./transcription-openai.js";
 
 const execFileAsync = promisify(execFile);
 const AUDIO_NAME = /^[0-9a-f-]{36}\.(webm|ogg|mp4|mp3|wav|aac|flac)$/;
-const MAX_SIGNED_LIFETIME_SECONDS = 5 * 60;
-const TRANSCRIPTION_ATTEMPT_TIMEOUT_MS = 90_000;
-export const TRANSCRIPTION_PROMPT_VERSION = "transcription-context-v4";
+const MAX_SIGNED_LIFETIME_SECONDS = 95 * 60;
+export const TRANSCRIPTION_PROMPT_VERSION = "transcription-context-v5";
 export const TRANSCRIPTION_RETRY_DELAYS_MS = [600, 1_800] as const;
 const OMNI_TRANSCRIPTION_PROMPT = [
   "你是严格的语音转写器。请逐字转写音频中的有效人声。",
@@ -68,6 +69,7 @@ type VoiceTiming = (stage: string, details?: Record<string, number | string | bo
 
 export class TranscriptionService {
   readonly audioRoot: string;
+  private readonly recentSpeeds: TranscriptionSpeedSample[] = [];
 
   constructor(
     private readonly config: AppConfig,
@@ -75,6 +77,7 @@ export class TranscriptionService {
     private readonly convertAudio: AudioConverter = convertAudioToWav,
     private readonly imagePreparer: TranscriptionImagePreparer = prepareTranscriptionImages,
     private readonly retryDelaysMs: readonly number[] = TRANSCRIPTION_RETRY_DELAYS_MS,
+    private readonly historicalSpeeds: () => TranscriptionSpeedSample[] = () => [],
   ) {
     this.audioRoot = path.join(config.dataRoot, "voice-input");
     fs.mkdirSync(this.audioRoot, { recursive: true, mode: 0o700 });
@@ -130,6 +133,9 @@ export class TranscriptionService {
     try { prepared = await this.prepareAudio(fileName, options.signal); }
     catch (error) { timing("prepare_failed"); throw error; }
     timing("prepare_done", { servedAudioId: prepared.fileName.split(".")[0], bytes: fs.statSync(path.join(this.audioRoot, prepared.fileName)).size });
+    const budget = transcriptionBudget(prepared.durationSeconds, [...this.historicalSpeeds(), ...this.recentSpeeds], this.config.transcriptionTimeoutMs, this.retryDelaysMs);
+    timing("waiting_budget", { ...budget });
+    const recordSpeed = () => { this.recentSpeeds.push({ audioSeconds: prepared.durationSeconds, elapsedMs: performance.now()-started }); if (this.recentSpeeds.length > 200) this.recentSpeeds.shift(); };
     const enrichedContext: TranscriptionContext = {
       ...context,
       attachmentTexts: context.attachmentTexts ?? readTextAttachmentHeads(context.attachments ?? []),
@@ -151,8 +157,9 @@ export class TranscriptionService {
         const transcript = await transcribeOpenAI({
           config: this.config, filePath: path.join(this.audioRoot, prepared.fileName),
           prompt,
-          keywords: keywords.values, options, timing, retryDelays: this.retryDelaysMs, fetch: this.fetchImpl,
+          keywords: keywords.values, options, timing, budget, retryDelays: this.retryDelaysMs, fetch: this.fetchImpl,
         });
+        recordSpeed();
         timing("transcription_done");
         return transcript;
       }
@@ -194,7 +201,8 @@ export class TranscriptionService {
           stream: true,
           stream_options: { include_usage: true },
         }),
-      }, timing, options.signal);
+      }, timing, budget, options.signal);
+      recordSpeed();
       timing("transcription_done");
       if (!transcript) throw new TranscriptionError("没有识别到清晰语音，请靠近麦克风后重试。", 422);
       return transcript;
@@ -205,7 +213,7 @@ export class TranscriptionService {
     }
   }
 
-  private async prepareAudio(fileName: string, signal?: AbortSignal): Promise<{ fileName: string; format: "wav" | "mp3" | "aac"; temporary: boolean }> {
+  private async prepareAudio(fileName: string, signal?: AbortSignal): Promise<{ fileName: string; format: "wav" | "mp3" | "aac"; temporary: boolean; durationSeconds: number }> {
     if (!AUDIO_NAME.test(fileName)) throw new TranscriptionError("录音文件格式无效。", 400);
     const extension = path.extname(fileName).slice(1).toLowerCase();
     const inputPath = path.join(this.audioRoot, fileName);
@@ -227,7 +235,7 @@ export class TranscriptionService {
           voicedFrameRatio: Number(stats.voicedFrameRatio.toFixed(3)),
         });
       }
-      return { fileName: trimmedName, format: "wav", temporary: true };
+      return { fileName: trimmedName, format: "wav", temporary: true, durationSeconds: stats.originalDurationMs / 1000 };
     } catch (error) {
       try { fs.rmSync(trimmedPath, { force: true }); } catch {}
       signal?.throwIfAborted();
@@ -249,8 +257,8 @@ export class TranscriptionService {
     };
   }
 
-  private async requestTranscript(url: string, init: RequestInit, timing: VoiceTiming, signal?: AbortSignal): Promise<string> {
-    const deadline = Date.now() + this.config.transcriptionTimeoutMs;
+  private async requestTranscript(url: string, init: RequestInit, timing: VoiceTiming, budget: TranscriptionBudget, signal?: AbortSignal): Promise<string> {
+    const deadline = Date.now() + budget.totalMs;
     for (let attempt = 0; ; attempt += 1) {
       signal?.throwIfAborted();
       let response: globalThis.Response;
@@ -259,14 +267,14 @@ export class TranscriptionService {
         const remainingMs = Math.max(1, deadline - Date.now());
         response = await (this.fetchImpl ?? fetch)(url, {
           ...init,
-          signal: AbortSignal.any([AbortSignal.timeout(Math.min(TRANSCRIPTION_ATTEMPT_TIMEOUT_MS, remainingMs)), ...(signal ? [signal] : [])]),
+          signal: AbortSignal.any([AbortSignal.timeout(Math.min(budget.attemptMs, remainingMs)), ...(signal ? [signal] : [])]),
         });
       } catch (error) {
         signal?.throwIfAborted();
         if (await this.retryTransientFailure(attempt, deadline, {
           kind: "connection",
           errorName: error instanceof Error ? error.name : "unknown",
-        })) continue;
+        }, signal)) continue;
         throw new TranscriptionError("暂时无法连接语音识别服务，请稍后重试。", 503);
       }
       timing("upstream_headers", { attempt: attempt + 1, status: response.status });
@@ -276,7 +284,7 @@ export class TranscriptionService {
           kind: "http",
           upstreamStatus: response.status,
           requestId: transcriptionRequestId(response),
-        })) continue;
+        }, signal)) continue;
         const status = response.status === 429 ? 429 : response.status >= 500 ? 503 : 502;
         throw new TranscriptionError(response.status === 429 ? "语音识别请求过于频繁，请稍后再试。" : "语音识别服务暂时不可用，请稍后重试。", status);
       }
@@ -291,7 +299,7 @@ export class TranscriptionService {
           kind: "stream",
           errorName: error instanceof Error ? error.name : "unknown",
           requestId: transcriptionRequestId(response),
-        })) continue;
+        }, signal)) continue;
         throw new TranscriptionError("语音识别连接中断，请稍后重试。", 503);
       }
     }
@@ -301,6 +309,7 @@ export class TranscriptionService {
     attempt: number,
     deadline: number,
     diagnostic: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     const delayMs = this.retryDelaysMs[attempt];
     if (delayMs === undefined || Date.now() + delayMs >= deadline) return false;
@@ -310,7 +319,7 @@ export class TranscriptionService {
       retryMaxAttempts: this.retryDelaysMs.length,
       retryDelayMs: delayMs,
     });
-    if (delayMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+    if (delayMs > 0) await retryDelay(delayMs, undefined, { signal });
     return true;
   }
 
