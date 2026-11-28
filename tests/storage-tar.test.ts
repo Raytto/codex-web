@@ -28,9 +28,20 @@ test('streams a real age/tar archive, validates every member and materializes on
     fs.unlinkSync(target);
     await assert.rejects(verifyTarStream({...options,stream:fs.createReadStream(encrypted),members:{...members,'missing':{size:1,sha256:'0'.repeat(64)}}}),/verification_failed/);
     const noTargets=Object.fromEntries(Object.entries(members).map(([name,{size,sha256}])=>[name,{size,sha256}]));
-    for(const message of ['storage_cloud_api_network','database is locked']){
-      await assert.rejects(verifyTarStream({...options,members:noTargets,stream:fs.createReadStream(encrypted),onMember:async()=>{throw new Error(message);}}),{message});
+    async function rejectedMember(message:string,expected:string,waitMs:number){
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      try{
+        // Keep a real deadline alive: an unconsumed child stdout must settle,
+        // not merely disappear when Node has no remaining referenced handles.
+        await assert.rejects(Promise.race([
+          verifyTarStream({...options,members:noTargets,stream:fs.createReadStream(encrypted),onMember:async()=>{if(waitMs)await new Promise(resolve=>setTimeout(resolve,waitMs));throw new Error(message);}}),
+          new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('conversion_cleanup_timeout')),5000);}),
+        ]),{message:expected});
+      }finally{clearTimeout(timer);}
     }
-    await assert.rejects(verifyTarStream({...options,members:noTargets,stream:fs.createReadStream(encrypted),onMember:async()=>{throw new Error('private provider URL must not enter diagnostics');}}),{message:'storage_archive_stream_verification_failed'});
+    for(const waitMs of [0,10]){
+      for(const message of ['storage_cloud_api_network','database is locked'])await rejectedMember(message,message,waitMs);
+      await rejectedMember('private provider URL must not enter diagnostics','storage_archive_stream_verification_failed',waitMs);
+    }
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });

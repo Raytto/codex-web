@@ -157,7 +157,13 @@ export async function verifyTarStream(input:{stream:Readable;identity:string;cip
   const work=[completed(age,'storage_archive_decrypt'),completed(tar,'storage_archive_members'),pipeline(input.stream,meter,age.stdin!),pipeline(age.stdout!,tar.stdin!)];
   if(input.onMember)work.push(readForward());
   try{await Promise.all(work);}
-  catch(error){age.kill();tar.kill();input.stream.destroy();await Promise.allSettled(work);
+  catch(error){age.kill();tar.kill();input.stream.destroy();
+    // A rejected member callback can leave stdout paused with unread bytes.
+    // ChildProcess.close waits for its pipes too, so killing the process alone
+    // cannot settle every completion/pipeline promise. Close every owned pipe
+    // before joining the work; preserve the original safe failure below.
+    for(const stream of [...age.stdio,...tar.stdio])stream?.destroy();
+    await Promise.allSettled(work);
     // Member conversion can fail after the parser has accepted valid bytes.
     // Preserve safe transport/lock/budget diagnostics instead of labelling a
     // recoverable upload error as corruption of the old archive.
