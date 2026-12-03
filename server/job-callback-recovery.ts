@@ -1,3 +1,4 @@
+import { publicStreamEvent } from "./job-event-stream.js";
 import fs from 'node:fs';
 import { shortSqliteAttempt } from './sqlite-contention.js';
 import path from 'node:path';
@@ -9,7 +10,7 @@ import { containsPersonalContext } from './personal-context.js';
 
 export type DurableJobCallback = {
   kind: 'thread' | 'context' | 'quota' | 'progress'; data: unknown; feedback?: unknown;
-  sessionId: string; engine: string; executorId: string; contextRevision?: number; observedAt?: string;
+  sessionId: string; engine: string; executorId: string; contextRevision?: number; contextFingerprint?: string; observedAt?: string;
 };
 
 /** Only DB persistence, never model execution, tool commands, wake creation or
@@ -53,7 +54,12 @@ export function recoverJobCallbacks(db: AppDatabase, dataRoot: string, active: (
                 // Startup may have already finalized a failed job and removed
                 // attempt state. Preserve evidence without re-queueing it.
                 const state = db.getJobAttemptState(jobId);
-                if (state) { state.acceptedTurnId = payload.turnId; state.continuation = true; db.saveJobAttemptState(jobId, state); }
+                if (state) {
+                  state.acceptedTurnId = payload.turnId;
+                  state.continuation = true;
+                  if (event.contextRevision !== undefined) state.contextRevision = event.contextRevision;
+                  db.saveJobAttemptState(jobId, state);
+                }
                 db.appendEvent(jobId, 'progress', { kind: 'status', label: '已恢复原执行接收记录' });
                 if (!state) {
                   const checkpoint = db.captureJobRecovery(jobId, 'interrupted', job?.error);
@@ -62,11 +68,14 @@ export function recoverJobCallbacks(db: AppDatabase, dataRoot: string, active: (
                     db.sqlite.prepare('UPDATE job_recovery_checkpoints SET checkpoint_json=? WHERE job_id=?').run(JSON.stringify(checkpoint), jobId);
                   }
                 }
-                if (current && event.contextRevision !== undefined) db.setConversationPersonalContextRevision(conversation.id, event.contextRevision);
+                if (current && event.contextRevision !== undefined) {
+                  db.setConversationPersonalContextRevision(conversation.id, event.contextRevision);
+                  db.recordPersonalContextReceipt(jobId, event.contextRevision, event.contextFingerprint);
+                }
               }
             } else {
               if (event.feedback) db.appendEvent(jobId, 'progress', event.feedback);
-              db.appendEvent(jobId, 'progress', event.data);
+              db.appendEvent(jobId, 'progress', publicStreamEvent(event.data).payload);
             }
           } else throw new Error('Unknown durable callback type');
         }));

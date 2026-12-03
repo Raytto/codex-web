@@ -32,3 +32,7 @@ The model menu keeps both engines selectable. Changes apply to the next request 
 ## Optional Claude Code
 
 See [Claude setup and boundary](CLAUDE_CODE.md). It keeps a separate engine/native-session identity, scoped platform tools and acknowledged mid-turn guidance. The default image supplies no Claude runtime, account or model catalog.
+
+## Gemini live guidance and snapshots
+
+Worker 1.22.8 uses the pinned Antigravity CLI 1.5.20 ACP adapter for ordinary tasks. Compatible nodes support receipt-bound live guidance; old nodes retain their queue. Usage reads return snapshots without launching the CLI, and manual refresh is throttled. See [ACP](GEMINI_ACP.md) and [usage cache](ANTIGRAVITY_QUOTA.md). Models still come from the authorized node catalog.

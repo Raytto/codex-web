@@ -24,7 +24,7 @@ export async function readEventHistory(catalog:StorageCatalog,user:string,input:
   // the normal live event endpoint, rather than duplicated into bridge memory.
   const events:NonNullable<EventHistoryPage['events']>=[];let bytes=0,more=false;
   for(const row of db.prepare(`SELECT seq,event_type,CASE WHEN length(CAST(payload AS BLOB))<=524288 THEN payload ELSE NULL END payload,created_at
-    FROM job_events WHERE job_id=? AND seq>? ORDER BY seq LIMIT ?`).iterate(input.jobId,after,limit+1)){
+    FROM job_event_history_v1 WHERE job_id=? AND seq>? ORDER BY seq LIMIT ?`).iterate(input.jobId,after,limit+1)){
    if(row.payload===null)throw new Error('storage_live_event_large_use_live_endpoint');
    const length=Buffer.byteLength(String(row.payload));if(events.length>=limit || events.length && bytes+length>512*1024){more=true;break;}
    events.push(row as NonNullable<EventHistoryPage['events']>[number]);bytes+=length;

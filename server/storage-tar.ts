@@ -1,3 +1,4 @@
+import {withStorageTransfer,abortableStorageWork,stopStorageTransfer,storageTransferProgress,storageTransferCheck} from './storage-transfer-control.js';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { Readable, Transform } from 'node:stream';
@@ -127,7 +128,8 @@ function completed(child:ReturnType<typeof spawn>,name:string):Promise<void> {
 export async function verifyTarStream(input:{stream:Readable;identity:string;ciphertextSha256:string;ciphertextBytes:number;
   members:Record<string,TarMember>;strict?:boolean;indexFile?:string;maxPlaintextBytes:number;age?:string;
   onMember?:(name:string,size:number,stream:Readable)=>Promise<void>;
-  progress?:(bytes:number)=>void}):Promise<TarVerification> {
+  progress?:(bytes:number)=>void;idleMs?:number}):Promise<TarVerification> {
+ return withStorageTransfer(async signal=>{
   if(!/^[a-f0-9]{64}$/.test(input.ciphertextSha256) || input.ciphertextBytes<1)throw new Error('storage_archive_proof_invalid');
   let bytes=0,report='',diagnostic='';const hash=crypto.createHash('sha256');
   const age=spawn(input.age??'age',['--decrypt','-i',input.identity],{stdio:['pipe','pipe','ignore']});
@@ -138,7 +140,7 @@ export async function verifyTarStream(input:{stream:Readable;identity:string;cip
   const readForward=async()=>{
     const reader=new FrameReader(tar.stdout!);let reported=false;
     for(;;){
-      const header=await reader.header();if(!header)break;
+      const header=await reader.header();storageTransferCheck();if(!header)break;
       if(header.event==='report' && !reported){report=JSON.stringify(header.result);reported=true;continue;}
       if(reported || header.event!=='member' || typeof header.name!=='string' || !Number.isSafeInteger(header.size) || Number(header.size)<0)throw new Error('storage_member_frame_invalid');
       const member=Readable.from(reader.bytes(Number(header.size)));
@@ -152,22 +154,16 @@ export async function verifyTarStream(input:{stream:Readable;identity:string;cip
   const meter=new Transform({transform(chunk:Buffer,_enc,done){
     bytes+=chunk.length;
     if(bytes>input.ciphertextBytes){done(new Error('storage_archive_size_exceeded'));return;}
-    hash.update(chunk);input.progress?.(bytes);done(null,chunk);
+    hash.update(chunk);storageTransferProgress('archive_ciphertext',chunk.length);input.progress?.(bytes);done(null,chunk);
   }});
   const work=[completed(age,'storage_archive_decrypt'),completed(tar,'storage_archive_members'),pipeline(input.stream,meter,age.stdin!),pipeline(age.stdout!,tar.stdin!)];
   if(input.onMember)work.push(readForward());
-  try{await Promise.all(work);}
-  catch(error){age.kill();tar.kill();input.stream.destroy();
-    // A rejected member callback can leave stdout paused with unread bytes.
-    // ChildProcess.close waits for its pipes too, so killing the process alone
-    // cannot settle every completion/pipeline promise. Close every owned pipe
-    // before joining the work; preserve the original safe failure below.
-    for(const stream of [...age.stdio,...tar.stdio])stream?.destroy();
-    await Promise.allSettled(work);
+  try{await abortableStorageWork(Promise.all(work),signal);}
+  catch(error){await stopStorageTransfer([age,tar],[input.stream,meter,...age.stdio,...tar.stdio],work);
     // Member conversion can fail after the parser has accepted valid bytes.
     // Preserve safe transport/lock/budget diagnostics instead of labelling a
     // recoverable upload error as corruption of the old archive.
-    if(error instanceof Error && /^(storage_cloud_[a-z_]+|storage_maintenance_deadline|storage_yield_to_user|database is locked)$/.test(error.message))throw error;
+    if(error instanceof Error && /^(storage_cloud_[a-z0-9_]+|storage_transfer_[a-z_]+|storage_maintenance_deadline|storage_yield_to_user|database is locked)$/.test(error.message))throw error;
     let reason='';try{const value=JSON.parse(diagnostic);if(typeof value.error==='string' && /^[a-zA-Z_]+$/.test(value.error))reason=`:${value.error}`;}catch{}
     throw new Error(`storage_archive_stream_verification_failed${reason}`);}
   const ciphertextSha256=hash.digest('hex');
@@ -176,4 +172,5 @@ export async function verifyTarStream(input:{stream:Readable;identity:string;cip
   try{parsed=JSON.parse(report);}catch{throw new Error('storage_archive_report_invalid');}
   if(!Number.isSafeInteger(parsed.files) || typeof parsed.memberDigest!=='string')throw new Error('storage_archive_report_invalid');
   return {...parsed,ciphertextBytes:bytes,ciphertextSha256};
+ },input.idleMs);
 }

@@ -1,3 +1,4 @@
+import { releaseEventBases } from "./job-event-stream.js";
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,7 +11,7 @@ type Event = {seq:number;event_type:string;payload:string;created_at:string};
 type Batch = {id:string;user_id:string;job_id:string;first_seq:number;last_seq:number;event_count:number;sha256:string;
   item_id:string;created_at:number;expires_at:number;deleted_at:number|null;blocked_reason:string|null};
 const line=(row:Event)=>`${JSON.stringify(row)}\n`;
-const rows=(db:DatabaseSync,jobId:string,first:number,last:number)=>db.prepare(`SELECT seq,event_type,payload,created_at FROM job_events
+const rows=(db:DatabaseSync,jobId:string,first:number,last:number)=>db.prepare(`SELECT seq,event_type,payload,created_at FROM job_event_history_v1
   WHERE job_id=? AND seq BETWEEN ? AND ? ORDER BY seq`).iterate(jobId,first,last) as IterableIterator<Event>;
 function digest(db:DatabaseSync,jobId:string,first:number,last:number):{sha256:string;count:number} {
   const hash=crypto.createHash('sha256');let count=0;for(const row of rows(db,jobId,first,last)){hash.update(line(row));count++;}
@@ -33,7 +34,7 @@ export function prepareEventBatch(catalog:StorageCatalog,jobId:string,directory:
       const oldest=catalog.db.prepare('SELECT created_at FROM job_events WHERE job_id=? ORDER BY seq LIMIT 1').get(jobId);
       if(!oldest || typeof oldest.created_at!=='string' || !Number.isFinite(Date.parse(oldest.created_at)))return null;
       const day=oldest.created_at.slice(0,10),cutoff=new Date(catalog.now()-30*STORAGE_DAY).toISOString();
-      const iterable=catalog.db.prepare(`SELECT seq,event_type,payload,created_at FROM job_events
+      const iterable=catalog.db.prepare(`SELECT seq,event_type,payload,created_at FROM job_event_history_v1
         WHERE job_id=? AND created_at<? AND substr(created_at,1,10)=? ORDER BY seq LIMIT 256`).iterate(jobId,cutoff,day) as IterableIterator<Event>;
       let bytes=0,count=0,first=0,last=0,lastAt=0;const hash=crypto.createHash('sha256');
       for(const row of iterable){
@@ -92,6 +93,7 @@ export async function archiveEventBatch(lifecycle:StorageFileLifecycle,batch:Bat
       const high=catalog.db.prepare('SELECT high_water FROM job_event_sequences WHERE job_id=?').get(batch.job_id);
       if(!high || Number(high.high_water)<batch.last_seq)throw new Error('storage_event_high_water_missing');
       const removed=Number(catalog.db.prepare('DELETE FROM job_events WHERE job_id=? AND seq BETWEEN ? AND ?').run(batch.job_id,batch.first_seq,batch.last_seq).changes);
+      releaseEventBases(catalog.db, batch.job_id);
       catalog.db.prepare('UPDATE storage_event_batches SET deleted_at=?,blocked_reason=NULL WHERE id=?').run(catalog.now(),batch.id);
       catalog.audit(batch.user_id,batch.item_id,version.id,'event_rows_pruned',0,{batch:batch.id,rows:removed,highWater:high.high_water});
       return removed; // SQLite free pages are not reported as physical release.

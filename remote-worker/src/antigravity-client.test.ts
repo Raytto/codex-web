@@ -222,8 +222,8 @@ test("managed AGY installation rejects a tampered vendor download before any exe
   context.after(() => { globalThis.fetch = previousFetch; });
   await assert.rejects(ensureAntigravityInstalled({ root }), /SHA-512/);
   assert.equal(urls.length, 1);
-  assert.match(urls[0]!, /^https:\/\/storage\.googleapis\.com\/antigravity-public\/antigravity-cli\/1\.4\.6-/);
+  assert.match(urls[0]!, /^https:\/\/storage\.googleapis\.com\/antigravity-public\/antigravity-cli\/1\.5\.20-/);
   assert.equal(managedAntigravityExecutable(root), null);
-  const parent = path.join(root, "runtime", "1.4.6", `${process.platform}-${process.arch}`);
+  const parent = path.join(root, "runtime", "1.5.20", `${process.platform}-${process.arch}`);
   assert.deepEqual(fs.readdirSync(parent), []);
 });

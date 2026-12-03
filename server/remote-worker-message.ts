@@ -155,6 +155,8 @@ const remoteWorkerMessage = z.discriminatedUnion("type", [
       codexAccounts: z.boolean().optional(),
       geminiAccounts: z.boolean().optional(),
       geminiUsage: z.boolean().optional(),
+      geminiUsageCached: z.boolean().optional(),
+      geminiSteering: z.boolean().optional(),
       threadRolloutSize: z.boolean().optional(),
       threadLifecycle: z.boolean().optional(),
     }).strict().optional(),

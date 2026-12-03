@@ -39,8 +39,9 @@ export function modelMenuOptions(options: AgentOptions | null | undefined) {
   }));
 }
 
-export function pendingPromptActionMode(job: { status: string; agent_model?: string; reasoning_effort?: string } | null | undefined, selectedModel: string, selectedEffort = job?.reasoning_effort): "insert" | "steer" | "queue" {
+export function pendingPromptActionMode(job: { status: string; agent_model?: string; reasoning_effort?: string } | null | undefined, selectedModel: string, selectedEffort = job?.reasoning_effort, geminiSteeringCapable = false): "insert" | "steer" | "queue" {
   if (job?.status !== "running") return "insert";
+  if (job.agent_model?.startsWith("antigravity:") && !geminiSteeringCapable) return "queue";
   if (liveSteeringUnavailableReason(job, { agent_model: selectedModel, reasoning_effort: selectedEffort })) return "queue";
   return "steer";
 }

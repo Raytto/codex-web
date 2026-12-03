@@ -1,3 +1,4 @@
+import { GeminiSteerReceipts } from "../remote-worker/src/gemini-steer-receipts.js";
 import { loadInstancePaths } from './instance-config.js';
 import { publicInstanceEnvironment } from './instance-environment.js';
 import { startClaudeTurn } from './claude-client.js';
@@ -15,6 +16,7 @@ import { materializeHostLinkedFiles } from "./host-linked-files.js";
 
 const controller = new AbortController();
 let started = false;
+let geminiSteers: GeminiSteerReceipts | null = null;
 let activeExecution: AppServerTurnExecution | null = null;
 let sharedAuthLease: SharedCodexAuthLease | null = null;
 
@@ -48,7 +50,8 @@ input.on("line", (line) => {
       send({ type: "steer_failed", requestId: message.requestId, message: "当前任务尚未开始或已经结束" });
       return;
     }
-    void activeExecution.steer(message.prompt, message.imagePaths).then(
+    const execution = activeExecution;
+    void (geminiSteers ? geminiSteers.run(message.requestId, () => execution.steer(message.prompt, message.imagePaths)) : execution.steer(message.prompt, message.imagePaths)).then(
       (turnId) => send({ type: "steer_completed", requestId: message.requestId, turnId }),
       (error) => send({ type: "steer_failed", requestId: message.requestId, message: error instanceof Error ? error.message : "引导失败" }),
     );
@@ -106,6 +109,7 @@ input.on("line", (line) => {
         onProgress: (payload: unknown) => send({ type: "progress", payload }),
       };
       const gemini = message.request.antigravityRuntime;
+      if (gemini) geminiSteers = new GeminiSteerReceipts();
       if (gemini) ensureAntigravityMcpConfig(gemini.home, fileURLToPath(new URL("./antigravity-platform-mcp.js", import.meta.url)));
       const claude = message.request.claudeRuntime;
       activeExecution = claude ? startClaudeTurn({

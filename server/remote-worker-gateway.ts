@@ -49,7 +49,7 @@ export function remoteThreadSyncTimeoutMs(): number {
   return REMOTE_THREAD_SYNC_TIMEOUT_MAX_MS;
 }
 
-type Connection = { socket: WebSocket; workerId: string; capacity: number; lastHeartbeat: number; lastMessageAt: number; activeJobs: Set<string>; heartbeatSeen: boolean; waitAutomation: boolean; completeWorkflows: boolean; capacityConfig: boolean; dynamicWaitTool: boolean; agentTurnContext: boolean; accountSkills: boolean; titleAgent: boolean; geminiTitleAgent: boolean; codexAccounts: boolean; geminiAccounts: boolean; geminiUsage: boolean; threadRolloutSize: boolean; threadLifecycle: boolean; deviceCredentials: boolean; migrationOnly: boolean; accountSwitching: boolean; nodeTransfers: boolean };
+type Connection = { socket: WebSocket; workerId: string; capacity: number; lastHeartbeat: number; lastMessageAt: number; activeJobs: Set<string>; heartbeatSeen: boolean; waitAutomation: boolean; completeWorkflows: boolean; capacityConfig: boolean; dynamicWaitTool: boolean; agentTurnContext: boolean; accountSkills: boolean; titleAgent: boolean; geminiTitleAgent: boolean; codexAccounts: boolean; geminiAccounts: boolean; geminiUsage: boolean; geminiUsageCached: boolean; geminiSteering: boolean; threadRolloutSize: boolean; threadLifecycle: boolean; deviceCredentials: boolean; migrationOnly: boolean; accountSwitching: boolean; nodeTransfers: boolean };
 type BootstrapGrant = { platform: RemoteWorkerBootstrapPlatform; expiresAt: number };
 type PendingFs = { workerId: string; resolve(value: RemoteProjectFsResult): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
 type PendingRename = { workerId: string; resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
@@ -135,6 +135,7 @@ export type ExecutorView = {
   };
   codexAccountManagementCapable: boolean;
   geminiAccountManagementCapable?: boolean;
+  geminiSteeringCapable?: boolean;
   worker: {
     installedVersion: string;
     installedRef: string | null;
@@ -322,6 +323,7 @@ export class RemoteWorkerGateway extends EventEmitter {
       retryCapability: { transparentBeforeStart: true, replayAfterStart: false, idempotencyReceipts: false },
       codexAccountManagementCapable: true,
       geminiAccountManagementCapable: true,
+      geminiSteeringCapable: true,
       worker: null,
     }, ...remote];
   }
@@ -496,7 +498,7 @@ export class RemoteWorkerGateway extends EventEmitter {
     const workerId = workerIdFromExecutor(executorId);
     if (!workerId) return Promise.reject(new Error("远程执行机器无效"));
     const connection = this.connection(workerId);
-    if (request.action === "usage" && !connection.geminiUsage) return Promise.reject(new Error("该节点需要升级 Worker 后才能查询 Antigravity 用量。"));
+    if (request.action === "usage" && (!connection.geminiUsage || (!request.refresh && !connection.geminiUsageCached))) return Promise.reject(new Error("该节点需要升级 Worker 后才能查询 Antigravity 用量。"));
     if (!connection.geminiAccounts) {
       if (request.action === "catalog") return Promise.resolve({ catalog: null });
       if (request.action === "list") return Promise.resolve({ state: { accounts: [], activeAccountId: null, runtimeAvailable: false, error: "该节点需要先升级 Worker，才能管理 Gemini 账号。" } });
@@ -1105,6 +1107,8 @@ export class RemoteWorkerGateway extends EventEmitter {
       codexAccounts: Boolean(hello.capabilities?.codexAccounts),
       geminiAccounts: Boolean(hello.capabilities?.geminiAccounts),
       geminiUsage: Boolean(hello.capabilities?.geminiUsage),
+      geminiUsageCached: Boolean(hello.capabilities?.geminiUsageCached),
+      geminiSteering: Boolean(hello.capabilities?.geminiSteering),
       threadRolloutSize: Boolean(hello.capabilities?.threadRolloutSize),
       threadLifecycle: Boolean(hello.capabilities?.threadLifecycle),
       accountSwitching: false,
@@ -1539,6 +1543,7 @@ export class RemoteWorkerGateway extends EventEmitter {
       retryCapability: { transparentBeforeStart: true, replayAfterStart: false, idempotencyReceipts: false },
       codexAccountManagementCapable: Boolean(connection?.codexAccounts),
       geminiAccountManagementCapable: Boolean(connection?.geminiAccounts),
+      geminiSteeringCapable: Boolean(connection?.geminiSteering),
       worker: {
         credentialState: this.db.pendingRemoteWorkerCredential(worker.id) ? "pending"
           : credentials.some((item) => item.state === "active" && (!item.expires_at || item.expires_at > new Date().toISOString())) ? "active"

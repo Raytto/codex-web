@@ -61,12 +61,12 @@ test("node-local usage deduplicates, caches, never switches accounts, and discar
   const registry = { version: 1, activeAccountId: id as string | null, accounts: [id, other].map(id => ({ id, label: "fixture", email: null, createdAt: new Date(now).toISOString(), lastUsedAt: null })) };
   for (const accountId of [id, other]) fs.mkdirSync(path.join(root, "profiles", accountId));
   const write = () => fs.writeFileSync(path.join(root, "index.json"), JSON.stringify(registry)); write();
-  const results = await Promise.all([manager.getUsage(), manager.getUsage()]);
+  const results = await Promise.all([manager.getUsage(undefined, true), manager.getUsage(undefined, true)]);
   assert.equal(calls, 1); assert.equal(results[0]!.accountId, id); assert.deepEqual(results[0], results[1]);
   await manager.getUsage(undefined, true); assert.equal(calls, 1, "manual refresh is throttled for 5 seconds");
-  await manager.getUsage(other); assert.equal(calls, 2); assert.equal(JSON.parse(fs.readFileSync(path.join(root, "index.json"), "utf8")).activeAccountId, id);
+  await manager.getUsage(other, true); assert.equal(calls, 2); assert.equal(JSON.parse(fs.readFileSync(path.join(root, "index.json"), "utf8")).activeAccountId, id);
   now += 61_000; held = true;
-  const pending = manager.getUsage(); await new Promise(resolve => setImmediate(resolve));
+  const pending = manager.getUsage(undefined, true); await new Promise(resolve => setImmediate(resolve));
   registry.activeAccountId = other; write(); release!(snapshot(id));
   assert.equal((await pending).state, "unavailable");
   const deletion = manager.getUsage(other, true); await new Promise(resolve => setImmediate(resolve));
@@ -82,9 +82,33 @@ test("account deletion waits for the read-only CLI to exit so credentials cannot
   t.after(() => { manager.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const profile = path.join(root, "profiles", id); fs.mkdirSync(profile);
   fs.writeFileSync(path.join(root, "index.json"), JSON.stringify({ version: 1, activeAccountId: id, accounts: [{ id, label: "fixture", email: null, createdAt: new Date().toISOString(), lastUsedAt: null }] }));
-  const reading = manager.getUsage(); await new Promise(resolve => setImmediate(resolve));
+  const reading = manager.getUsage(undefined, true); await new Promise(resolve => setImmediate(resolve));
   await assert.rejects(manager.delete(id), /正在读取此账号用量/);
   assert.equal(fs.existsSync(profile), true);
   release!(snapshot(id)); await reading;
   const deleted = await manager.delete(id); assert.equal(deleted.accounts.length, 0); assert.equal(fs.existsSync(profile), false);
+});
+
+test("ordinary quota reads never await collection; task-triggered refresh persists successful data across restart and failures", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-persist-")), id = crypto.randomUUID();
+  let calls = 0, now = Date.parse("2026-11-30T00:00:00Z"), fail = false;
+  let release: (() => void) | undefined;
+  const options = { root, executable: () => process.execPath, assertSwitchAllowed() {}, now: () => new Date(now),
+    readUsage: async () => { calls++; if (fail) throw Error("upstream unavailable"); await new Promise<void>(resolve => { release = resolve; }); return snapshot(id); } };
+  let manager = new GeminiAccountManager(options);
+  t.after(() => { manager.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  fs.mkdirSync(path.join(root, "profiles", id));
+  fs.writeFileSync(path.join(root, "index.json"), JSON.stringify({ version: 1, activeAccountId: id, accounts: [{ id, label: "test", email: null, createdAt: new Date(now).toISOString(), lastUsedAt: null }] }));
+  assert.equal((await manager.getUsage()).quotaUpdatedAt, null); assert.equal(calls, 0);
+  manager.refreshUsageInBackground(); manager.refreshUsageInBackground();
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(calls, 1);
+  assert.equal((await manager.getUsage()).quotaUpdatedAt, null, "unresolved upstream does not block cached reads");
+  const completion = manager.getUsage(undefined, true); release!(); await completion;
+  manager.close(); manager = new GeminiAccountManager(options);
+  assert.deepEqual(await manager.getUsage(), snapshot(id)); assert.equal(calls, 1, "restart reads disk without CLI");
+  now += 300_000; fail = true;
+  const failed = await manager.getUsage(undefined, true);
+  assert.equal(failed.state, "error"); assert.equal(failed.quotaUpdatedAt, snapshot(id).quotaUpdatedAt);
+  assert.deepEqual(failed.groups, snapshot(id).groups); assert.equal(failed.creditsUpdatedAt, snapshot(id).creditsUpdatedAt);
+  assert.deepEqual(await manager.getUsage(), failed);
 });

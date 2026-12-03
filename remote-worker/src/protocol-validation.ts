@@ -179,7 +179,7 @@ function thread(value: unknown): value is ThreadSnapshot {
       && (item.files === undefined || stringArray(item.files, 200, 2_000)) && shortString(item.createdAt, 80, 1));
 }
 
-function antigravityUsage(value: unknown): boolean {
+export function antigravityUsage(value: unknown): boolean {
   const numberOrNull = (n: unknown, max = Number.MAX_SAFE_INTEGER) => n === null || (typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= max);
   const date = (v: unknown) => typeof v === "string" && v.length <= 80 && /^\d{4}-\d{2}-\d{2}T/.test(v) && Number.isFinite(Date.parse(v));
   return record(value) && exactKeys(value, ["accountId", "state", "checkedAt", "quotaUpdatedAt", "creditsUpdatedAt", "groups", "remainingCredits", "error"])

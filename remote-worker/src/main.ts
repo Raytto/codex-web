@@ -1,3 +1,4 @@
+import { GeminiSteerReceipts } from "./gemini-steer-receipts.js";
 import { fileURLToPath } from "node:url";
 import { engineForModel } from "./agent-engine.js";
 import { startAntigravityTurn } from "./antigravity-client.js";
@@ -37,7 +38,7 @@ import { RemoteCodexAccountManager } from "./codex-accounts.js";
 import { uploadFile } from "./file-upload.js";
 
 type Config = { serverWsUrl: string; serverHttpUrl: string; enrollmentToken: string; machineName: string; workerId: string; capacity: number; stateRoot?: string; codexRuntimePath?: string; sourceRoot?: string; workerUpdateTaskName?: string };
-type ActiveRun = { request: RunRequest; controller: AbortController; execution?: Pick<CodexExecution, "result" | "steer" | "interrupt">; changedFiles: Set<string> };
+type ActiveRun = { geminiSteers?: GeminiSteerReceipts; request: RunRequest; controller: AbortController; execution?: Pick<CodexExecution, "result" | "steer" | "interrupt">; changedFiles: Set<string> };
 type WorkerRelease = { version: string; ref: string | null; commit: string | null };
 const execFileAsync = promisify(execFile);
 const OUTBOX_ACTIVITY_BUDGET = 8 * 1024 * 1024;
@@ -106,7 +107,7 @@ function connect(): void {
     type: "hello", protocolVersion: PROTOCOL_VERSION, workerId: config.workerId, machineName: config.machineName,
     enrollmentToken: config.enrollmentToken, platform: `${process.platform}-${process.arch}`,
     workerVersion: WORKER_VERSION, workerRelease: workerRelease().ref, workerCommit: workerRelease().commit,
-    capabilities: { completeWorkflows: true, nodeTransfers: true, deviceCredentials: true, workerUpdate: Boolean(config.workerUpdateTaskName), waitAutomation: true, capacityConfig: true, dynamicWaitTool: true, agentTurnContext: true, accountSkills: true, titleAgent: true, geminiTitleAgent: true, codexAccounts: true, geminiAccounts: true, geminiUsage: true, threadLifecycle: true, threadRolloutSize: true },
+    capabilities: { completeWorkflows: true, nodeTransfers: true, deviceCredentials: true, workerUpdate: Boolean(config.workerUpdateTaskName), waitAutomation: true, capacityConfig: true, dynamicWaitTool: true, agentTurnContext: true, accountSkills: true, titleAgent: true, geminiTitleAgent: true, codexAccounts: true, geminiAccounts: true, geminiUsage: true, geminiUsageCached: true, geminiSteering: true, threadLifecycle: true, threadRolloutSize: true },
     codexVersion: runtimeManager.snapshot().installedVersion, capacity: config.capacity,
   }));
   socket.on("message", (data, isBinary) => {
@@ -355,6 +356,7 @@ async function steerRun(message: Extract<ServerMessage, { type: "steer" }>): Pro
     return;
   }
   try {
+    const perform = async () => {
     const uploadRoot = path.join(stateRoot, "runs", message.jobId, "uploads");
     fs.mkdirSync(uploadRoot, { recursive: true });
     const localAttachments: Array<{ name: string; path: string; mimeType: string }> = [];
@@ -372,9 +374,12 @@ async function steerRun(message: Extract<ServerMessage, { type: "steer" }>): Pro
       localAttachments.push({ name: attachment.name, path: destination, mimeType: attachment.mimeType });
     }
     const steerInput = message.turnContext
-      ? buildRemoteSteerPrompt(message.turnContext.userPrompt, localAttachments, message.turnContext.imageInput)
+      ? buildRemoteSteerPrompt(message.turnContext.userPrompt, localAttachments, run.request.selection.model.startsWith("antigravity:") ? "path_only" : message.turnContext.imageInput)
       : buildRemoteSteerPrompt(message.prompt, localAttachments, "preload");
-    const turnId = await run.execution.steer(steerInput.prompt, steerInput.imagePaths);
+    return await run.execution!.steer(steerInput.prompt, steerInput.imagePaths);
+    };
+    const turnId = run.request.selection.model.startsWith("antigravity:")
+      ? await (run.geminiSteers ??= new GeminiSteerReceipts()).run(message.requestId, perform) : await perform();
     sendEvent(message.jobId, { type: "steer_completed", requestId: message.requestId, turnId });
   } catch (error) {
     sendEvent(message.jobId, { type: "steer_failed", requestId: message.requestId, message: error instanceof Error ? error.message : "引导失败" });

@@ -142,19 +142,21 @@ test("first queued Gemini and Codex requests use the same Codex title engine", a
     assert.deepEqual(instance.db.listMessages(codexId).map(message => message.content), ["整理季度销售记录", "继续整理销售记录"]);
     assert.deepEqual(instance.db.getPendingPrompt(pendingId), saved, "steering Codex leaves the Gemini request queued");
   });
-  await t.test("AGY steering is rejected before dispatch and preserves its queued message and attachment", async () => {
+  await t.test("AGY steering preserves attachment ownership, records same Job and retries idempotently", async () => {
     instance.db.updateJob(gemini.body.job.id, "running");
-    const steerCalls = t.mock.method(instance.runner, "steer", async () => "must-not-dispatch");
+    const steerCalls = t.mock.method(instance.runner, "steer", async () => "acp-fixture-receipt");
     const pending = await owner.post(`/api/conversations/${geminiId}/messages`).set("X-CSRF-Token", csrf)
-      .field("message", "下一轮读取附件").field("model", model).field("reasoningEffort", "high")
+      .field("message", "运行中读取附件").field("model", model).field("reasoningEffort", "high")
       .attach("files", Buffer.from("preserve-me"), { filename: "context.txt", contentType: "text/plain" }).expect(202);
     const saved = instance.db.getPendingPrompt(pending.body.pendingPrompt.id)!;
-    const response = await owner.post(`/api/conversations/${geminiId}/pending-prompts/${saved.id}/steer`).set("X-CSRF-Token", csrf).expect(409);
-    assert.equal(response.body.code, "LIVE_STEERING_UNAVAILABLE");
-    assert.match(response.body.error, /Antigravity.*不支持运行中引导/);
-    assert.equal(steerCalls.mock.callCount(), 0);
-    assert.deepEqual(instance.db.getPendingPrompt(saved.id), saved);
-    assert.equal(saved.files.length, 1);
+    const url = `/api/conversations/${geminiId}/pending-prompts/${saved.id}/steer`;
+    const response = await owner.post(url).set("X-CSRF-Token", csrf).expect(200);
+    const repeated = await owner.post(url).set("X-CSRF-Token", csrf).expect(200);
+    assert.deepEqual(repeated.body, response.body);
+    assert.equal(steerCalls.mock.callCount(), 1);
+    assert.equal(instance.db.getPendingPrompt(saved.id), undefined);
+    assert.equal(instance.db.getFile(saved.files[0]!.id)?.message_id, response.body.message.id);
+    assert.equal(instance.db.sqlite.prepare('SELECT job_id FROM remote_steered_inputs WHERE message_id=?').get(response.body.message.id)!.job_id, gemini.body.job.id);
   });
   await t.test("a changed effort remains queued instead of being silently ignored by live steering", async () => {
     const effort = available.body.models.find((entry: { id: string }) => entry.id === codexModel).reasoningEfforts.find((entry: string) => entry !== codexEffort);

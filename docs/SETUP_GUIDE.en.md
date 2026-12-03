@@ -1,6 +1,6 @@
 # From the minimum install to a complete workstation
 
-[中文详细步骤](SETUP_GUIDE.zh-CN.md) · [Quick start](../README.en.md#quick-start) · [Upgrade checks](UPGRADE_20261108.md)
+[中文详细步骤](SETUP_GUIDE.zh-CN.md) · [Quick start](../README.en.md#quick-start) · [Upgrade checks](UPGRADE_20261203.md)
 
 Start with a working password login and a real text task. Enable optional services individually, using your own accounts, paths and keys. This repository contains no account state, device bindings, personal memories or cloud backups. “Settings” means the personal settings menu in Codex Web; the container, host bridge and remote computers are separate execution locations.
 
@@ -54,7 +54,7 @@ CODEX_WEB_LIVE_VOICE=marin
 CODEX_WEB_LIVE_PROXY_URL=
 ```
 
-Mount/create that private file yourself. The optional proxy is operator-selected; a failed configured proxy does not silently fall back to direct access. Recreate app and verify connection feedback, continuous input, playback interruption, a small delegated task and hang-up. Ordinary project calls submit work to their original conversation; Dot calls delegate through its ledger. Hanging up does not cancel tasks. “Stop speaking” affects playback; explicit cancellation affects execution. Codex live steering requires the active model/effort; Antigravity additions wait for the next turn. Disable with `CODEX_WEB_LIVE_ENABLED=false` and recreate app, retaining text history and tasks.
+Mount/create that private file yourself. The optional proxy is operator-selected; a failed configured proxy does not silently fall back to direct access. Recreate app and verify connection feedback, continuous input, playback interruption, a small delegated task and hang-up. Ordinary project calls submit work to their original conversation; Dot calls delegate through its ledger. Hanging up does not cancel tasks. “Stop speaking” affects playback; explicit cancellation affects execution. Codex live steering requires the active model/effort; Antigravity supports live guidance with Worker 1.22.8 and the pinned 1.5.20 CLI; older nodes queue additions. See [ACP](GEMINI_ACP.md). Disable with `CODEX_WEB_LIVE_ENABLED=false` and recreate app, retaining text history and tasks.
 
 ## Remote computers and Google models
 
@@ -82,7 +82,7 @@ Verify a synthetic preference, its sources, the recorded provider/model and late
 
 Use [storage lifecycle setup](STORAGE_LIFECYCLE.md) for age keys, drive authorization, maintenance and portable recovery. Catalogue entries are metadata; restore a registered cold file before reading it. Test round trips in isolated data and an empty destination before scheduling archival. Keep encryption identity recovery separate from the cloud backup. Base installs still need consistent local backups.
 
-For every upgrade: preserve edits → back up state and `.env` → record old commit/image → pull main → build → initialize/start → login/text task/file checks → validate retained state → test enabled integrations → restore drill. Never open a migrated database with an incompatible old image; restore the matching state snapshot with the old image. See [build/rollback](BUILD_AND_STORAGE.md) and [this release's migration boundaries](UPGRADE_20261108.md). Synthetic protocol tests do not prove real paid API calls, physical-device audio or Worker upgrades.
+For every upgrade: preserve edits → back up state and `.env` → record old commit/image → pull main → build → initialize/start → login/text task/file checks → validate retained state → test enabled integrations → restore drill. Never open a migrated database with an incompatible old image; restore the matching state snapshot with the old image. See [build/rollback](BUILD_AND_STORAGE.md) and [this release's migration boundaries](UPGRADE_20261203.md). Synthetic protocol tests do not prove real paid API calls, physical-device audio or Worker upgrades.
 
 
 For explicit host setup, verification and shutdown, see [per-task memory protection](TASK_MEMORY_GUARD.md).

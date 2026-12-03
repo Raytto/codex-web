@@ -351,6 +351,7 @@ class AppServerTurnClient {
       this.streamingAgentText = `${this.streamingAgentText}${delta}`.slice(-100_000);
       this.callbacks.onProgress({
         kind: "assistant_stream",
+        _ppStreamItem: itemId,
         label: "正在生成回答",
         detail: sanitizeAgentMarkdown(this.streamingAgentText),
       });

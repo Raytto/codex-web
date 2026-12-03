@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { getEncoding } from "js-tiktoken";
 
@@ -39,7 +40,7 @@ const RETRIEVAL_STOP_TERMS = new Set([
   "the", "and", "for", "with", "this", "that", "from", "into", "user", "task", "current", "please",
 ]);
 
-export type PersonalContextSnapshot = { content: string; revision: number };
+export type PersonalContextSnapshot = { content: string; revision: number; fingerprint: string };
 
 export function loadPersonalContextForTurn(
   libraryRoot: string,
@@ -47,13 +48,14 @@ export function loadPersonalContextForTurn(
   knownRevision = 0,
   currentRevision?: number,
   userPrompt = "",
+  acceptedFingerprint?: string | null,
 ): PersonalContextSnapshot | undefined {
-  const snapshot = loadPersonalContextSnapshot(libraryRoot, userPrompt);
-  if (!snapshot) return undefined;
+  const source = readPersonalContext(libraryRoot);
+  if (!source) return undefined;
   const revision = typeof currentRevision === "number" && Number.isSafeInteger(currentRevision) && currentRevision >= 0
-    ? Math.max(snapshot.revision, currentRevision)
-    : snapshot.revision;
-  return codexThreadId && knownRevision >= revision ? undefined : { ...snapshot, revision };
+    ? Math.max(source.revision, currentRevision) : source.revision;
+  if (codexThreadId && knownRevision >= revision && (acceptedFingerprint === undefined || acceptedFingerprint === source.fingerprint)) return undefined;
+  return renderPersonalContext(source, revision, userPrompt);
 }
 
 export function loadInitialPersonalContext(libraryRoot: string, codexThreadId?: string | null, userPrompt = ""): string | undefined {
@@ -65,10 +67,19 @@ export function loadPersonalContext(libraryRoot: string, userPrompt = ""): strin
 }
 
 export function loadPersonalContextSnapshot(libraryRoot: string, userPrompt = ""): PersonalContextSnapshot | undefined {
-  const personalRoot = path.resolve(libraryRoot, PERSONAL_DIRECTORY);
-  if (!isRegularFile(path.join(personalRoot, ENABLED_MARKER))) return undefined;
+  const source = readPersonalContext(libraryRoot);
+  return source && renderPersonalContext(source, source.revision, userPrompt);
+}
 
-  const sections: ContextSection[] = [];
+type ContextSource = { files: Array<[ContextFileName, string]>; revision: number; fingerprint: string };
+
+function readPersonalContext(libraryRoot: string): ContextSource | undefined {
+  const personalRoot = path.resolve(libraryRoot, PERSONAL_DIRECTORY);
+  let enabled;
+  try { enabled = fs.lstatSync(path.join(personalRoot, ENABLED_MARKER), { bigint: true }); }
+  catch { return undefined; }
+  if (!enabled?.isFile()) return undefined;
+  const files: ContextSource["files"] = [];
   let revision = 0;
   for (const fileName of CONTEXT_FILES) {
     const filePath = path.join(personalRoot, fileName);
@@ -76,11 +87,20 @@ export function loadPersonalContextSnapshot(libraryRoot: string, userPrompt = ""
     const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "").trim().slice(0, MAX_FILE_CHARACTERS);
     if (!raw) continue;
     if (fileName === "AUTO.md") {
-      const parsedRevision = Number(raw.match(/^revision:\s*(\d+)\s*$/m)?.[1] ?? 0);
-      if (Number.isSafeInteger(parsedRevision) && parsedRevision >= 0) revision = parsedRevision;
+      const parsed = Number(raw.match(/^revision:\s*(\d+)\s*$/m)?.[1] ?? 0);
+      if (Number.isSafeInteger(parsed) && parsed >= 0) revision = parsed;
     }
-    sections.push(...splitMarkdownSections(fileName, raw));
+    files.push([fileName, raw]);
   }
+  // Hash the exact bounded inputs used below, including enable-marker identity.
+  const fingerprint = createHash("sha256").update(JSON.stringify([
+    "personal-context-v1", personalRoot, String(enabled.ino), String(enabled.ctimeNs), files,
+  ])).digest("hex");
+  return { files, revision, fingerprint };
+}
+
+function renderPersonalContext(source: ContextSource, revision: number, userPrompt: string): PersonalContextSnapshot | undefined {
+  const sections = source.files.flatMap(([fileName, raw]) => splitMarkdownSections(fileName, raw));
   if (!sections.length) return undefined;
 
   const coreSections = selectCoreSections(sections);
@@ -99,7 +119,7 @@ export function loadPersonalContextSnapshot(libraryRoot: string, userPrompt = ""
     ...(core ? ["## 常驻偏好与边界", core] : []),
     ...(relevant ? ["## 与本轮相关的背景", relevant] : []),
     "</codex_web_personal_context>",
-  ].join("\n\n"), revision };
+  ].join("\n\n"), revision, fingerprint: source.fingerprint };
 }
 
 export function personalContextTokenCount(value: string): number {

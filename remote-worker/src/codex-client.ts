@@ -1,3 +1,4 @@
+import { probeTextTools, classifyTextToolFailure, textToolInstructions, TEXT_TOOL_LABELS, type TextToolDiagnostic } from "./text-tools.js";
 import { choiceMetadata } from "./conversation-choices.js";
 import { WORKFLOW_TOOL_NAME, WORKFLOW_TOOL_SPEC, callWorkflowTool } from "./workflow-tool.js";
 import { NODE_TRANSFER_TOOL_NAME, NODE_TRANSFER_TOOL_SPEC, callNodeTransferTool } from "./node-transfer-tool.js";
@@ -120,7 +121,7 @@ export class CodexExecution {
         cwd: this.options.cwd,
         approvalPolicy: "never",
         sandbox: "danger-full-access",
-        developerInstructions: remoteThreadInstructions(),
+        developerInstructions: remoteThreadInstructions() + (this.options.optionalCapabilities.workTextTools ? "\n" + textToolInstructions() : ""),
         config: {
           model_reasoning_summary: "auto",
           hide_agent_reasoning: false,
@@ -143,13 +144,21 @@ export class CodexExecution {
       if (!thread?.id) throw new Error("Codex app-server did not return a thread id");
       this.threadId = thread.id;
       this.callbacks.onThreadStarted(thread.id);
-      const input = makeUserInput(this.options.prompt, this.options.imagePaths);
+      const diagnostic = this.options.optionalCapabilities.workTextTools ? await this.checkTextTools(thread.id) : undefined;
+      if (this.terminal || this.cancellationRequested) return;
+      const input = makeUserInput((diagnostic ? `<pp_agent_text_tools>\n${TEXT_TOOL_LABELS[diagnostic.state]}；目录工具数 ${diagnostic.toolCount}，实际业务访问仍须查询验证。\n</pp_agent_text_tools>\n\n` : "") + this.options.prompt, this.options.imagePaths);
       const turn = await this.startupRequest("turn/start", { threadId: thread.id, input, model: this.options.model, effort: this.options.reasoningEffort, cwd: this.options.cwd, approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" } }, "正在启动远端回合") as { turn?: { id?: string } };
       if (this.terminal || this.cancellationRequested) return;
       if (!turn.turn?.id) throw new Error("Codex app-server did not start a turn");
       this.turnId = turn.turn.id;
       this.callbacks.onProgress({ kind: "input_accepted", threadId: thread.id, turnId: turn.turn.id });
     } catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); }
+  }
+
+  private async checkTextTools(threadId: string): Promise<TextToolDiagnostic> {
+    const diagnostic = await probeTextTools((method, params) => this.request(method, params), threadId);
+    if (!this.terminal) this.callbacks.onProgress({ kind: "status", label: TEXT_TOOL_LABELS[diagnostic.state], textToolState: diagnostic.state, toolCount: diagnostic.toolCount });
+    return diagnostic;
   }
 
   private request(method: string, params: JsonObject): Promise<unknown> {
@@ -214,6 +223,10 @@ export class CodexExecution {
       this.registerSubagent(item);
       if (item.type === "agentMessage" && method === "item/completed" && typeof item.text === "string") this.finalResponse = item.text;
       for (const changed of changedFilePaths(params)) this.callbacks.onChangedFile(changed);
+      if (this.options.optionalCapabilities.workTextTools && method === "item/completed" && item.type === "mcpToolCall" && /lg[-_]text/i.test(String(item.server ?? ""))) {
+        const state = classifyTextToolFailure({ status: item.status, result: item.result, error: item.error });
+        if (state) this.callbacks.onProgress({ kind: "status", label: TEXT_TOOL_LABELS[state], textToolState: state });
+      }
       const progress = summarizeCodexItem(item, method === "item/completed"); if (progress) this.callbacks.onProgress(progress);
       return;
     }

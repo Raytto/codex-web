@@ -34,7 +34,7 @@ export function antigravityToolProgress(name: string, parameters: Parameters, do
     kind: "command", label: label("正在执行本机处理步骤", "本机处理步骤完成", "本机处理步骤失败"),
     detail: safeProgressText(value("CommandLine", "command"), 1000),
   };
-  if (["write_to_file", "replace_file_content", "multi_replace_file_content"].includes(name)) return {
+  if (["write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"].includes(name)) return {
     kind: "file", label: label("正在更新文件", "已更新文件", "文件更新失败"), files: file() ? [file()] : [],
   };
   if (name === "call_mcp_tool") {

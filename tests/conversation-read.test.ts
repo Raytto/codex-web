@@ -1,0 +1,38 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { AppDatabase, LEGACY_USER_ID } from "../server/db.js";
+
+test("page membership, ordering and storage fields survive hydration", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "conversation-read-"));
+  const db = new AppDatabase(root);
+  t.after(() => { db.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const user = LEGACY_USER_ID;
+  const project = db.createProject("project", user, "project", root);
+  const create = (id: string) => db.createConversation(id, "title_%", undefined, user, project.id);
+  for (const id of ["pinned", "cold", "last", "archived", "deleted"]) create(id);
+  db.sqlite.exec(`UPDATE conversations SET sidebar_order=2;
+    UPDATE conversations SET pinned_at='time' WHERE id='pinned';
+    UPDATE conversations SET archived_at='time' WHERE id='archived';
+    UPDATE conversations SET deleted_at='time' WHERE id='deleted';
+    UPDATE conversation_storage SET state='restoring',generation=7,revision=12 WHERE conversation_id='cold';
+    DELETE FROM conversation_storage WHERE conversation_id='pinned';`);
+  const options = { projectId: project.id, query: "_%", limit: 2 };
+  const first = db.listConversationPage(user, options);
+  assert.deepEqual(first.conversations.map(c => c.id), ["pinned", "cold"]);
+  assert.equal(first.total, 3);
+  assert.equal(first.nextOffset, 2);
+  assert.equal(first.conversations[0].cold_storage_state, "local");
+  assert.equal(first.conversations[1].cold_storage_generation, 7);
+  assert.equal(first.conversations[1].cold_storage_revision, 12);
+  const last = db.listConversationPage(user, { ...options, offset: 2 });
+  assert.deepEqual(last.conversations.map(c => c.id), ["last"]);
+  assert.equal(last.nextOffset, null);
+  assert.equal(db.listConversationPage("other-user", options).total, 0);
+  assert.deepEqual(db.listArchivedConversationPage(user, options).conversations.map(c => c.id), ["archived"]);
+  assert.deepEqual(db.listStoredConversationSelections(), []);
+  db.sqlite.exec("UPDATE conversations SET agent_model='stored' WHERE id IN ('last','archived','deleted')");
+  assert.deepEqual(db.listStoredConversationSelections().map(c => c.id), ["last"]);
+});

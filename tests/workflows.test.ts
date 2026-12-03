@@ -77,15 +77,57 @@ test('durable new-conversation wake belongs to original owner, not a second FIFO
  const next=db.materializePendingPrompt(triggered.pendingPrompt!.id,id(),id())!;db.updateJob(next.id,'running');finish(db,next.id);db.updateJob(b.j.id,'running');
  assert.equal(db.recordWakeEvent(plan.id,'event1','deadline',null,id()).status,'duplicate');
 });
-test('pending or armed work and stale revisions prevent completion; late input cancels closing',t=>{
- const {db,job}=fixture(t);const a=job();db.updateJob(a.j.id,'running');const old=db.workflows.assertJob(a.j.id);
- const p=db.createPendingPrompt(id(),a.c.id,'extra',selection);
+for (const capacity of [1,-1]) test(`queued inputs do not downgrade completed work (capacity ${capacity})`,t=>{
+ const {db,root,job}=fixture(t,capacity);const a=job();db.updateJob(a.j.id,'running');const old=db.workflows.assertJob(a.j.id);
+ const p=db.createPendingPrompt(id(),a.c.id,'next task',selection);
  assert.throws(()=>db.workflows.requestClose(a.j.id,old.revision,evidence),/状态已变化/);
- assert.throws(()=>db.workflows.requestClose(a.j.id,db.workflows.assertJob(a.j.id).revision,evidence),/仍有排队/);
- db.sqlite.prepare('DELETE FROM pending_prompts WHERE id=?').run(p.id);
  db.workflows.requestClose(a.j.id,db.workflows.assertJob(a.j.id).revision,evidence);
- db.createPendingPrompt(id(),a.c.id,'another extra',selection);db.finishJob(a.j.id,a.c.id,'completed');db.workflows.settled(a.j.id);
- assert.equal(db.workflows.forConversation(a.c.id)?.state,'active');
+ const late=db.createPendingPrompt(id(),a.c.id,'late next task',selection);
+ const queued=job(a.c.id);
+ assert.equal(db.workflows.get(old.id)!.state,'closing');
+ assert.ok(db.workflows.get(old.id)!.evidence);
+ assert.throws(()=>db.updateJob(queued.j.id,'running'),/WORKFLOW_CLOSED/);
+ db.finishJob(a.j.id,a.c.id,'completed');db.workflows.settled(a.j.id);db.workflows.settled(a.j.id);
+ assert.equal(db.workflows.get(old.id)!.state,'completed');
+ const successor=db.workflows.forConversation(a.c.id)!;
+ assert.notEqual(successor.id,old.id);assert.equal(successor.state,'queued');
+ assert.equal(db.workflows.forEntity('pending',p.id)!.id,successor.id);
+ assert.equal(db.workflows.forEntity('pending',late.id)!.id,successor.id);
+ assert.equal(db.workflows.forEntity('job',queued.j.id)!.id,successor.id);
+ const reopened=new AppDatabase(root,undefined,false);
+ try {assert.equal(reopened.workflows.get(old.id)!.state,'completed');reopened.updateJob(queued.j.id,'running');}
+ finally {reopened.close();}
+ assert.equal(db.getPendingPrompt(p.id)!.content,'next task');
+});
+test('guidance actually delivered to the current execution invalidates completion',t=>{
+ const {db,job}=fixture(t);const a=job();db.updateJob(a.j.id,'running');
+ db.workflows.requestClose(a.j.id,db.workflows.assertJob(a.j.id).revision,evidence);
+ const p=db.createPendingPrompt(id(),a.c.id,'current correction',selection);
+ assert.ok(db.materializeSteeredPrompt(p.id,id()));
+ assert.equal(db.workflows.assertJob(a.j.id).state,'active');
+ assert.equal(db.workflows.assertJob(a.j.id).evidence,null);
+ finish(db,a.j.id);
+});
+test('armed and triggered continuations still block closing, ordinary queued work stays intact',t=>{
+ const {db,job}=fixture(t);const a=job();db.updateJob(a.j.id,'running');
+ const plan=db.createWakePlan({id:id(),conversationId:a.c.id,createdByJobId:a.j.id,mode:'time',label:'verify',deadlineAt:new Date(Date.now()+10000).toISOString(),successPrompt:'verify',failurePrompt:'verify',timeoutPrompt:'verify',selection});
+ const close=()=>db.workflows.requestClose(a.j.id,db.workflows.assertJob(a.j.id).revision,evidence);
+ assert.throws(close,/本任务仍有续跑/);
+ const triggered=db.recordWakeEvent(plan.id,'event1','deadline',null,id());
+ assert.throws(close,/本任务仍有续跑/);
+ const continuation=db.materializePendingPrompt(triggered.pendingPrompt!.id,id(),id())!;
+ assert.throws(close,/本任务仍有续跑/);
+ db.finishJob(a.j.id,a.c.id,'completed');db.workflows.settled(a.j.id);
+ db.updateJob(continuation.id,'running');finish(db,continuation.id);
+ assert.equal(db.workflows.forEntity('job',a.j.id)!.state,'completed');
+});
+test('unsuccessful execution never splits queued work or reports completion',t=>{
+ const {db,job}=fixture(t);const a=job();db.updateJob(a.j.id,'running');const w=db.workflows.assertJob(a.j.id);
+ const p=db.createPendingPrompt(id(),a.c.id,'next',selection);
+ db.workflows.requestClose(a.j.id,db.workflows.assertJob(a.j.id).revision,evidence);
+ db.finishJob(a.j.id,a.c.id,'failed');db.workflows.settled(a.j.id);
+ assert.equal(db.workflows.get(w.id)!.state,'blocked');
+ assert.equal(db.workflows.forEntity('pending',p.id)!.id,w.id);
 });
 test('second database connection cannot take a slot; restart preserves owner and requires exit reconciliation',t=>{
  const {db,root,job}=fixture(t);const a=job(),b=job();db.updateJob(a.j.id,'running');

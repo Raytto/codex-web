@@ -11,6 +11,7 @@ export type LegacyGeneration = {
   kind:'conversation'|'voice'|'reader'; subject_id:string; generation:number; user_id:string;
   manifest_json:string; manifest_sha256:string; remote_drive:string; remote_path:string; archive_sha256:string;
   archive_bytes:number; verified_at:number; isolated_path:string|null; isolated_at:number|null; purge_started_at:number|null; released_at:number|null; blocked_reason:string|null;
+  retry_priority?:number;
 };
 const hash=(s:string)=>crypto.createHash('sha256').update(s).digest('hex');
 const time=(s:unknown)=>typeof s==='string' && Number.isFinite(Date.parse(s)) ? Date.parse(s) : null;
@@ -70,10 +71,12 @@ export function importLegacyIsolation(db:DatabaseSync):{imported:number;issues:A
 
 export function legacyIsolationDue(db:DatabaseSync,now=Date.now(),graceDays=3):LegacyGeneration[]{
   if(!Number.isFinite(graceDays)||graceDays<3)throw new Error('legacy_grace_too_short');
-  return db.prepare(`SELECT * FROM storage_legacy_generations WHERE released_at IS NULL AND isolated_path IS NOT NULL
+  return db.prepare(`SELECT *,CASE WHEN EXISTS(SELECT 1 FROM storage_issues
+    WHERE scope='legacy-purge' AND source_key=kind||':'||subject_id||':'||generation AND resolved_at IS NULL AND last_seen_at<?) THEN 0 ELSE 1 END AS retry_priority
+    FROM storage_legacy_generations WHERE released_at IS NULL AND isolated_path IS NOT NULL
     AND COALESCE(blocked_reason,'')!='storage_original_host_not_present'
-    AND isolated_at<=? ORDER BY COALESCE((SELECT last_seen_at FROM storage_issues
-     WHERE scope='legacy-purge' AND source_key=kind||':'||subject_id||':'||generation AND resolved_at IS NULL),0),isolated_at`).all(now-graceDays*STORAGE_DAY) as LegacyGeneration[];
+    AND isolated_at<=? ORDER BY retry_priority,COALESCE((SELECT last_seen_at FROM storage_issues
+     WHERE scope='legacy-purge' AND source_key=kind||':'||subject_id||':'||generation AND resolved_at IS NULL),0),isolated_at`).all(now-STORAGE_DAY,now-graceDays*STORAGE_DAY) as LegacyGeneration[];
 }
 
 /** Existing subject lock is required. Caller reconciles live activity and
@@ -94,8 +97,23 @@ export function purgeLegacyGeneration(db:DatabaseSync,row:LegacyGeneration,optio
     else expected=path.join(root,row.subject_id,String(row.generation));
     if(expected!==current.isolated_path || safeStorageMember(root,path.relative(root,expected))!==expected)throw new Error('legacy_isolation_path_mismatch');
     if(!fs.existsSync(expected)){
-      // No claimed byte release for an absent legacy copy. Keep its cloud proof.
-      db.prepare('UPDATE storage_legacy_generations SET released_at=?,blocked_reason=NULL WHERE kind=? AND subject_id=? AND generation=?').run(now,row.kind,row.subject_id,row.generation);
+      // Absence is not release evidence. Old purgers recorded their exact
+      // subject/generation before removing a renamed trash path; require that
+      // audit and no surviving trash, or our own durable removal intent.
+      const table=row.kind==='conversation'?'conversation_storage_audit':row.kind==='voice'?'voice_recording_storage_audit':'reading_storage_audit';
+      const idColumn=row.kind==='conversation'?'conversation_id':row.kind==='voice'?'transcription_id':'version_id';
+      const prior=db.prepare(`SELECT created_at FROM ${table} WHERE ${idColumn}=? AND generation=? AND action='local_isolation_purged' ORDER BY created_at DESC LIMIT 1`).get(row.subject_id,row.generation);
+      const priorAt=time(prior?.created_at),parent=path.dirname(expected),base=path.basename(expected);
+      const trash=fs.existsSync(parent)&&fs.readdirSync(parent).some(name=>name.startsWith(`.purged-${base}-`)||name.startsWith(`${base}.purged-`));
+      if(trash)throw new Error('legacy_isolation_trash_pending');
+      if(!current.purge_started_at&&(!priorAt||priorAt<current.isolated_at+3*STORAGE_DAY||priorAt>now))throw new Error('legacy_isolation_missing_unexplained');
+      db.exec('SAVEPOINT legacy_release_reconcile');
+      try{
+        db.prepare('UPDATE storage_legacy_generations SET released_at=?,blocked_reason=NULL WHERE kind=? AND subject_id=? AND generation=?').run(now,row.kind,row.subject_id,row.generation);
+        db.prepare('INSERT INTO storage_audit(user_id,item_id,version_id,action,at,bytes,details_json) VALUES(?,NULL,NULL,?,?,0,?)')
+          .run(row.user_id,'legacy_release_reconciled',now,JSON.stringify({kind:row.kind,id:row.subject_id,generation:row.generation,historicalPurgeAt:priorAt,purgeStartedAt:current.purge_started_at,alreadyMissing:true}));
+        db.exec('RELEASE legacy_release_reconcile');
+      }catch(error){db.exec('ROLLBACK TO legacy_release_reconcile; RELEASE legacy_release_reconcile');throw error;}
       return {releasedBytes:0,alreadyMissing:true};
     }
     const entries:Array<{relative:string;size:number;sha256:string}>=row.kind==='voice'?[{relative:'',size:m.size,sha256:m.sha256}]:m.entries.map((e:{kind?:string;relativePath:string;size:number;sha256:string})=>({

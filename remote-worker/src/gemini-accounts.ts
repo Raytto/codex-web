@@ -1,3 +1,4 @@
+import { antigravityUsage } from "./protocol-validation.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -39,6 +40,8 @@ export class GeminiAccountManager {
   private readonly now: () => Date;
   private closed = false;
   private provisionedExecutable: string | null = null;
+  private readonly usageTimer: ReturnType<typeof setInterval>;
+  private readonly usageStartup: ReturnType<typeof setTimeout>;
 
   constructor(private readonly options: Options) {
     this.root = path.resolve(options.root);
@@ -47,6 +50,28 @@ export class GeminiAccountManager {
     this.index = path.join(this.root, "index.json");
     this.now = options.now ?? (() => new Date());
     for (const directory of [this.root, this.profiles, this.loginsRoot]) privateDirectory(directory);
+    // Only sanitized quota data is persisted, next to this node's private registry.
+    try {
+      const saved = JSON.parse(fs.readFileSync(path.join(this.root, "usage-cache.json"), "utf8"));
+      for (const entry of this.readRegistry().accounts) {
+        const item = saved[entry.id];
+        if (item?.value?.accountId === entry.id && antigravityUsage(item.value)
+          && Number.isFinite(item.readAt)) this.usageCache.set(entry.id, item);
+      }
+    } catch { /* First use or an invalid snapshot: retain unknown, never infer zero. */ }
+    this.usageStartup = setTimeout(() => {
+      void (async () => {
+        // A managed Worker/Host upgrade installs the pinned version for existing
+        // accounts only. New nodes still install through explicit account login.
+        if (!this.options.executable && this.readRegistry().accounts.length && !managedAntigravityExecutable(this.root)) {
+          this.provisionedExecutable = await ensureAntigravityInstalled({ root: this.root });
+        }
+        this.refreshUsageInBackground();
+      })().catch(() => undefined);
+    }, 1_000);
+    this.usageStartup.unref();
+    this.usageTimer = setInterval(() => this.refreshUsageInBackground(), 5 * 60_000);
+    this.usageTimer.unref();
     for (const name of fs.readdirSync(this.loginsRoot)) if (UUID.test(name)) fs.rmSync(path.join(this.loginsRoot, name), { recursive: true, force: true });
   }
 
@@ -141,6 +166,7 @@ export class GeminiAccountManager {
     try { if (!(await this.models(runtime))?.models.length) return null; } catch { return null; }
     // Activation/deletion may have happened while the CLI was checking credentials.
     if (this.readRegistry().activeAccountId !== runtime.accountId) return null;
+    this.refreshUsageInBackground();
     return runtime;
   }
 
@@ -154,13 +180,35 @@ export class GeminiAccountManager {
     } catch { return null; }
   }
 
+  /** Startup, task start and a five-minute timer are independent of the panel.
+   * A one-minute task-start throttle shares the same per-account in-flight read. */
+  refreshUsageInBackground(): void {
+    if (this.closed) return;
+    const id = this.readRegistry().activeAccountId;
+    if (!id) return;
+    const cached = this.usageCache.get(id);
+    if (cached && this.now().getTime() - cached.readAt < 60_000) return;
+    void this.getUsage(id, true).catch(() => undefined);
+  }
+
+  private persistUsage(): void {
+    const file = path.join(this.root, "usage-cache.json"), temporary = `${file}.${crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(Object.fromEntries(this.usageCache)), { mode: 0o600, flag: "wx" });
+      fs.renameSync(temporary, file);
+    } finally { fs.rmSync(temporary, { force: true }); }
+  }
+
   async getUsage(accountId?: string, refresh = false): Promise<AntigravityUsage> {
     if (accountId !== undefined) requireUuid(accountId);
     const registry = this.readRegistry(), id = accountId ?? registry.activeAccountId;
     if (!id || !registry.accounts.some(entry => entry.id === id)) return unavailableAntigravityUsage(null, "当前机器尚未启用 Google 账号。", this.now());
-    const executable = this.availability().executable;
-    if (!executable) return unavailableAntigravityUsage(id, "当前机器的 Antigravity 服务不可用。", this.now());
     const cached = this.usageCache.get(id);
+    // Ordinary reads never launch or wait for a CLI, including cold/expired reads.
+    if (!refresh) return cached?.value ?? unavailableAntigravityUsage(id, "暂无成功用量记录，后台将自动更新。", this.now());
+    if (this.closed) return cached?.value ?? unavailableAntigravityUsage(id, "账号管理服务正在停止。", this.now());
+    const executable = this.availability().executable;
+    if (!executable) return { ...(cached?.value ?? unavailableAntigravityUsage(id, "", this.now())), state: "error", error: "当前机器的 Antigravity 服务不可用；保留上次成功数据。" };
     const age = this.now().getTime() - (cached?.readAt ?? 0);
     // A manual refresh is still throttled; concurrent menus/account cards share
     // one probe. Failed reads retain values and their original sample times.
@@ -178,7 +226,10 @@ export class GeminiAccountManager {
         }).catch((): AntigravityUsage => ({ ...(cached?.value ?? unavailableAntigravityUsage(id, "", this.now())),
           state: "error", checkedAt: this.now().toISOString(), error: "Antigravity 用量查询未完成，请稍后刷新。已有数值为上次成功查询结果。" }))
           .then(result => {
-            if (this.readRegistry().accounts.some(entry => entry.id === id)) this.usageCache.set(id, { value: result, readAt: this.now().getTime() });
+            if (!this.closed && this.readRegistry().accounts.some(entry => entry.id === id)) {
+              this.usageCache.set(id, { value: result, readAt: this.now().getTime() });
+              this.persistUsage();
+            }
             return result;
           }).finally(() => this.usageReads.delete(id));
         this.usageReads.set(id, pending);
@@ -303,6 +354,7 @@ export class GeminiAccountManager {
       this.writeRegistry(registry);
       fs.rmSync(this.profile(id), { recursive: true, force: true });
       this.usageCache.delete(id);
+      this.persistUsage();
     } finally {if(lock!==undefined)fs.closeSync(lock);}
     return this.listAccounts();
   }
@@ -324,6 +376,7 @@ export class GeminiAccountManager {
 
   close(): void {
     this.closed = true;
+    clearInterval(this.usageTimer); clearTimeout(this.usageStartup);
     for (const login of this.logins.values()) { if (LIVE.has(login.status)) this.cancelLogin(login.id); clearTimeout(login.timer); }
   }
 
@@ -422,6 +475,7 @@ export class GeminiAccountManager {
     const temporary = `${this.index}.${crypto.randomUUID()}.tmp`;
     fs.writeFileSync(temporary, JSON.stringify(registry), { encoding: "utf8", mode: 0o600, flag: "wx" });
     fs.renameSync(temporary, this.index);
+    this.refreshUsageInBackground();
   }
 }
 

@@ -1,0 +1,26 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { AppDatabase, LEGACY_USER_ID } from '../server/db.js';
+import { GeminiUsageMirror } from '../server/gemini-usage-mirror.js';
+import { unavailableAntigravityUsage } from '../remote-worker/src/antigravity-usage.js';
+test('Gemini offline mirror persists original times, isolates owner/node/account and rejects in-flight replies after switch', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-mirror-')), db = new AppDatabase(root, undefined, false);
+  t.after(() => { db.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  let mirror = new GeminiUsageMirror(db);
+  const value = { ...unavailableAntigravityUsage('a', ''), quotaUpdatedAt: '2026-11-30T00:00:00Z', remainingCredits: 12 };
+  mirror.remember(LEGACY_USER_ID, 'node-a', undefined, value, 0);
+  mirror = new GeminiUsageMirror(db);
+  assert.equal(mirror.unavailable(LEGACY_USER_ID, 'node-a').quotaUpdatedAt, value.quotaUpdatedAt);
+  assert.equal(mirror.unavailable(LEGACY_USER_ID, 'node-a', 'a').remainingCredits, 12);
+  for (const [user, node, account] of [[LEGACY_USER_ID, 'node-b', 'a'], ['another-user', 'node-a', 'a'], [LEGACY_USER_ID, 'node-a', 'other']]) assert.equal(mirror.read(user!, node!, account!), null);
+  mirror.invalidate(LEGACY_USER_ID, 'node-a');
+  assert.equal(mirror.remember(LEGACY_USER_ID, 'node-a', undefined, value, 0).accountId, null);
+  assert.equal(mirror.read(LEGACY_USER_ID, 'node-a'), null);
+  const duringMutation = mirror.epoch(LEGACY_USER_ID, 'node-a');
+  mirror.invalidate(LEGACY_USER_ID, 'node-a');
+  assert.equal(mirror.remember(LEGACY_USER_ID, 'node-a', undefined, value, duringMutation).accountId, null);
+  assert.equal(mirror.read(LEGACY_USER_ID, 'node-a'), null);
+});

@@ -4,21 +4,14 @@ import { CalendarClock, ChevronDown, Menu, Pause, Play, Plus, RefreshCw, Repeat2
 import { api, type AgentOptions, type Project } from "./api";
 import type { Recurrence, RecurringInput, RecurringTask } from "./recurring-types";
 import { SettingMenu, type SettingMenuOption } from "./conversation/SettingMenu";
-import "./recurring-tasks.css";
+import { recurringState } from "./recurring-sidebar";
 import { changeRecurrenceKind, RecurringScheduleFields, IntradayPreview } from "./recurring-schedule";
 import { recurrenceLabel } from "./recurring-labels";
 import { RecurringHistory } from "./recurring-history";
 
-export const recurringState = (s: RecurringTask["state"]) => ({ active: "已启用", paused: "已暂停", completed: "已完成" })[s];
 const dateText = (value: string | null, zone?: string) => value ? new Intl.DateTimeFormat("zh-CN", { timeZone: zone, dateStyle: "medium", timeStyle: "short", hourCycle: "h23" }).format(new Date(value)) : "—";
 const taskInput = (task: RecurringTask): RecurringInput => ({ name: task.name, prompt: task.prompt, model: task.model, reasoningEffort: task.reasoningEffort, maxRuns: task.maxRuns, schedule: task.schedule });
 const newTaskInput = (): RecurringInput => ({ name: "", prompt: "", model: "", reasoningEffort: "", maxRuns: null, schedule: { kind: "daily", timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai", time: "09:00", intervalMinutes: 60, weekdays: [1,2,3,4,5], monthDay: 1 } });
-
-export function RecurringSidebar({ tasks, selected, onOpen }: { tasks: RecurringTask[]; selected: string | null; onOpen: (id: string | null) => void }) {
-  const [expanded, setExpanded] = useState(false);
-  if (!tasks.length) return null;
-  return <div className="recurring-sidebar"><button className="recurring-group" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}><Repeat2 size={15} /><span>{tasks.some(t=>t.schedule.kind==='once')?'定时任务':'周期任务'}（{tasks.length}）</span><ChevronDown size={14} style={{ transform: expanded ? undefined : "rotate(-90deg)" }} /></button>{expanded && <div className="recurring-children">{tasks.map(t => <button key={t.id} className={selected === t.id ? "selected" : ""} onClick={() => onOpen(t.id)} title={`${t.name} · ${recurringState(t.state)}`}><CalendarClock size={14} /><span>{t.name}</span>{t.state !== "active" && <Pause size={12} aria-label={recurringState(t.state)} />}</button>)}<button className="recurring-manage" onClick={() => onOpen(null)}>管理定时任务</button></div>}</div>;
-}
 
 export function RecurringWorkspace({ project, tasks, taskId, loading, loadError, onOpen, onChanged, onMenu, onConversation, onDirty, onOpportunity, onJudgment }: { onJudgment?: (id:string) => void; onOpportunity?: (id: string) => void; project: Project; tasks: RecurringTask[]; taskId: string | null; loading: boolean; loadError: string; onOpen: (id: string | null) => void; onChanged: () => Promise<void>; onMenu: () => void; onConversation: (id: string) => void; onDirty: (dirty: boolean) => void }) {
   const [error, setError] = useState("");

@@ -7,17 +7,17 @@ import { promisify } from "node:util";
 import type { AgentOptions, AgentModelOption } from "./protocol.js";
 
 export const ANTIGRAVITY_MODEL_PREFIX = "antigravity:";
-export const ANTIGRAVITY_VERIFIED_VERSION = "1.4.6";
-const OFFICIAL_RELEASE_ROOT = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.4.6-4884751325200384/";
-// Pinned from the official updater manifests on 2026-10-23. Only these vendor
+export const ANTIGRAVITY_VERIFIED_VERSION = "1.5.20";
+const OFFICIAL_RELEASE_ROOT = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/";
+// Pinned from the official updater manifests on 2026-11-30. Only these vendor
 // files may be installed; an upstream auto-update cannot change this contract.
 const RELEASES: Record<string, { file: string; sha512: string }> = {
-  "linux-x64": { file: "linux-x64/cli_linux_x64.tar.gz", sha512: "4e1244b8b8c1280552f59c1b24b76a9245db9c80032aec6db28fb86033d6088abc30a90dad432d2b246c28fdd87d82abb48727d5ff88ba1d5d4ec76b33348e7d" },
-  "linux-arm64": { file: "linux-arm/cli_linux_arm64.tar.gz", sha512: "0daa84244922bd648f940d44dfc33ace8c26217cd710ff116902eb8708829a0cfe70640f0d6b480243442881c9aeb4a905a9aa7887dd8a70159aa0f1a4f98a8f" },
-  "darwin-x64": { file: "darwin-x64/cli_mac_x64.tar.gz", sha512: "4506e66b243ede25207f7add9b9661dd54b60f930d3c1a6a5cda4cb8849e9494b41a496d7e4c06d1f36af12c12a4588affe240f83ebeb1d233a7702e2ca02751" },
-  "darwin-arm64": { file: "darwin-arm/cli_mac_arm64.tar.gz", sha512: "25af49004dd6d6013e6231278e2711b95641c8e54b661be871b3519c0a850053d4e707f46b47aa66e84ff9480041b13908194b48b1a97f84f2a22071d9c9fd3f" },
-  "win32-x64": { file: "windows-x64/cli_windows_x64.exe", sha512: "56e6f15ce99d349ae8186d4e049a1ca8c7002e09447b5498da06581bd02843641bc95aa37046b0121dd3783c3a863135edbc0650b409a0e6b562c60e76240d22" },
-  "win32-arm64": { file: "windows-arm/cli_windows_arm64.exe", sha512: "d65fa18e5851681a8b8b7ea04b2f25a6a6f140f9ee1ed81bfe6cb51dd7fa66d2b7845ace26ddf7627be5d1727097d4a64b454b3d997f24164745537c4eecf1bf" },
+  "linux-x64": { file: "linux-x64/cli_linux_x64.tar.gz", sha512: "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c" },
+  "linux-arm64": { file: "linux-arm/cli_linux_arm64.tar.gz", sha512: "03b1ead36217ab57eb10ab7ddeb2957133da12011b8b579786419a35c51a94757a66240af2cbd0e6de20a29020f9c8447d46baf8e812330f3f351e247f3755df" },
+  "darwin-x64": { file: "darwin-x64/cli_mac_x64.tar.gz", sha512: "3f273dbc3c672ca1b60e70eb817518cad09a382c5db4b418bb9d58ac2a791e0a07be4983a14a8f85ec008c64d2bdb620a7f2be55a6e763a3d69489bf7402472a" },
+  "darwin-arm64": { file: "darwin-arm/cli_mac_arm64.tar.gz", sha512: "06e86a6cf6d7a23b81228675603bd7550bdb5d491d78fb01100dad8880b07e87435c40f636399bf3437ab377712d5d35f180041c7324b8a1c4860428e60779c0" },
+  "win32-x64": { file: "windows-x64/cli_windows_x64.exe", sha512: "6211afaf34960ef8b25650297d160362e1cc3fdab13747f84da1c33f32869a44165666f3fdbf813dc11796fcb9bbe7f7c0eac43d1ccee535bce86b95d0ad3fc5" },
+  "win32-arm64": { file: "windows-arm/cli_windows_arm64.exe", sha512: "ad77171faa9b01395535d38fab0caaa2917bb7811fccb4babe91150a5c68e27653c6e99b1949c82d3fb03b7f6e736d24ceb471c03e12f9623c5452fbf32b9b3c" },
 };
 const installations = new Map<string, Promise<string>>();
 
@@ -144,7 +144,7 @@ export function antigravityLaunch(args: string[], env: NodeJS.ProcessEnv = proce
   if(home && process.platform==='linux'){
     if(!path.isAbsolute(home)||!fs.existsSync(home)||fs.realpathSync(home)!==path.resolve(home))throw new Error('AGY native profile is unavailable');
     const lock=path.join(home,'.pp-agent-agy.lock');const fd=fs.openSync(lock,fs.constants.O_CREAT|fs.constants.O_RDWR|fs.constants.O_NOFOLLOW,0o600);fs.closeSync(fd);
-    const index=args.indexOf('--conversation'),id=index>=0?args[index+1]:null;
+    const index=args.indexOf('--conversation'),id=index>=0?args[index+1]:env.PPAGENT_NATIVE_RESUME_ID;
     if(id){
       if(!/^[a-f0-9-]{36}$/i.test(id))throw new Error('AGY native identity is invalid');
       const file=path.join(home,'.gemini','antigravity-cli','conversations',id+'.db');

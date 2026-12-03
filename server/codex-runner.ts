@@ -1,3 +1,5 @@
+import { streamTrialForTurn, type StreamTrial } from "./job-event-stream.js";
+import { GeminiUsageMirror } from "./gemini-usage-mirror.js";
 import { garbageCollectConversationRecords } from "./conversation-cold-storage.js";
 import { taskMemoryError, taskMemoryErrorCode, TASK_MEMORY_POLL_MS } from "./task-memory.js";
 import { recoverJobCallbacks, type DurableJobCallback } from "./job-callback-recovery.js";
@@ -33,7 +35,7 @@ import type { CodexAccountLoginView, CodexAccountView } from "./codex-account-ma
 import { loadAccountSkillBundle } from "./account-skills.js";
 import { appendPersonalContextToUserPrompt, buildAgentSteerPrompt, buildAgentTurnPrompt, decideImageInput, isSupportedImageAttachment, type AgentAttachmentContext } from "./agent-context.js";
 import { containsPersonalContext, loadPersonalContextForTurn, stripPersonalContext } from "./personal-context.js";
-import { buildOptionalCapabilityRoutingHint, detectOptionalAgentCapabilities, updateOptionalAgentCapabilities } from "./optional-capabilities.js";
+import { buildOptionalCapabilityRoutingHint, resolveProjectTextCapabilities } from "./optional-capabilities.js";
 import { RemoteWorkerGateway, type StoredArtifact } from "./remote-worker-gateway.js";
 import { remoteWorkerHasCapacity } from "./remote-worker-capacity.js";
 import { HOST_EXECUTOR_ID, workerIdFromExecutor } from "./remote-worker-protocol.js";
@@ -49,7 +51,7 @@ import { createAntigravityStageFeedback } from "./antigravity-progress.js";
 
 export { MODEL_CAPACITY_CONTINUATION_PROMPT, isModelCapacityContinuationPrompt } from "./internal-messages.js";
 
-type Publish = (jobId: string, eventType: string, payload: unknown) => void;
+type Publish = (jobId: string, eventType: string, payload: unknown, trial?: StreamTrial) => void;
 
 type AutoTitleEnvelope = { answer: string; title: string };
 
@@ -404,11 +406,27 @@ export class CodexRunner {
     return this.hostWorkerClient.claudeAccounts(userId,request);
   }
 
-  geminiAccounts(userId: string, request: GeminiAccountRequest, executorId = HOST_EXECUTOR_ID): Promise<GeminiAccountResult> {
-    if (!isHostRootUser(userId)) return Promise.reject(new Error("当前账号不能管理 Gemini 账号"));
-    return executorId === HOST_EXECUTOR_ID
-      ? this.hostWorkerClient.geminiAccounts(userId, request)
-      : this.remoteWorkers.geminiAccounts(executorId, request);
+  private geminiUsageMirror?: GeminiUsageMirror;
+
+  async geminiAccounts(userId: string, request: GeminiAccountRequest, executorId = HOST_EXECUTOR_ID): Promise<GeminiAccountResult> {
+    if (!isHostRootUser(userId)) throw new Error("当前账号不能管理 Gemini 账号");
+    const mirror = this.geminiUsageMirror ??= new GeminiUsageMirror(this.db);
+    const mutation = ["activate", "delete", "login_code"].includes(request.action);
+    if (mutation) mirror.invalidate(userId, executorId);
+    const epoch = mirror.epoch(userId, executorId);
+    try {
+      const result = executorId === HOST_EXECUTOR_ID
+        ? await this.hostWorkerClient.geminiAccounts(userId, request)
+        : await this.remoteWorkers.geminiAccounts(executorId, request);
+      // Also fence usage reads begun while the mutation was awaiting the node.
+      // OAuth completion happens asynchronously after login_code returns.
+      if (mutation || result.login?.status === "completed") mirror.invalidate(userId, executorId);
+      if (request.action === "usage" && result.usage) result.usage = mirror.remember(userId, executorId, request.accountId, result.usage, epoch);
+      return result;
+    } catch (error) {
+      if (request.action === "usage") return { usage: mirror.unavailable(userId, executorId, request.accountId) };
+      throw error;
+    }
   }
 
   async listCodexAccounts(userId: string, executorId = HOST_EXECUTOR_ID, refreshUsage = false): Promise<{ accounts: CodexAccountView[]; activeAccountId: string }> {
@@ -520,16 +538,25 @@ export class CodexRunner {
   async steer(jobId: string, prompt: string, uploads: FileRow[]): Promise<string> {
     const job = this.db.getJob(jobId);
     if (!job || job.status !== "running") throw new Error("当前任务已经结束，无法引导");
-    if (engineForModel(job.agent_model) === "antigravity") throw new Error("当前引擎不支持运行中引导，请将补充消息加入下一轮队列。");
     const conversation = this.db.getConversation(job.conversation_id);
     if (!conversation) throw new Error("会话不存在");
     const workspace = ensureTenantWorkspace(this.config.tenantRoot, conversation.user_id, conversation.id);
     const hostRoot = isHostRootUser(conversation.user_id);
     const project = conversation.project_id ? this.db.getProjectForUser(conversation.project_id, conversation.user_id) : undefined;
     const remoteWorkerId = project ? workerIdFromExecutor(project.executor_id) : null;
+    if (engineForModel(job.agent_model) === "antigravity" && remoteWorkerId && !this.remoteWorkers.executor(project!.executor_id)?.geminiSteeringCapable) throw new Error("目标节点需要升级 Worker 和 Gemini 运行时后才能实时引导；补充内容已保留。");
+    const currentCapabilities = this.db.getConversationOptionalCapabilities(conversation.id);
+    if (project && this.db.projectTextToolsEnabled(project) && currentCapabilities) {
+      const next = resolveProjectTextCapabilities(currentCapabilities, [...this.db.listUserMessageContents(conversation.id), prompt], true);
+      if (next.apps !== currentCapabilities.apps || next.remotePlugin !== currentCapabilities.remotePlugin) {
+        // The pending prompt remains queued. Never restart/replay an accepted turn
+        // to change its tool inventory: it may already have committed a write.
+        throw new Error("文本能力开关将在下一轮生效；本条消息保留在待发送队列，请等待当前任务结束。");
+      }
+    }
     const agentWorkspace = hostRoot ? this.hostWorkspace(conversation.user_id, conversation.id) : workspace;
     const attachmentContext = this.attachmentContext(uploads, workspace, agentWorkspace, hostRoot);
-    const imageInputDecision = decideImageInput(attachmentContext);
+    const imageInputDecision = engineForModel(job.agent_model) === "antigravity" ? { ...decideImageInput(attachmentContext), preload: false } : decideImageInput(attachmentContext);
     const statusPrompt = prompt;
     const effectivePrompt = buildAgentSteerPrompt(statusPrompt, attachmentContext, imageInputDecision);
     const selectedImages = imageInputDecision.preload
@@ -543,7 +570,7 @@ export class CodexRunner {
       ? {
           version: 1 as const,
           userPrompt: statusPrompt,
-          imageInput: imageInputDecision.preload ? "preload" as const : "none" as const,
+          imageInput: imageInputDecision.preload ? "preload" as const : engineForModel(job.agent_model) === "antigravity" ? "path_only" as const : "none" as const,
         }
       : undefined;
     const turnId = remoteWorkerId
@@ -635,9 +662,10 @@ export class CodexRunner {
       if(this.config.storageLifecycleEnabled && !remoteWorkerId && engine==='codex' && nativeThreadId)await this.restoreColdConversation(conversation.user_id,conversationId,nativeThreadId);
       if (binding.handoff && !nativeThreadId) this.db.sqlite.prepare("UPDATE conversations SET context_input_tokens=NULL,context_window_tokens=NULL,context_usage_updated_at=NULL WHERE id=?").run(conversationId);
       const handoff = binding.handoff && !dotSession ? engineHandoffContext(this.db.sqlite, conversationId, jobId) : "";
+      const contextReceipt = nativeThreadId && !binding.handoff && !dotSession ? this.db.personalContextReceipt(binding.session.id) : undefined;
       const personalContextSnapshot = dotSession ? null : attemptState?.contextRevision !== null && attemptState?.contextRevision !== undefined ? null : loadPersonalContextForTurn(
-        tenant.library, nativeThreadId, binding.handoff ? undefined : conversation.personal_context_revision,
-        this.db.getPersonalMemoryState(conversation.user_id).revision, prompt,
+        tenant.library, nativeThreadId, contextReceipt?.revision,
+        this.db.getPersonalMemoryState(conversation.user_id).revision, prompt, contextReceipt?.fingerprint ?? null,
       );
       const personalContext = personalContextSnapshot?.content;
       const localCodexHome = hostRoot ? this.config.hostRootCodexHome : tenant.codexHome;
@@ -667,9 +695,9 @@ export class CodexRunner {
       }
       const recoveredPrompt = handoff + withTaskRecoveryPrompt(prompt, recoveryCheckpoint) + this.db.workflows.instructions(jobId);
       const storedCapabilities = this.db.getConversationOptionalCapabilities(conversationId);
-      const optionalCapabilities = storedCapabilities
-        ? updateOptionalAgentCapabilities(storedCapabilities, [prompt])
-        : detectOptionalAgentCapabilities(this.db.listUserMessageContents(conversationId));
+      const projectTextTools = Boolean(project && this.db.projectTextToolsEnabled(project));
+      const optionalCapabilities = resolveProjectTextCapabilities(storedCapabilities,
+        projectTextTools || !storedCapabilities ? [...this.db.listUserMessageContents(conversationId), prompt] : [prompt], projectTextTools);
       this.db.setConversationOptionalCapabilities(conversationId, optionalCapabilities);
       this.db.updateJob(jobId, "running");
       this.db.updateConversation(conversationId, { status: "running" });
@@ -761,6 +789,7 @@ export class CodexRunner {
       };
       let remoteThreadId = nativeThreadId;
       const stageFeedback = engine === "antigravity" ? createAntigravityStageFeedback() : null;
+      const streamTrial = streamTrialForTurn(this.db.sqlite, conversation.user_id, conversationId);
       const persistenceCallbacks = {
         onThreadStarted: (threadId: string) => {
           // Synchronizing the thread prevents accidental duplicate thread creation. It does
@@ -808,6 +837,7 @@ export class CodexRunner {
               if (personalContextSnapshot) {
                 attemptState.contextRevision = personalContextSnapshot.revision;
                 this.db.setConversationPersonalContextRevision(conversationId, personalContextSnapshot.revision);
+                this.db.recordPersonalContextReceipt(jobId, personalContextSnapshot.revision, personalContextSnapshot.fingerprint);
               }
               this.db.saveJobAttemptState(jobId, attemptState);
             }
@@ -817,12 +847,12 @@ export class CodexRunner {
             const event = payload as { label?: string; detail?: string; message?: string };
             for (const value of [event.label, event.detail, event.message]) if (value) reportedErrors.add(value);
           }
-          this.publish(jobId, "progress", payload);
+          this.publish(jobId, "progress", payload, streamTrial);
         },
       };
       const durable = (kind: DurableJobCallback['kind'], data: unknown, feedback?: unknown): DurableJobCallback => ({
         kind, data, feedback, observedAt: new Date().toISOString(), sessionId: binding.session.id, engine, executorId,
-        contextRevision: personalContextSnapshot?.revision,
+        contextRevision: personalContextSnapshot?.revision, contextFingerprint: personalContextSnapshot?.fingerprint,
       });
       const callbacks = {
         onThreadStarted: (threadId: string) => {
@@ -1016,10 +1046,10 @@ export class CodexRunner {
         }
       }
       const stagedPayload: JobFinalizationPayload = { message, files: fileSources.map(({ row }) => row),
-        ...(personalContextSnapshot ? { personalContextRevision: personalContextSnapshot.revision } : {}) };
+        ...(personalContextSnapshot ? { personalContextRevision: personalContextSnapshot.revision, personalContextFingerprint: personalContextSnapshot.fingerprint } : {}) };
       await retrySqliteWrite(this.db.sqlite, () => this.db.stageJobFinalization(jobId, stagedPayload));
       const readyPayload = { ...await prepareJobFinalization(this.config.dataRoot, jobId, message, fileSources),
-        ...(personalContextSnapshot ? { personalContextRevision: personalContextSnapshot.revision } : {}) };
+        ...(personalContextSnapshot ? { personalContextRevision: personalContextSnapshot.revision, personalContextFingerprint: personalContextSnapshot.fingerprint } : {}) };
       await retrySqliteWrite(this.db.sqlite, () => this.db.markJobFilesReady(jobId, readyPayload));
       await retrySqliteWrite(this.db.sqlite, () => this.db.finalizeJob(jobId, conversationId, readyPayload));
       await this.publishJobResult(jobId);

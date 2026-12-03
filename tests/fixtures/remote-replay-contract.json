@@ -1,0 +1,97 @@
+[
+  {
+    "name": "old-heartbeat",
+    "message": {
+      "type": "heartbeat",
+      "activeJobs": [
+        "00000000-0000-4000-8000-000000000018"
+      ]
+    },
+    "valid": true
+  },
+  {
+    "name": "reconnected-with-retained-job",
+    "message": {
+      "type": "heartbeat",
+      "activeJobs": [],
+      "retainedJobs": [
+        "00000000-0000-4000-8000-000000000018"
+      ]
+    },
+    "valid": true
+  },
+  {
+    "name": "accepted-thread",
+    "message": {
+      "type": "event",
+      "jobId": "00000000-0000-4000-8000-000000000018",
+      "event": {
+        "type": "thread_started",
+        "threadId": "test-thread"
+      }
+    },
+    "valid": true
+  },
+  {
+    "name": "completed-result",
+    "message": {
+      "type": "event",
+      "jobId": "00000000-0000-4000-8000-000000000018",
+      "event": {
+        "type": "completed",
+        "finalResponse": "synthetic result"
+      }
+    },
+    "valid": true
+  },
+  {
+    "name": "completed-with-omission",
+    "message": {
+      "type": "event",
+      "jobId": "00000000-0000-4000-8000-000000000018",
+      "event": {
+        "type": "completed",
+        "finalResponse": "synthetic result",
+        "omittedArtifacts": [
+          {
+            "path": "sample.txt",
+            "reason": "missing"
+          }
+        ]
+      }
+    },
+    "valid": true
+  },
+  {
+    "name": "legacy-file-failure",
+    "message": {
+      "type": "file_fetch_result",
+      "requestId": "00000000-0000-4000-8000-000000000018",
+      "ok": false,
+      "message": "missing"
+    },
+    "valid": true
+  },
+  {
+    "name": "typed-file-failure",
+    "message": {
+      "type": "file_fetch_result",
+      "requestId": "00000000-0000-4000-8000-000000000018",
+      "ok": false,
+      "errorCode": "NOT_FOUND"
+    },
+    "valid": true
+  },
+  {
+    "name": "invalid-result",
+    "message": {
+      "type": "event",
+      "jobId": "00000000-0000-4000-8000-000000000018",
+      "event": {
+        "type": "completed",
+        "finalResponse": 123
+      }
+    },
+    "valid": false
+  }
+]

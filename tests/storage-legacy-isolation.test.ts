@@ -65,3 +65,45 @@ test('changed members block deletion; process exit during removal is retryable w
     assert.ok(!fs.existsSync(f.isolated));
   }finally{fs.rmSync=rm;f.close();}
 });
+
+test('absent isolation needs exact historical release evidence and no renamed trash; reconciliation releases zero new bytes',()=>{
+ const f=fixture();try{
+  importLegacyIsolation(f.db);const now=f.then+10*STORAGE_DAY,[row]=legacyIsolationDue(f.db,now);
+  fs.rmSync(f.isolated,{recursive:true});
+  const purge=()=>purgeLegacyGeneration(f.db,row,{isolationRoot:f.root,remoteVerified:true,now});
+  assert.throws(purge,/missing_unexplained/);
+  const audit=f.db.prepare('INSERT INTO conversation_storage_audit VALUES(?,?,?,?,?)');
+  audit.run('conversation-1',2,'local_isolation_purged','{}',new Date(now-1).toISOString());
+  assert.throws(purge,/missing_unexplained/);
+  audit.run('conversation-1',1,'local_isolation_purged','{}',new Date(now-1).toISOString());
+  const trash=path.join(path.dirname(f.isolated),'.purged-1-fixture');fs.mkdirSync(trash);
+  assert.throws(purge,/trash_pending/);fs.rmdirSync(trash);
+  assert.deepEqual(purge(),{releasedBytes:0,alreadyMissing:true});
+  assert.equal(f.db.prepare('SELECT released_at FROM storage_legacy_generations').get()!.released_at,now);
+  assert.equal(f.db.prepare("SELECT bytes FROM storage_audit WHERE action='legacy_release_reconciled'").get()!.bytes,0);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM storage_audit WHERE action='legacy_physically_released'").get()!.n,0);
+  purge();assert.equal(f.db.prepare("SELECT count(*) n FROM storage_audit WHERE action='legacy_release_reconciled'").get()!.n,1);
+ }finally{f.close();}
+});
+
+test('overdue legacy retry precedes untouched backlog once, without changing grace or retrying a fresh failure first',()=>{
+ const f=fixture();try{
+  importLegacyIsolation(f.db);const now=f.then+10*STORAGE_DAY;
+  f.db.exec(`INSERT INTO storage_legacy_generations SELECT kind,'fresh',generation,user_id,manifest_json,manifest_sha256,remote_drive,remote_path,archive_sha256,archive_bytes,verified_at,isolated_path,isolated_at,purge_started_at,released_at,blocked_reason FROM storage_legacy_generations`);
+  f.db.prepare("INSERT INTO storage_issues(scope,source_key,user_id,reason,first_seen_at,last_seen_at) VALUES('legacy-purge','conversation:conversation-1:1','account-1','network',?,?)").run(now-2*STORAGE_DAY,now-2*STORAGE_DAY);
+  assert.equal(legacyIsolationDue(f.db,now)[0].subject_id,'conversation-1');
+  f.db.prepare('UPDATE storage_issues SET last_seen_at=?').run(now);
+  assert.equal(legacyIsolationDue(f.db,now)[0].subject_id,'fresh');
+  assert.equal(legacyIsolationDue(f.db,f.then+STORAGE_DAY).length,0);
+ }finally{f.close();}
+});
+
+test('historical reconciliation cannot commit without its audit record',()=>{
+ const f=fixture();try{
+  importLegacyIsolation(f.db);const now=f.then+10*STORAGE_DAY,[row]=legacyIsolationDue(f.db,now);fs.rmSync(f.isolated,{recursive:true});
+  f.db.prepare('INSERT INTO conversation_storage_audit VALUES(?,?,?,?,?)').run('conversation-1',1,'local_isolation_purged','{}',new Date(now-1).toISOString());
+  f.db.exec("CREATE TRIGGER reject_audit BEFORE INSERT ON storage_audit BEGIN SELECT RAISE(ABORT,'audit_unavailable'); END");
+  assert.throws(()=>purgeLegacyGeneration(f.db,row,{isolationRoot:f.root,remoteVerified:true,now}),/audit_unavailable/);
+  assert.equal(f.db.prepare('SELECT released_at FROM storage_legacy_generations').get()!.released_at,null);
+ }finally{f.close();}
+});

@@ -8,7 +8,7 @@ import { instance, BrandIcon } from "./instance";
 import {ConversationVoiceProvider,ConversationVoiceWorkspace,ConversationCallControl,useConversationCallActive} from './conversation-voice';
 import { DotEntry, DotProvider, DotLedgerMenuItem } from "./dot";
 import { canRunPendingPromptImmediately, contextUsageForModel, hasMultipleEngines, modelMenuOptions, modelReasoningOptions, pendingPromptActionMode, reasoningForModel } from "./agent-model-options";
-import { AntigravityUsagePanel } from "./antigravity-usage-panel";
+import { AntigravityUsagePanel, clearAntigravityUsageSnapshots } from "./antigravity-usage-panel";
 import { TransientNotice, useNoticeState } from "./transient-notice";
 import { JudgmentWorkspace, JudgmentSidebar } from "./judgments";
 import { isTransientRestoreBlock } from "./conversation-restore-state";
@@ -18,14 +18,15 @@ import {FileRestoreStatus,ConversationRestoreStatus,RestoreDownloadButton} from 
 import { ExtensionsSidebar } from './extensions-sidebar';
 import { OpportunityWorkspace } from "./opportunities";
 import { OpportunitySidebar } from "./opportunity-sidebar";
-import { RecurringSidebar, RecurringWorkspace } from "./recurring-tasks";
+import { RecurringSidebar } from "./recurring-sidebar";
+import { WorkspaceLoadBoundary } from "./workspace-load-boundary";
 import type { RecurringTask } from "./recurring-types";
 import { NodeTransfersDialog } from "./node-transfers-dialog";
 import { FeatureSelectionProvider, useFeatureSelection } from "./feature-selection-context";
 import { FeatureSelectionDialog } from "./feature-selection-dialog";
 import type { FeatureSelection } from "./feature-selection";
 import { ParaSidebar, ParaWorkspace, NewProjectChoice, ParaConversationProjectsDialog, ParaCollectButton } from "./para";
-import { DeploymentDetails, deploymentStepLabel } from "./deployment-progress";
+import { DeploymentStatusPanel, deploymentPhaseIsActive } from "./deployment-progress";
 import { createContext, useContext, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ClipboardEvent, type CSSProperties, type Dispatch, type DragEvent, type FormEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
@@ -35,7 +36,7 @@ import {
   Copy, CornerUpLeft, GripVertical, KeyRound, LayoutDashboard, LoaderCircle, LogOut, Menu, Mic, Minus, Monitor, MonitorUp, Moon, MoreHorizontal, Paperclip, Pause, Pencil, Pin, PinOff, Play, Plus, RefreshCw, RotateCcw, Search, Settings2, Share2, Square, SquarePen, Sun,
   Trash2, X,
 } from "lucide-react";
-import { api, BASE_PATH, fileThumbnailUrl, fileUrl, isApiErrorStatus, resumableUploadEndpoint, resumableUploadHeaders, setCsrf, type AgentOptions, type ComposerDraft, type Conversation, type ConversationActivity, type ConversationDetail, type ConversationPage, type DeploymentPhase, type DeploymentStatus, type Executor, type FileShareState, type Job, type JobEvent, type MaintenancePhase, type PendingPrompt, type Project, type ProjectDirectoryPage, type ReaderAnnotation, type ReasoningEffort, type RemoteWorkerBootstrap, type Session, type SystemStatus, type WakePlan, type WorkFile } from "./api";
+import { api, BASE_PATH, fileThumbnailUrl, fileUrl, isApiErrorStatus, resumableUploadEndpoint, resumableUploadHeaders, setCsrf, type AgentOptions, type ComposerDraft, type Conversation, type ConversationActivity, type ConversationDetail, type ConversationPage, type DeploymentPhase, type Executor, type FileShareState, type Job, type JobEvent, type MaintenancePhase, type PendingPrompt, type Project, type ProjectDirectoryPage, type ReaderAnnotation, type ReasoningEffort, type RemoteWorkerBootstrap, type Session, type SystemStatus, type WakePlan, type WorkFile } from "./api";
 import { filePreviewIdFromPath, filePreviewUrl, fileReaderKind, isBrowserPreviewable, isLocalMarkdownUrl, publicFilePreviewIdFromPath, remoteMessageFileReferences, resolveMessageFileLink } from "./file-links";
 import { sanitizeAgentMarkdown } from "./agent-content";
 import { chooseComposerPrimaryAction } from "./composer-action";
@@ -89,6 +90,7 @@ import { formatConversationFullDateTime as formatFullDateTime, formatConversatio
 // (and its PDF.js dynamic dependency) is fetched only after a private preview
 // has resolved to one of those formats. HTML/Markdown continue to use the
 // lightweight legacy adapter without pulling the paginated reader code.
+const RecurringWorkspace = lazy(() => import("./recurring-tasks").then(module => ({ default: module.RecurringWorkspace })));
 const LazyReaderDocument = lazy(() => import("./reader/ReaderDocument").then(({ ReaderDocument }) => ({ default: ReaderDocument })));
 
 const SIDEBAR_WIDTH_KEY = "cww:sidebar-width";
@@ -166,39 +168,6 @@ function maintenanceStatusLabel(phase: MaintenancePhase, status: SystemStatus | 
   if (wait?.taskTitle) return `准备维护：等待 ${wait.taskTitle}`;
   if (wait?.runningJobs) return `准备维护：等待 ${wait.runningJobs} 个任务`;
   return "准备维护";
-}
-
-const DEPLOYMENT_STAGES: Array<{ phase: DeploymentPhase; label: string }> = [
-  { phase: "queued", label: "请求入队" },
-  { phase: "building", label: "候选构建" },
-  { phase: "candidate_ready", label: "候选就绪" },
-  { phase: "waiting_for_jobs", label: "等待当前任务完成" },
-  { phase: "promoting", label: "生产切换" },
-  { phase: "health_check", label: "健康检查" },
-];
-
-function deploymentStageNumber(phase: DeploymentPhase): number {
-  if (phase === "deployed") return DEPLOYMENT_STAGES.length;
-  const index = DEPLOYMENT_STAGES.findIndex((stage) => stage.phase === phase);
-  return index >= 0 ? index + 1 : 0;
-}
-
-function deploymentPhaseLabel(status: DeploymentStatus): string {
-  if (status.phase === "deployed") return "最近发布已完成";
-  if (status.phase === "failed") return "发布失败";
-  if (status.phase === "conflict") return "发布冲突";
-  if (status.phase === "deferred") return "发布已延期";
-  return deploymentStepLabel(status) ?? DEPLOYMENT_STAGES.find((stage) => stage.phase === status.phase)?.label ?? "发布处理中";
-}
-
-function deploymentStatusTone(status: DeploymentStatus): "active" | "success" | "error" {
-  if (status.phase === "deployed") return "success";
-  if (["failed", "conflict", "deferred"].includes(status.phase)) return "error";
-  return "active";
-}
-
-function deploymentPhaseIsActive(phase: DeploymentPhase): boolean {
-  return !["idle", "deployed", "superseded", "conflict", "deferred", "failed"].includes(phase);
 }
 
 function normalizeSidebarWidth(value: number): number {
@@ -1338,6 +1307,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
               ...project,
               machine_name: executor.machineName,
               executor_status: executor.status,
+              gemini_steering_capable: executor.geminiSteeringCapable ?? false,
               executor_last_seen_at: executor.lastSeenAt,
               display_name: projectDisplayName(project.name, executor.machineName, executor.kind),
             } : project;
@@ -3865,7 +3835,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     catch (reason) { setError(reason instanceof Error ? reason.message : "立即继续失败"); }
   }
 
-  async function logout() { try { await api.logout(); } finally { onLogout(); } }
+  async function logout() { try { await api.logout(); } finally { clearAntigravityUsageSnapshots(); onLogout(); } }
 
   async function persistAgentSelection(selection: { model: string; reasoningEffort: ReasoningEffort }) {
     const targetId = selectedIdRef.current;
@@ -4280,7 +4250,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     {features.paraBoard && paraBoardId && <ParaWorkspace key={paraBoardId} boardId={paraBoardId} openProjectId={paraProjectId} navigationKey={paraNavigation} onNavigate={openPara} visible={paraVisible} accountId={session.accountId!} engines={projects}
       onMenu={() => setSidebarOpen(true)}
       onOpenConversation={(id, engineId) => { setParaVisible(false); setOpportunityVisible(false); setSidebarOpen(false); selectProjectConversation(engineId, id); void refreshList(false, engineId); }} />}
-    {recurringView && projects.find(p => p.id === recurringView.projectId) && <RecurringWorkspace onJudgment={features.judgmentBook ? id=>openJudgments(id):undefined} onOpportunity={features.opportunityCards ? id => openOpportunities(id) : undefined} loading={recurringLoading} loadError={recurringError} project={projects.find(p => p.id === recurringView.projectId)!} tasks={recurringTasks.filter(t => t.project_id === recurringView.projectId)} taskId={recurringView.taskId} onOpen={id => openRecurring(recurringView.projectId, id)} onChanged={refreshRecurring} onMenu={() => setSidebarOpen(true)} onDirty={markRecurringDirty} onConversation={id => { selectProjectConversation(recurringView.projectId, id); void refreshList(false, recurringView.projectId); }} />}
+    {recurringView && projects.find(p => p.id === recurringView.projectId) && <WorkspaceLoadBoundary onBack={() => setRecurringView(null)}><Suspense fallback={<main className="workspace" role="status">正在加载定时任务…</main>}><RecurringWorkspace onJudgment={features.judgmentBook ? id=>openJudgments(id):undefined} onOpportunity={features.opportunityCards ? id => openOpportunities(id) : undefined} loading={recurringLoading} loadError={recurringError} project={projects.find(p => p.id === recurringView.projectId)!} tasks={recurringTasks.filter(t => t.project_id === recurringView.projectId)} taskId={recurringView.taskId} onOpen={id => openRecurring(recurringView.projectId, id)} onChanged={refreshRecurring} onMenu={() => setSidebarOpen(true)} onDirty={markRecurringDirty} onConversation={id => { selectProjectConversation(recurringView.projectId, id); void refreshList(false, recurringView.projectId); }} /></Suspense></WorkspaceLoadBoundary>}
     <ConversationVoiceProvider onActivityChange={handleRealtimeVoiceActivity} recordingBusy={voiceInputActive} conversationId={selectedId} enabled={Boolean(session.dotEligible)} workspaceVisible={!(judgmentVisible || opportunityVisible || recurringView || (features.paraBoard && paraVisible))} onOpen={id=>{setJudgmentVisible(false);setOpportunityVisible(false);setParaVisible(false);setRecurringView(null);setConversationRoute({...readConversationLocation(conversationLocation(window.location.href,id)),fromHistory:true});}}><CallPreview renderReader={id=><FilePreviewPage key={id} fileId={id} userInitials={resolveAccountIdentity(session).initials} onSessionExpired={onLogout} resolvedTheme={resolveTheme(themePreference,window.matchMedia("(prefers-color-scheme: dark)").matches)} themePreference={themePreference} onThemePreferenceChange={onThemePreferenceChange}/>}/><DotProvider conversationId={selectedId} enabled={Boolean(session.dotEligible)}><main style={judgmentVisible || opportunityVisible || recurringView || (features.paraBoard && paraVisible) ? { display: "none" } : undefined} className={`workspace ${currentDetail?.pendingPrompts.length ? "has-pending-queue" : ""}`}>
       <header className="workspace-header workspace-context-header" ref={workspaceHeaderRef}>
         <div className="workspace-header-row">
@@ -4349,7 +4319,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         </div>
         {(maintenancePhase !== "idle" || maintenanceStatus?.deployment || (currentDetail && !showingGeminiMetrics && !showingClaudeMetrics && shouldWarnAboutRollout(currentDetail.rolloutBytes))) && <div className="workspace-header-statuses">
           {maintenancePhase !== "idle" && <span className="maintenance-state" role="status" aria-live="polite" title={maintenanceStatus?.message ?? undefined}><LoaderCircle className="spin" size={13} /><span>{maintenanceStatusLabel(maintenancePhase, maintenanceStatus)}</span></span>}
-          {maintenanceStatus?.deployment && <details className={`deployment-status deployment-status-${deploymentStatusTone(maintenanceStatus.deployment)}`} role="status"><summary title={maintenanceStatus.deployment.message}><span className="deployment-status-dot" aria-hidden="true" /><span className="deployment-status-copy"><strong>发布 {deploymentStageNumber(maintenanceStatus.deployment.phase)}/{DEPLOYMENT_STAGES.length}</strong><small>{deploymentPhaseLabel(maintenanceStatus.deployment)}</small></span>{deploymentStatusTone(maintenanceStatus.deployment) === "active" && <LoaderCircle className="spin" size={13} />}{maintenanceStatus.deployment.requestId !== null && <span className="deployment-request">#{maintenanceStatus.deployment.requestId}</span>}</summary><div className="deployment-status-panel"><div className="deployment-status-heading"><strong>{maintenanceStatus.deployment.message}</strong>{maintenanceStatus.deployment.targetSha && <code title={maintenanceStatus.deployment.targetSha}>{maintenanceStatus.deployment.targetSha.slice(0, 7)}</code>}</div><ol>{DEPLOYMENT_STAGES.map((stage, index) => { const current = deploymentStageNumber(maintenanceStatus.deployment!.phase); const history = maintenanceStatus.deployment!.phaseHistory ?? []; const visited = history.some((entry) => entry.phase === stage.phase); const done = maintenanceStatus.deployment!.phase === "deployed" || index + 1 < current || (visited && stage.phase !== maintenanceStatus.deployment!.phase); const failed = !done && ["failed", "conflict", "deferred"].includes(maintenanceStatus.deployment!.phase) && index + 1 === current; return <li key={stage.phase} className={`${done ? "done" : ""} ${failed ? "failed" : ""} ${!done && !failed && index + 1 === current ? "current" : ""}`}><span aria-hidden="true" />{stage.label}</li>; })}</ol><DeploymentDetails status={maintenanceStatus.deployment} />{maintenanceStatus.deployment.errorSummary && <p className="deployment-status-error">{maintenanceStatus.deployment.errorSummary}</p>}</div></details>}
+          {maintenanceStatus?.deployment && <DeploymentStatusPanel status={maintenanceStatus.deployment} />}
           {currentDetail && !showingGeminiMetrics && !showingClaudeMetrics && shouldWarnAboutRollout(currentDetail.rolloutBytes) && <details className="rollout-warning" key={currentDetail.conversation.id} ref={rolloutWarningRef}>
             <summary className="icon-button" aria-label={`rollout 容量提醒：${formatRolloutBytes(currentDetail.rolloutBytes!)}`} title="rollout 容量提醒"><HardDrive size={17} /><span /></summary>
             <div className="rollout-warning-panel" role="status">
@@ -4376,7 +4346,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         onReorderPending={(ordered) => void reorderPendingPrompts(ordered)} onEditPending={(prompt) => void beginPendingEdit(prompt)}
         onDeletePending={(prompt) => void deletePendingPrompt(prompt)} onSteerPending={(prompt) => void steerPendingPrompt(prompt)}
         onRetryVoice={async (prompt) => { await api.retryVoiceMessage(prompt.conversation_id, prompt.id); await reconcile(prompt.conversation_id); }}
-        pendingActionMode={pendingPromptActionMode(job, selectedModel, reasoningEffort)} runningModel={job?.status === "running" ? job.agent_model : undefined} runningEffort={job?.reasoning_effort} waitingForWake={Boolean(currentDetail?.wakePlan)} onCancelPendingEdit={() => void cancelPendingEdit()}
+        pendingActionMode={pendingPromptActionMode(job, selectedModel, reasoningEffort, currentProject?.gemini_steering_capable)} runningModel={job?.status === "running" ? job.agent_model : undefined} runningEffort={job?.reasoning_effort} waitingForWake={Boolean(currentDetail?.wakePlan)} onCancelPendingEdit={() => void cancelPendingEdit()}
         onAddFiles={(incoming) => void addComposerFiles(incoming)} onCancelDraftUpload={cancelComposerDraftUpload} onPauseDraftUpload={pauseComposerDraftUpload} onResumeDraftUpload={resumeComposerDraftUpload} onRemoveDraftFile={(file) => void removeComposerDraftFile(file)} onClearDraft={() => void clearComposerDraft()}
         onRemoveEditingFile={(fileId) => setRemovedEditingFileIds((current) => [...current, fileId])}
         onRestoreEditingFile={(fileId) => setRemovedEditingFileIds((current) => current.filter((id) => id !== fileId))}
@@ -5862,7 +5832,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
   const pendingQueueGuidance = pendingActionMode === "steer"
     ? (runningModel?.startsWith('claude:') ? "新内容会先排队；选择“引导”后，Claude 将在当前工具完成后处理补充。" : "任务运行中，新内容会先进入待发送队列；也可选择“引导”立即调整当前任务。")
     : pendingActionMode === "queue"
-    ? (runningModel?.startsWith("antigravity:") ? "Antigravity 不支持运行中引导；补充消息将在当前任务完成后依次发送。" : "任务运行中，新内容会按所选模型和思考深度排队，当前任务完成后依次发送。")
+    ? (runningModel?.startsWith("antigravity:") ? "当前节点尚未启用 Gemini 实时引导，或补充消息的模型/思考深度不同；内容保留在队列中。" : "任务运行中，新内容会按所选模型和思考深度排队，当前任务完成后依次发送。")
     : waitingForWake
     ? "会话正在等待时间或事件，待发送任务会保持排队；可选择“插入”立即发送。"
     : "新内容会进入待发送队列；可选择“插入”立即发送。";

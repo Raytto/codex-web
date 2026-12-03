@@ -106,6 +106,7 @@ export type Executor = {
     idempotencyReceipts: false;
   };
   codexAccountManagementCapable: boolean;
+  geminiSteeringCapable?: boolean;
   worker: {
     installedVersion: string;
     installedRef: string | null;
@@ -147,6 +148,7 @@ export type Project = {
   executor_id: string;
   machine_name: string;
   executor_status: "online" | "offline" | "disabled";
+  gemini_steering_capable?: boolean;
   executor_last_seen_at: string | null;
   display_name: string;
   is_default: number;

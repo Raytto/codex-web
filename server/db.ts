@@ -1,7 +1,10 @@
+import { migrateEventStreams, storeStreamEvent, type StreamTrial } from "./job-event-stream.js";
+import { conversationReadSql, listConversationPage, listConversationBodySearchPage, listArchivedConversationPage } from "./conversation-read.js";
 import { parseReplyStatus, type ReplyStatus } from "./reply-status.js";
 import { recoverJobCallbacks } from "./job-callback-recovery.js";
 import { migrateWorkflowContinuations } from "./workflow-continuation.js";
-import { voicePresentation, isVoicePending } from './voice-presentation.js';
+import { readConversationMessages, readConversationPage } from "./conversation-message-reader.js";
+import { isVoicePending } from './voice-presentation.js';
 import { migrateStorageChunkLayouts } from './storage-chunk-layout.js';
 import { normalizeTranscriptionKeyword } from './transcription-keywords.js';
 import { migrateStorageLifecycle } from "./storage-lifecycle-schema.js";
@@ -21,9 +24,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { CHAT_FONT_SIZE_DEFAULT, normalizeChatFontSize } from "../src/chat-font-size.js";
-import { auditRemoteRepair, migrateRemoteControlledTurns, quarantineRemoteMessage, remoteExecutionPromptHash, remoteInputKey, remotePrimaryUserItems, resolveRemoteControlledTurns, resolveRemoteSteeredInputs } from "./remote-controlled-turns.js";
+import { auditRemoteRepair, exactRemotePromptHash, migrateRemoteControlledTurns, quarantineRemoteMessage, remoteExecutionPromptHash, remoteInputKey, remotePrimaryUserItems, resolveRemoteControlledTurns, resolveRemoteSteeredInputs } from "./remote-controlled-turns.js";
 import { parseResponseAnnotatedRequest } from "../src/response-annotations.js";
-import { isDeliverablePath, normalizeStoredRelativePath, normalizeUploadFileName } from "./paths.js";
+import { normalizeStoredRelativePath, normalizeUploadFileName } from "./paths.js";
 import type { AgentOptions, ExecutorRuntimeStatus } from "./model-options.js";
 import type { CodexQuotaUsage, ContextTokenUsage } from "./app-server-turn.js";
 import { isHostRootUser } from "./host-root-user.js";
@@ -255,6 +258,8 @@ export type ExecutorRuntimeRow = {
   update_error: string | null;
   updated_at: string;
 };
+
+export type ConversationSelectionRow = Pick<ConversationRow, "id" | "user_id" | "project_id" | "agent_model" | "reasoning_effort">;
 
 export type ConversationPage = {
   conversations: ConversationRow[];
@@ -637,6 +642,7 @@ export type JobFinalizationPayload = {
   message: MessageRow;
   files: FileRow[];
   personalContextRevision?: number;
+  personalContextFingerprint?: string;
 };
 
 export type JobRow = {
@@ -733,39 +739,6 @@ const normalizePersonalMemoryStatement = (value: string): string => value
   .toLowerCase()
   .replace(/[\s`*_~，。！？；：、,.!?;:'"“”‘’（）()\[\]【】]+/g, "")
   .trim();
-const conversationSelect = `
-  conversations.*,
-  EXISTS (SELECT 1 FROM dot_sessions dot WHERE dot.user_id=conversations.user_id AND dot.conversation_id=conversations.id) AS is_dot_coordinator,
-  COALESCE(conversations.last_active_at, conversations.updated_at) AS last_active_at,
-  COALESCE((SELECT state FROM conversation_storage WHERE conversation_id=conversations.id), 'local') AS cold_storage_state,
-  COALESCE((SELECT generation FROM conversation_storage WHERE conversation_id=conversations.id), 0) AS cold_storage_generation,
-  COALESCE((SELECT revision FROM conversation_storage WHERE conversation_id=conversations.id), 0) AS cold_storage_revision,
-  (SELECT manifest_sha256 FROM conversation_storage WHERE conversation_id=conversations.id) AS cold_storage_manifest_sha256,
-  (SELECT archive_sha256 FROM conversation_storage WHERE conversation_id=conversations.id) AS cold_storage_archive_sha256,
-  (SELECT archive_bytes FROM conversation_storage WHERE conversation_id=conversations.id) AS cold_storage_archive_bytes,
-  (SELECT remote_path FROM conversation_storage WHERE conversation_id=conversations.id) AS cold_storage_remote_path,
-  (SELECT last_error FROM conversation_storage WHERE conversation_id=conversations.id) AS cold_storage_error,
-  CASE WHEN
-    EXISTS (SELECT 1 FROM jobs WHERE jobs.conversation_id=conversations.id AND jobs.status='queued')
-    OR EXISTS (SELECT 1 FROM pending_prompts WHERE pending_prompts.conversation_id=conversations.id AND pending_prompts.status='queued')
-    OR EXISTS (SELECT 1 FROM voice_submissions WHERE voice_submissions.conversation_id=conversations.id AND voice_submissions.state IN ('queued','processing','failed'))
-  THEN 1 ELSE 0 END AS has_pending_work,
-  (SELECT w.state FROM workflow_conversations wc JOIN workflows w ON w.id=wc.workflow_id
-    WHERE wc.conversation_id=conversations.id
-      AND (w.state='queued' OR (SELECT capacity FROM workflow_settings WHERE id=1)>0)) AS workflow_state,
-  (SELECT count(1) FROM wake_plans WHERE wake_plans.conversation_id=conversations.id AND wake_plans.state='armed') AS active_wake_count,
-  (SELECT min(deadline_at) FROM wake_plans WHERE wake_plans.conversation_id=conversations.id AND wake_plans.state='armed') AS next_wake_at,
-  (SELECT mode FROM wake_plans WHERE wake_plans.conversation_id=conversations.id AND wake_plans.state='armed' LIMIT 1) AS active_wake_mode,
-  (SELECT label FROM wake_plans WHERE wake_plans.conversation_id=conversations.id AND wake_plans.state='armed' LIMIT 1) AS active_wake_label,
-  CASE WHEN
-    conversations.status<>'idle'
-    OR conversations.external_status<>'idle'
-    OR EXISTS (SELECT 1 FROM jobs WHERE jobs.conversation_id=conversations.id AND jobs.status IN ('queued','running'))
-    OR EXISTS (SELECT 1 FROM pending_prompts WHERE pending_prompts.conversation_id=conversations.id AND pending_prompts.status IN ('queued','editing'))
-    OR EXISTS (SELECT 1 FROM wake_plans WHERE wake_plans.conversation_id=conversations.id AND wake_plans.state='armed')
-  THEN 1 ELSE 0 END AS project_move_blocked
-`;
-
 export class AppDatabase {
   readonly sqlite: DatabaseSync;
   readonly workflows: WorkflowStore;
@@ -922,6 +895,19 @@ export class AppDatabase {
       this.sqlite.exec("ALTER TABLE composer_drafts ADD COLUMN voice_transcription_ids_json TEXT NOT NULL DEFAULT '[]'");
     });
     this.applyMigration(2026111101, "storage-file-chunk-layout", () => migrateStorageChunkLayouts(this.sqlite));
+    this.applyMigration(2026120101, "personal-context-delivery-receipts", () => {
+      this.sqlite.exec(`CREATE TABLE personal_context_receipts (
+        session_id TEXT PRIMARY KEY REFERENCES agent_engine_sessions(id) ON DELETE CASCADE,
+        fingerprint TEXT NOT NULL, revision INTEGER NOT NULL, queue_seq INTEGER NOT NULL)`);
+    });
+    this.applyMigration(2026120102, "job-event-stream-codec", () => migrateEventStreams(this.sqlite));
+    this.applyMigration(2026120103, "stream-checkpoint-reference-index", () => {
+      this.sqlite.exec("CREATE INDEX job_events_stream_base ON job_events(stream_base_id) WHERE stream_base_id IS NOT NULL");
+    });
+    this.applyMigration(2026113001, "workflow-queued-results-independent", () => {
+      this.sqlite.exec("DROP TRIGGER IF EXISTS workflow_attach_job; DROP TRIGGER IF EXISTS workflow_attach_pending; DROP TRIGGER IF EXISTS workflow_attach_pending_ready;");
+      WorkflowStore.migrate(this.sqlite);
+    });
     this.applyMigration(2026112301, "external-workflow-continuations", () => migrateWorkflowContinuations(this.sqlite));
     this.applyMigration(2026112601, "durable-job-callback-receipts", () => {
       this.sqlite.exec(`CREATE TABLE job_callback_receipts(spool_id TEXT PRIMARY KEY,
@@ -1224,6 +1210,15 @@ export class AppDatabase {
         csrf_token TEXT NOT NULL,
         created_at TEXT NOT NULL,
         expires_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS gemini_steer_deliveries (
+        pending_id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        state TEXT NOT NULL,
+        turn_id TEXT,
+        message_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS app_settings (
         key TEXT PRIMARY KEY,
@@ -2120,6 +2115,13 @@ export class AppDatabase {
     });
 
     this.applyMigration(2026111001, "durable-remote-controlled-turns", () => migrateRemoteControlledTurns(this.sqlite));
+    this.applyMigration(2026112701, "project-text-tool-policy", () => {
+      this.sqlite.exec(`CREATE TABLE project_text_tool_policies (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL, executor_id TEXT NOT NULL, root_path TEXT NOT NULL,
+        enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), updated_at TEXT NOT NULL
+      )`);
+    });
 
     const titleAuditRecoveryAt = new Date().toISOString();
     this.sqlite.prepare(`
@@ -2325,8 +2327,8 @@ export class AppDatabase {
   }
 
   registerRemoteExecutionInput(jobId: string, prompt: string): void {
-    this.sqlite.prepare('INSERT OR IGNORE INTO remote_execution_inputs(job_id,prompt_hash) VALUES(?,?)')
-      .run(jobId,remoteExecutionPromptHash(prompt));
+    this.sqlite.prepare('INSERT OR IGNORE INTO remote_execution_inputs(job_id,prompt_hash) VALUES(?,?),(?,?)')
+      .run(jobId, exactRemotePromptHash(prompt), jobId, remoteExecutionPromptHash(prompt));
   }
 
   recordRemoteControlledTurn(jobId: string, executorId: string, threadId: string, turnId: string): number {
@@ -2476,75 +2478,28 @@ export class AppDatabase {
     if (status === "disabled") this.sqlite.prepare("DELETE FROM sessions WHERE user_id=?").run(userId);
   }
 
+  listStoredConversationSelections(): ConversationSelectionRow[] {
+    return this.sqlite.prepare(`SELECT id,user_id,project_id,agent_model,reasoning_effort FROM conversations
+      WHERE deleted_at IS NULL AND archived_at IS NULL AND (coalesce(agent_model,'')<>'' OR coalesce(reasoning_effort,'')<>'')
+      ORDER BY CASE WHEN pinned_at IS NULL THEN 1 ELSE 0 END, sidebar_order DESC, id`).all() as ConversationSelectionRow[];
+  }
+
   listConversations(userId?: string): ConversationRow[] {
     const order = "ORDER BY CASE WHEN pinned_at IS NULL THEN 1 ELSE 0 END, sidebar_order DESC, id";
-    if (userId) return this.sqlite.prepare(`SELECT ${conversationSelect} FROM conversations WHERE user_id=? AND deleted_at IS NULL AND archived_at IS NULL ${order}`).all(userId) as ConversationRow[];
-    return this.sqlite.prepare(`SELECT ${conversationSelect} FROM conversations WHERE deleted_at IS NULL AND archived_at IS NULL ${order}`).all() as ConversationRow[];
+    if (userId) return this.sqlite.prepare(`${conversationReadSql} WHERE user_id=? AND deleted_at IS NULL AND archived_at IS NULL ${order}`).all(userId) as ConversationRow[];
+    return this.sqlite.prepare(`${conversationReadSql} WHERE deleted_at IS NULL AND archived_at IS NULL ${order}`).all() as ConversationRow[];
   }
 
   listConversationPage(userId: string, options: { projectId?: string; query?: string; limit?: number; offset?: number } = {}): ConversationPage {
-    const requestedLimit = Number.isFinite(options.limit) ? Number(options.limit) : 20;
-    const requestedOffset = Number.isFinite(options.offset) ? Number(options.offset) : 0;
-    const limit = Math.max(1, Math.min(100, Math.trunc(requestedLimit)));
-    const offset = Math.max(0, Math.trunc(requestedOffset));
-    const where = ["user_id=?", "deleted_at IS NULL", "archived_at IS NULL"];
-    const parameters: Array<string | number> = [userId];
-    if (options.projectId) { where.push("project_id=?"); parameters.push(options.projectId); }
-    const query = options.query?.trim().slice(0, 100);
-    // The bound coordinator has its own extension entry. Keep direct access and
-    // search intact; only ordinary project pages (including totals) omit it.
-    if (options.projectId && !query) where.push("NOT EXISTS (SELECT 1 FROM dot_sessions dot WHERE dot.user_id=conversations.user_id AND dot.conversation_id=conversations.id)");
-    if (query) { where.push("title LIKE ? ESCAPE '\\' COLLATE NOCASE"); parameters.push(`%${query.replace(/[\\%_]/g, "\\$&")}%`); }
-    const clause = where.join(" AND ");
-    const total = Number((this.sqlite.prepare(`SELECT count(1) AS count FROM conversations WHERE ${clause}`).get(...parameters) as { count: number }).count);
-    const order = "ORDER BY CASE WHEN pinned_at IS NULL THEN 1 ELSE 0 END, sidebar_order DESC, id";
-    const conversations = this.sqlite.prepare(`SELECT ${conversationSelect} FROM conversations WHERE ${clause} ${order} LIMIT ? OFFSET ?`)
-      .all(...parameters, limit, offset) as ConversationRow[];
-    const nextOffset = offset + conversations.length;
-    return { conversations, total, hasMore: nextOffset < total, nextOffset: nextOffset < total ? nextOffset : null };
+    return listConversationPage(this.sqlite, userId, options);
   }
 
   listConversationBodySearchPage(userId: string, options: { projectId?: string; query?: string; limit?: number; offset?: number } = {}): ConversationPage {
-    const query = options.query?.trim().slice(0, 100);
-    if (!query) return { conversations: [], total: 0, hasMore: false, nextOffset: null };
-    const requestedLimit = Number.isFinite(options.limit) ? Number(options.limit) : 1;
-    const requestedOffset = Number.isFinite(options.offset) ? Number(options.offset) : 0;
-    const limit = Math.max(1, Math.min(20, Math.trunc(requestedLimit)));
-    const offset = Math.max(0, Math.trunc(requestedOffset));
-    const escaped = `%${query.replace(/[\\%_]/g, "\\$&")}%`;
-    const where = [
-      "conversations.user_id=?",
-      "conversations.deleted_at IS NULL",
-      "conversations.archived_at IS NULL",
-      "conversations.title NOT LIKE ? ESCAPE '\\' COLLATE NOCASE",
-      "EXISTS (SELECT 1 FROM messages message WHERE message.conversation_id=conversations.id AND message.is_internal=0 AND message.content LIKE ? ESCAPE '\\' COLLATE NOCASE)",
-    ];
-    const parameters: Array<string | number> = [userId, escaped, escaped];
-    if (options.projectId) { where.push("conversations.project_id=?"); parameters.push(options.projectId); }
-    const order = "ORDER BY CASE WHEN conversations.pinned_at IS NULL THEN 1 ELSE 0 END, conversations.sidebar_order DESC, conversations.id";
-    const rows = this.sqlite.prepare(`SELECT ${conversationSelect} FROM conversations WHERE ${where.join(" AND ")} ${order} LIMIT ? OFFSET ?`)
-      .all(...parameters, limit + 1, offset) as ConversationRow[];
-    const hasMore = rows.length > limit;
-    const conversations = rows.slice(0, limit);
-    const nextOffset = offset + conversations.length;
-    return { conversations, total: nextOffset + (hasMore ? 1 : 0), hasMore, nextOffset: hasMore ? nextOffset : null };
+    return listConversationBodySearchPage(this.sqlite, userId, options);
   }
 
   listArchivedConversationPage(userId: string, options: { query?: string; limit?: number; offset?: number } = {}): ConversationPage {
-    const requestedLimit = Number.isFinite(options.limit) ? Number(options.limit) : 50;
-    const requestedOffset = Number.isFinite(options.offset) ? Number(options.offset) : 0;
-    const limit = Math.max(1, Math.min(100, Math.trunc(requestedLimit)));
-    const offset = Math.max(0, Math.trunc(requestedOffset));
-    const where = ["user_id=?", "deleted_at IS NULL", "archived_at IS NOT NULL"];
-    const parameters: Array<string | number> = [userId];
-    const query = options.query?.trim().slice(0, 100);
-    if (query) { where.push("title LIKE ? ESCAPE '\\' COLLATE NOCASE"); parameters.push(`%${query.replace(/[\\%_]/g, "\\$&")}%`); }
-    const clause = where.join(" AND ");
-    const total = Number((this.sqlite.prepare(`SELECT count(1) AS count FROM conversations WHERE ${clause}`).get(...parameters) as { count: number }).count);
-    const conversations = this.sqlite.prepare(`SELECT ${conversationSelect} FROM conversations WHERE ${clause} ORDER BY archived_at DESC,id LIMIT ? OFFSET ?`)
-      .all(...parameters, limit, offset) as ConversationRow[];
-    const nextOffset = offset + conversations.length;
-    return { conversations, total, hasMore: nextOffset < total, nextOffset: nextOffset < total ? nextOffset : null };
+    return listArchivedConversationPage(this.sqlite, userId, options);
   }
 
   ensureDefaultProject(id: string, userId: string, name: string, rootPath: string, executorId = "local-host"): ProjectRow {
@@ -2894,7 +2849,7 @@ export class AppDatabase {
   }
 
   getConversation(id: string): ConversationRow | undefined {
-    return this.sqlite.prepare(`SELECT ${conversationSelect} FROM conversations WHERE id=?`).get(id) as ConversationRow | undefined;
+    return this.sqlite.prepare(`${conversationReadSql} WHERE id=?`).get(id) as ConversationRow | undefined;
   }
 
   getConversationStorage(id: string): ConversationStorageRow | undefined {
@@ -2950,15 +2905,15 @@ export class AppDatabase {
   }
 
   getConversationForUser(id: string, userId: string): ConversationRow | undefined {
-    return this.sqlite.prepare(`SELECT ${conversationSelect} FROM conversations WHERE id=? AND user_id=? AND deleted_at IS NULL`).get(id, userId) as ConversationRow | undefined;
+    return this.sqlite.prepare(`${conversationReadSql} WHERE id=? AND user_id=? AND deleted_at IS NULL`).get(id, userId) as ConversationRow | undefined;
   }
 
   getConversationCleanupForUser(id: string, userId: string): ConversationRow | undefined {
-    return this.sqlite.prepare(`SELECT ${conversationSelect} FROM conversations WHERE id=? AND user_id=? AND deletion_state IN ('deleting','cleanup_failed')`).get(id, userId) as ConversationRow | undefined;
+    return this.sqlite.prepare(`${conversationReadSql} WHERE id=? AND user_id=? AND deletion_state IN ('deleting','cleanup_failed')`).get(id, userId) as ConversationRow | undefined;
   }
 
   listConversationCleanupCandidates(): ConversationRow[] {
-    return this.sqlite.prepare(`SELECT ${conversationSelect} FROM conversations WHERE deletion_state IN ('deleting','cleanup_failed') ORDER BY updated_at,id`).all() as ConversationRow[];
+    return this.sqlite.prepare(`${conversationReadSql} WHERE deletion_state IN ('deleting','cleanup_failed') ORDER BY updated_at,id`).all() as ConversationRow[];
   }
 
   judgmentAttachmentProtectsConversation(id: string): boolean {
@@ -3007,8 +2962,7 @@ export class AppDatabase {
 
   findReusableEmptyConversation(userId: string, projectId: string, selection?: StoredAgentSelection): ConversationRow | undefined {
     return this.sqlite.prepare(`
-      SELECT ${conversationSelect}
-      FROM conversations
+      ${conversationReadSql}
       WHERE user_id=? AND project_id=?
         AND (? IS NULL OR (agent_model=? AND reasoning_effort=?))
         AND title='新任务' AND title_source='default'
@@ -3038,7 +2992,7 @@ export class AppDatabase {
           SELECT 1 FROM wake_plans
           WHERE wake_plans.conversation_id=conversations.id OR wake_plans.target_conversation_id=conversations.id
         )
-      ORDER BY sidebar_order DESC,created_at DESC,id DESC
+      ORDER BY sidebar_order DESC,conversations.created_at DESC,id DESC
       LIMIT 1
     `).get(userId, projectId, selection?.model ?? null, selection?.model ?? null, selection?.reasoningEffort ?? null) as ConversationRow | undefined;
   }
@@ -3083,7 +3037,7 @@ export class AppDatabase {
   }
 
   getConversationByCodexThread(projectId: string, threadId: string): ConversationRow | undefined {
-    return this.sqlite.prepare(`SELECT ${conversationSelect} FROM conversations WHERE project_id=? AND (codex_thread_id=? OR EXISTS (
+    return this.sqlite.prepare(`${conversationReadSql} WHERE project_id=? AND (codex_thread_id=? OR EXISTS (
         SELECT 1 FROM agent_engine_sessions s WHERE s.conversation_id=conversations.id AND s.engine_id='codex' AND s.native_id=?)) AND deleted_at IS NULL LIMIT 1`)
       .get(projectId, threadId, threadId) as ConversationRow | undefined;
   }
@@ -3100,10 +3054,9 @@ export class AppDatabase {
         return undefined;
       }
       const duplicates = this.sqlite.prepare(`
-        SELECT ${conversationSelect}
-        FROM conversations
+        ${conversationReadSql}
         WHERE project_id=? AND codex_thread_id=? AND id<>? AND deleted_at IS NULL
-        ORDER BY created_at,id
+        ORDER BY conversations.created_at,id
       `).all(target.project_id, threadId, id) as ConversationRow[];
       for (const duplicate of duplicates) {
         if (duplicate.user_id !== target.user_id || duplicate.sync_origin !== "codex_app") {
@@ -3895,6 +3848,19 @@ export class AppDatabase {
     `).get(conversationId) as Pick<MessageRow, "id" | "content"> | undefined;
   }
 
+  projectTextToolsEnabled(project: ProjectRow): boolean {
+    return Boolean(this.sqlite.prepare(`SELECT 1 FROM project_text_tool_policies
+      WHERE project_id=? AND user_id=? AND executor_id=? AND root_path=? AND enabled=1`)
+      .get(project.id, project.user_id, project.executor_id, project.root_path));
+  }
+
+  setProjectTextTools(project: ProjectRow, enabled: boolean): void {
+    this.sqlite.prepare(`INSERT INTO project_text_tool_policies VALUES(?,?,?,?,?,?)
+      ON CONFLICT(project_id) DO UPDATE SET user_id=excluded.user_id,executor_id=excluded.executor_id,
+      root_path=excluded.root_path,enabled=excluded.enabled,updated_at=excluded.updated_at`)
+      .run(project.id, project.user_id, project.executor_id, project.root_path, enabled ? 1 : 0, new Date().toISOString());
+  }
+
   getConversationOptionalCapabilities(conversationId: string): OptionalAgentCapabilities | null {
     const row = this.sqlite.prepare("SELECT optional_capabilities_json FROM conversations WHERE id=?")
       .get(conversationId) as { optional_capabilities_json: string | null } | undefined;
@@ -3913,6 +3879,21 @@ export class AppDatabase {
   setConversationOptionalCapabilities(conversationId: string, capabilities: OptionalAgentCapabilities): void {
     this.sqlite.prepare("UPDATE conversations SET optional_capabilities_json=? WHERE id=?")
       .run(JSON.stringify(capabilities), conversationId);
+  }
+
+  personalContextReceipt(sessionId: string): { fingerprint: string; revision: number } | undefined {
+    return this.sqlite.prepare("SELECT fingerprint,revision FROM personal_context_receipts WHERE session_id=?")
+      .get(sessionId) as { fingerprint: string; revision: number } | undefined;
+  }
+
+  recordPersonalContextReceipt(jobId: string, revision: number, fingerprint?: string): void {
+    if (!fingerprint || !/^[a-f0-9]{64}$/.test(fingerprint)) return;
+    this.sqlite.prepare(`INSERT INTO personal_context_receipts(session_id,fingerprint,revision,queue_seq)
+      SELECT s.id,?,?,j.queue_seq FROM jobs j JOIN agent_job_sessions b ON b.job_id=j.id
+      JOIN agent_engine_sessions s ON s.id=b.session_id AND s.conversation_id=j.conversation_id
+      WHERE j.id=? AND s.native_id IS NOT NULL
+      ON CONFLICT(session_id) DO UPDATE SET fingerprint=excluded.fingerprint,revision=excluded.revision,queue_seq=excluded.queue_seq
+      WHERE excluded.queue_seq>=personal_context_receipts.queue_seq`).run(fingerprint, revision, jobId);
   }
 
   setConversationPersonalContextRevision(conversationId: string, revision: number): void {
@@ -4710,55 +4691,11 @@ export class AppDatabase {
   }
 
   listMessages(conversationId: string): Array<MessageRow & { files: FileRow[] }> {
-    const view=voicePresentation(this,conversationId);
-    const stored = this.sqlite.prepare("SELECT * FROM messages WHERE conversation_id=? AND is_internal=0 ORDER BY created_at,id").all(conversationId) as MessageRow[];
-    const messages=[...stored.filter(m=>!view.hidden.has(m.id)),...view.messages].sort((a,b)=>a.created_at.localeCompare(b.created_at)||a.id.localeCompare(b.id));
-    const files = this.sqlite.prepare("SELECT * FROM files WHERE conversation_id=? ORDER BY created_at,id").all(conversationId) as FileRow[];
-    return messages.map((message) => ({
-      ...message,
-      files: files.filter((file) => file.message_id === message.id && (file.kind === "upload" || isDeliverablePath(file.relative_path))),
-    }));
+    return readConversationMessages(this, conversationId);
   }
 
   listMessagesPage(conversationId: string, beforeMessageId?: string, limit = 30): MessagePage | undefined {
-    const pageSize = Math.min(100, Math.max(1, Math.trunc(limit)));
-    if(voicePresentation(this,conversationId).active){
-      let all=this.listMessages(conversationId);
-      if(beforeMessageId){const at=all.findIndex(m=>m.id===beforeMessageId);if(at<0)return undefined;all=all.slice(0,at);}
-      const hasMore=all.length>pageSize,messages=all.slice(-pageSize);
-      return {messages,hasMore,nextCursor:hasMore?messages[0].id:null};
-    }
-    let newestFirst: MessageRow[];
-    if (beforeMessageId) {
-      const cursor = this.getMessage(beforeMessageId);
-      if (!cursor || cursor.conversation_id !== conversationId) return undefined;
-      newestFirst = this.sqlite.prepare(`
-        SELECT * FROM messages
-        WHERE conversation_id=? AND is_internal=0 AND (created_at<? OR (created_at=? AND id<?))
-        ORDER BY created_at DESC,id DESC LIMIT ?
-      `).all(conversationId, cursor.created_at, cursor.created_at, cursor.id, pageSize + 1) as MessageRow[];
-    } else {
-      newestFirst = this.sqlite.prepare(`
-        SELECT * FROM messages WHERE conversation_id=? AND is_internal=0
-        ORDER BY created_at DESC,id DESC LIMIT ?
-      `).all(conversationId, pageSize + 1) as MessageRow[];
-    }
-
-    const hasMore = newestFirst.length > pageSize;
-    const messages = newestFirst.slice(0, pageSize).reverse();
-    if (messages.length === 0) return { messages: [], hasMore: false, nextCursor: null };
-    const placeholders = messages.map(() => "?").join(",");
-    const files = this.sqlite.prepare(`
-      SELECT * FROM files WHERE conversation_id=? AND message_id IN (${placeholders}) ORDER BY created_at,id
-    `).all(conversationId, ...messages.map((message) => message.id)) as FileRow[];
-    return {
-      messages: messages.map((message) => ({
-        ...message,
-        files: files.filter((file) => file.message_id === message.id && (file.kind === "upload" || isDeliverablePath(file.relative_path))),
-      })),
-      hasMore,
-      nextCursor: hasMore ? messages[0].id : null,
-    };
+    return readConversationPage(this, conversationId, beforeMessageId, limit);
   }
 
   addFile(file: FileRow): void {
@@ -5882,6 +5819,7 @@ export class AppDatabase {
     const now = new Date().toISOString();
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
+      this.workflows.invalidateForSteer(prompt.conversation_id);
       this.sqlite.prepare("INSERT INTO messages(id,conversation_id,role,content,quote_excerpt,created_at) VALUES(?,?,'user',?,?,?)")
         .run(messageId, prompt.conversation_id, prompt.content, prompt.quote_excerpt, now);
       if(isVoicePending(this,pendingId))this.sqlite.prepare('UPDATE messages SET is_internal=1 WHERE id=?').run(messageId);
@@ -6467,6 +6405,7 @@ export class AppDatabase {
       );
       if (payload.personalContextRevision !== undefined) {
         this.setConversationPersonalContextRevision(conversationId, payload.personalContextRevision);
+        this.recordPersonalContextReceipt(id, payload.personalContextRevision, payload.personalContextFingerprint);
       }
       this.sqlite.prepare(`
         UPDATE jobs SET status='completed',error=NULL,finalization_state='db_committed',
@@ -6602,14 +6541,20 @@ export class AppDatabase {
     }
   }
 
-  appendEvent(jobId: string, eventType: string, payload: unknown): number {
+  appendEvent(jobId: string, eventType: string, payload: unknown, trial?: StreamTrial, streamItem?: string): number {
     // Roll back the insert too if the second write fails. A queued callback can
     // then retry without duplicating events or leaving sequence gaps.
     this.sqlite.exec("SAVEPOINT append_job_event");
     try {
       const row = { seq: nextJobEventSequence(this.sqlite, jobId) };
       const now = new Date().toISOString();
-      this.sqlite.prepare("INSERT INTO job_events(job_id,seq,event_type,payload,created_at) VALUES(?,?,?,?,?)").run(jobId, row.seq, eventType, JSON.stringify(payload), now);
+      const raw = JSON.stringify(payload);
+      const detail = payload && typeof payload === "object" && "kind" in payload && payload.kind === "assistant_stream" && "detail" in payload
+        ? payload.detail : undefined;
+      const stored = trial && streamItem && eventType === "progress" && typeof detail === "string" && detail.length <= 100_000
+        ? storeStreamEvent(this.sqlite, trial, jobId, row.seq, streamItem, detail, raw) : undefined;
+      this.sqlite.prepare("INSERT INTO job_events(job_id,seq,event_type,payload,created_at,stream_base_id) VALUES(?,?,?,?,?,?)")
+        .run(jobId, row.seq, eventType, stored?.payload ?? raw, now, stored?.baseId ?? null);
       this.sqlite.prepare("UPDATE jobs SET updated_at=? WHERE id=?").run(now, jobId);
       this.sqlite.exec("RELEASE append_job_event");
       return row.seq;
@@ -6620,7 +6565,7 @@ export class AppDatabase {
   }
 
   listEvents(jobId: string, after = 0): JobEventRow[] {
-    return this.sqlite.prepare("SELECT seq,event_type,payload,created_at FROM job_events WHERE job_id=? AND seq>? ORDER BY seq").all(jobId, after) as JobEventRow[];
+    return this.sqlite.prepare("SELECT seq,event_type,payload,created_at FROM job_event_history_v1 WHERE job_id=? AND seq>? ORDER BY seq").all(jobId, after) as JobEventRow[];
   }
 
   listRecentEvents(jobId: string, limit: number): JobEventRow[] {
@@ -6629,7 +6574,7 @@ export class AppDatabase {
       SELECT seq,event_type,payload,created_at
       FROM (
         SELECT seq,event_type,payload,created_at
-        FROM job_events
+        FROM job_event_history_v1
         WHERE job_id=?
         ORDER BY seq DESC
         LIMIT ?

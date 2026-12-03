@@ -213,3 +213,7 @@ The minimum installation commands remain unchanged. Before an existing-site
 upgrade, follow [the November 28 checklist](UPGRADE_20261128.md) for additive
 continuation/callback/reply migrations, bounded transcription, recovery files and
 rollback. Optional integrations retain empty credentials and explicit setup.
+
+## December update
+
+The base installation commands, low-privilege Compose mounts and empty optional configuration remain unchanged. Review [the December migration guide](UPGRADE_20261203.md) before upgrading an existing database. Gemini is optional; its compatible node runtime is installed separately from the base image.

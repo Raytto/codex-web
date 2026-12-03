@@ -8,7 +8,8 @@ import { engineForModel } from "./agent-engine.js";
 import { resolveAntigravityModel, type AntigravityAgentOptions } from "../remote-worker/src/antigravity-runtime.js";
 import { spawnMemoryWorker } from "./memory-worker.js";
 import { taskMemoryEnabled, assertTaskMemoryAvailable, taskMemoryErrorCode, MEMORY_LIMIT_MESSAGE } from "./task-memory.js";
-import { createTaskMemoryScope, finishTaskMemoryScope, resolveTenantMemoryPid } from "./task-memory-scope.js";
+import { TenantMemoryRequests } from "./tenant-memory-requests.js";
+import { createTaskMemoryScope, finishTaskMemoryScope } from "./task-memory-scope.js";
 import { operateHostProjectSkill } from "./host-project-skills.js";
 import { NodeTransferEndpoint } from "../remote-worker/src/node-transfer-endpoint.js";
 import { spawnCodexRuntime } from "./codex-lifecycle-lock.js";
@@ -65,7 +66,7 @@ const workers = new Map<string, { model: string; child: ChildProcess; socket: So
 const voiceReviewWorkers = new Map<string, ChildProcess>();
 const titleAgentWorkers = new Map<string, ChildProcess>();
 const geminiTitleRequests = new Set<string>();
-const tenantMemoryScopes = new Map<string, string>();
+const tenantMemory = new TenantMemoryRequests();
 let stopping = false;
 const storageJobs = new HostStorageJobs();
 const nodeTransfers = new NodeTransferEndpoint(path.join(path.dirname(hostDatabasePath), "host-transfer-state"), process.env.PUBLIC_BASE_URL || "");
@@ -143,29 +144,9 @@ function handleConnection(socket: Socket): void {
       return;
     }
     try {
-      if (message.type === "memory_scope_attach") {
-        if (activeJobId || stopping || !taskMemoryEnabled()) throw new Error("Task memory protection unavailable");
-        const target = message.target;
-        if (tenantMemoryScopes.has(target.token)) throw new Error("Duplicate memory scope");
-        tenantMemoryScopes.set(target.token, target.userId);
-        void resolveTenantMemoryPid(target).then(pid => createTaskMemoryScope(pid, target.token, { tenant: true })).then(async () => {
-          if (socket.destroyed) { await finishTaskMemoryScope(target.token); tenantMemoryScopes.delete(target.token); return; }
-          send(socket, { type: "memory_scope_ready", requestId: message.requestId }); socket.end();
-        }, async error => {
-          tenantMemoryScopes.delete(target.token);
-          await finishTaskMemoryScope(target.token).catch(() => undefined);
-          send(socket, { type: "request_failed", requestId: message.requestId, message: error instanceof Error ? error.message : "Task memory protection unavailable", resourceCode: taskMemoryErrorCode(error) ?? "MEMORY_GUARD_UNAVAILABLE" }); socket.end();
-        });
-        return;
-      }
-      if (message.type === "memory_scope_finish") {
-        if (activeJobId || tenantMemoryScopes.get(message.token) !== message.userId) throw new Error("Unknown task memory scope");
-        void finishTaskMemoryScope(message.token).then(result => {
-          tenantMemoryScopes.delete(message.token);
-          send(socket, { type: "memory_scope_result", requestId: message.requestId, result }); socket.end();
-        }, error => {
-          send(socket, { type: "request_failed", requestId: message.requestId, message: error instanceof Error ? error.message : "Task memory cleanup failed" }); socket.end();
-        });
+      if (message.type === "memory_scope_attach" || message.type === "memory_scope_finish") {
+        if (activeJobId || (stopping && message.type === "memory_scope_attach")) throw new Error("Task memory protection unavailable");
+        void tenantMemory.handle(message, socket);
         return;
       }
       if (message.type === "node_transfer") {

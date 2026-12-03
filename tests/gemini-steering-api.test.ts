@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import bcrypt from 'bcryptjs';
+import request from 'supertest';
+import { createApp } from '../server/app.js';
+import { HOST_ROOT_USER_ID } from '../server/host-root-user.js';
+
+test('Gemini pending API locks concurrent actions, records delivery once, and keeps uncertain sends out of automatic dispatch', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-steer-api-'));
+  const instance = createApp({ projectRoot: process.cwd(), dataRoot: path.join(root, 'data'), tenantRoot: path.join(root, 'tenants'), queueAutoStart: false,
+    username: 'tenant', passwordHash: bcrypt.hashSync('Tenant-Test-2026!', 8), sessionSecret: 'fixture-session-secret-longer-than-thirty-two-characters' });
+  t.after(() => { instance.remoteWorkers.close(); instance.db.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const now = new Date().toISOString();
+  instance.db.createUser({ id: HOST_ROOT_USER_ID, username: 'host', display_name: 'Host', password_hash: bcrypt.hashSync('Host-Test-2026!', 8), role: 'owner', status: 'active', created_at: now, updated_at: now });
+  const owner = request.agent(instance.app);
+  const login = await owner.post('/api/auth/login').send({ username: 'host', password: 'Host-Test-2026!' }).expect(200);
+  const headers = { 'X-CSRF-Token': login.body.csrfToken };
+  const selection = { model: 'antigravity:gemini-fixture', reasoningEffort: 'high' };
+  const c = instance.db.createConversation(randomUUID(), 'Gemini fixture', selection, HOST_ROOT_USER_ID);
+  const job = instance.db.createJob(randomUUID(), c.id, undefined, selection);
+  instance.db.updateJob(job.id, 'running');
+  const p = instance.db.createPendingPrompt(randomUUID(), c.id, 'guidance', selection);
+  const fileId = randomUUID();
+  instance.db.addFile({ id: fileId, conversation_id: c.id, message_id: null, pending_prompt_id: p.id, original_name: 'input.txt', relative_path: 'uploads/input.txt', mime_type: 'text/plain', size: 1, kind: 'upload', created_at: now });
+  let entered!: () => void, finish!: (id: string) => void, calls = 0;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  t.mock.method(instance.runner, 'steer', async (jobId: string, content: string, files: unknown[]) => {
+    calls++; assert.equal(jobId, job.id); assert.equal(content, 'guidance'); assert.equal(files.length, 1); entered();
+    return new Promise<string>(resolve => { finish = resolve; });
+  });
+  const url = `/api/conversations/${c.id}/pending-prompts/${p.id}`;
+  const sending = owner.post(url + '/steer').set(headers).then(response => response);
+  await started;
+  for (const suffix of ['/steer', '/restore', '/edit']) await owner.post(url + suffix).set(headers).expect(409);
+  await owner.delete(url).set(headers).expect(409);
+  await owner.put(url).set(headers).send({ message: 'changed' }).expect(409);
+  finish('native-guidance-id');
+  const sent = await sending;
+  assert.equal(sent.status, 200); assert.equal(calls, 1);
+  assert.equal(instance.db.getPendingPrompt(p.id), undefined);
+  assert.equal(instance.db.getFile(fileId)!.message_id, sent.body.message.id);
+  assert.equal(instance.db.getFile(fileId)!.pending_prompt_id, null);
+  assert.equal(instance.db.sqlite.prepare('SELECT COUNT(*) AS n FROM remote_steered_inputs WHERE job_id=?').get(job.id)!.n, 1);
+  await owner.post(url + '/steer').set(headers).expect(200);
+  assert.equal(calls, 1);
+
+  const mismatch = instance.db.createPendingPrompt(randomUUID(), c.id, 'other effort', { ...selection, reasoningEffort: 'low' });
+  await owner.post(`/api/conversations/${c.id}/pending-prompts/${mismatch.id}/steer`).set(headers).expect(409);
+  assert.equal(instance.db.getPendingPrompt(mismatch.id)?.status, 'queued');
+  assert.equal(calls, 1);
+  const voice = instance.db.createPendingPrompt(randomUUID(), c.id, 'recognized guidance', selection, 'quoted context');
+  instance.db.sqlite.prepare("INSERT INTO voice_submissions(id,user_id,conversation_id,pending_prompt_id,client_recording_id,payload_hash,audio_json,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'completed',?,?)")
+    .run(randomUUID(), HOST_ROOT_USER_ID, c.id, voice.id, randomUUID(), 'fixture', '{}', now, now);
+  let voiceCalls = 0;
+  t.mock.method(instance.runner, 'steer', async (_job, content) => { voiceCalls++; assert.match(content, /recognized guidance/); assert.match(content, /quoted context/); return 'voice-turn'; });
+  const voiceUrl = `/api/conversations/${c.id}/pending-prompts/${voice.id}/steer`;
+  const voiceSent = await owner.post(voiceUrl).set(headers).expect(200);
+  const voiceRepeated = await owner.post(voiceUrl).set(headers).expect(200);
+  assert.equal(voiceSent.body.message.id, voiceRepeated.body.message.id);
+  assert.equal(voiceCalls, 1);
+  const uncertain = instance.db.createPendingPrompt(randomUUID(), c.id, 'once', selection);
+  t.mock.method(instance.runner, 'steer', async () => { throw new Error('transport closed'); });
+  const refused = await owner.post(`/api/conversations/${c.id}/pending-prompts/${uncertain.id}/steer`).set(headers).expect(409);
+  assert.match(refused.body.error, /保留为草稿/);
+  assert.equal(instance.db.getPendingPrompt(uncertain.id)?.status, 'editing');
+  assert.equal(instance.db.materializePendingPrompt(uncertain.id, randomUUID(), randomUUID()), undefined);
+  assert.deepEqual(instance.db.sqlite.prepare('PRAGMA foreign_key_check').all(), []);
+});

@@ -43,7 +43,10 @@ test('old events are pruned only after verified cloud storage, and an empty even
   let now=Date.now(),badHash=true;const cid=crypto.randomUUID(),jid=crypto.randomUUID(),key=path.join(root,'key'),recipient=path.join(root,'recipient'),events=path.join(root,'events');
   execFileSync('age-keygen',['-o',key],{stdio:'ignore'});fs.writeFileSync(recipient,execFileSync('age-keygen',['-y',key]));
   db.createConversation(cid,'old events');db.createJob(jid,cid);
-  for(let i=1;i<=3;i++)assert.equal(db.appendEvent(jid,'progress',{step:i}),i);
+  const trial={mode:'delta' as const};
+  const expected=Array.from({length:3},(_,i)=>({kind:'assistant_stream',detail:'checkpoint'.repeat(45)+'✓'.repeat(i)}));
+  expected.forEach((event,i)=>assert.equal(db.appendEvent(jid,'progress',event,trial,'item'),i+1));
+  assert.equal(db.sqlite.prepare('SELECT count(*) n FROM job_events WHERE stream_base_id IS NOT NULL').get()!.n,2);
   db.sqlite.prepare("UPDATE jobs SET status='completed' WHERE id=?").run(jid);
   db.sqlite.prepare('UPDATE job_events SET created_at=? WHERE job_id=?').run(new Date(now-40*STORAGE_DAY).toISOString(),jid);
   const catalog=new StorageCatalog(db.sqlite,()=>now),cloud=new Map<string,Buffer>(),policy={...storagePolicy({STORAGE_LIFECYCLE_ENABLED:'1',STORAGE_INSTANCE_ID:'test',STORAGE_REMOTE_ROOT:'/test',STORAGE_DRIVE_ID:'drive',STORAGE_AGE_RECIPIENT:recipient,STORAGE_AGE_IDENTITY:key}),chunkBytes:65536,scratchBytes:4*1024**2};
@@ -60,7 +63,7 @@ test('old events are pruned only after verified cloud storage, and an empty even
   await assert.rejects(readEventHistory(catalog,'other',request,resolve,'test'),/job_not_found/);
   await assert.rejects(readEventHistory(catalog,LEGACY_USER_ID,{...request,afterSeq:-1},resolve,'test'),/cursor_invalid/);
   const restored=await lifecycle.restore(LEGACY_USER_ID,batch.item_id,'tool-read');assert.equal(fs.readFileSync(restored,'utf8').trim().split('\n').length,3);
-  const first=await readEventHistory(catalog,LEGACY_USER_ID,request,resolve,'test');assert.deepEqual(first.events?.map(e=>e.seq),[1,2]);assert.equal(first.nextSeq,2);assert.equal(first.hasMore,true);
+  const first=await readEventHistory(catalog,LEGACY_USER_ID,request,resolve,'test');assert.deepEqual(first.events?.map(e=>e.seq),[1,2]);assert.deepEqual(first.events?.map(e=>JSON.parse(e.payload)),expected.slice(0,2));assert.equal(first.nextSeq,2);assert.equal(first.hasMore,true);
   const second=await readEventHistory(catalog,LEGACY_USER_ID,{...request,afterSeq:2},resolve,'test');assert.deepEqual(second.events?.map(e=>e.seq),[3]);assert.equal(second.hasMore,true);
   assert.deepEqual((await readEventHistory(catalog,LEGACY_USER_ID,{...request,afterSeq:3},resolve,'test')).events?.map(e=>e.seq),[4]);
   const raw=await readEventHistory(catalog,LEGACY_USER_ID,{jobId:jid,batchId:batch.id},resolve,'test');assert.equal(Buffer.from(raw.bodyBase64!,'base64').toString(),fs.readFileSync(restored,'utf8'));

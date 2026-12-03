@@ -107,3 +107,40 @@ test('a later pass on the same host rechecks the current recovery proof',async()
   assert.equal(f.rows.filter(r=>fs.existsSync(r.isolated_path!)).length,1);
  }finally{f.close();}
 });
+
+test('phase and subject survive an interrupted pass; cursor is advanced before waiting on cloud',async()=>{
+ const f=fixture();try{
+  const progress=path.join(f.host.roots.lifecycleRoot!,'maintenance-progress.json');
+  fs.writeFileSync(progress,JSON.stringify({state:'running',phase:'legacy',subject:'interrupted-generation',startedAt:1,updatedAt:2}));
+  f.host.reader.assertPresent=async()=>{
+   const current=JSON.parse(fs.readFileSync(progress,'utf8'));assert.equal(current.state,'running');assert.equal(current.phase,'legacy-purge');
+   assert.equal(current.subject,`conversation:${f.rows[0].subject_id}:1`);
+   assert.equal(JSON.parse(String(f.db.sqlite.prepare("SELECT value_json FROM storage_scan_state WHERE name='maintenance-phase'").get()!.value_json)).next,'archive');
+   throw new Error('storage_cloud_api_network');
+  };
+  const receipt=await runStorageMaintenance(f.host,{maxItems:1});assert.equal(receipt.operationsAttempted,1);assert.equal(receipt.releasedBytes,0);
+  assert.equal(receipt.blocked[0].reason,'storage_cloud_api_network');assert.equal(JSON.parse(fs.readFileSync(progress,'utf8')).state,'finished');
+  const audit=f.db.sqlite.prepare("SELECT details_json FROM storage_audit WHERE action='maintenance_interrupted'").get()!;
+  assert.equal(JSON.parse(String(audit.details_json)).subject,'interrupted-generation');
+ }finally{f.close();}
+});
+
+test('old replica failure gets one retry ahead of untouched backlog; fresh failure returns behind it',async()=>{
+ const f=fixture();try{
+  const ids:string[]=[];
+  for(let n=0;n<2;n++){
+   const item=f.catalog.enroll({userId:LEGACY_USER_ID,scope:'fixture',sourceKey:String(n),kind:'file',locator:{root:'fixture',path:String(n)},name:String(n)});
+   const version=f.catalog.registerVersion(LEGACY_USER_ID,item.id,{sha256:hash(''),bytes:0,fingerprint:'fixture'});
+   f.catalog.verifyVersion(LEGACY_USER_ID,version.id,{},[]);
+   ids.push(f.catalog.recordIsolation(LEGACY_USER_ID,version.id,path.join(f.root,'replica-'+n),0,Date.now()-4*STORAGE_DAY).id);
+  }
+  f.catalog.issue('replica-purge',ids[0],LEGACY_USER_ID,'storage_cloud_api_network');
+  f.db.sqlite.prepare('UPDATE storage_issues SET last_seen_at=?').run(Date.now()-2*STORAGE_DAY);
+  const run=async()=>{
+   f.db.sqlite.prepare("UPDATE storage_scan_state SET value_json=? WHERE name='maintenance-phase'").run(JSON.stringify({next:'replica-purge'}));
+   return runStorageMaintenance(f.host,{maxItems:1});
+  };
+  const old=await run();assert.equal(old.blocked[0].id,ids[0]);assert.equal(old.releasedBytes,0);
+  const fresh=await run();assert.equal(fresh.blocked[0].id,ids[1]);assert.equal(fresh.releasedBytes,0);
+ }finally{f.close();}
+});

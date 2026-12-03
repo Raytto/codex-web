@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import test from 'node:test';
+import {Readable} from 'node:stream';
 import {verifyTarStream} from '../server/storage-tar.js';
 import {sha256Path} from '../server/storage-chunks.js';
 
@@ -40,8 +41,37 @@ test('streams a real age/tar archive, validates every member and materializes on
       }finally{clearTimeout(timer);}
     }
     for(const waitMs of [0,10]){
-      for(const message of ['storage_cloud_api_network','database is locked'])await rejectedMember(message,message,waitMs);
+      for(const message of ['storage_cloud_api_network','storage_cloud_api_http_429','database is locked'])await rejectedMember(message,message,waitMs);
       await rejectedMember('private provider URL must not enter diagnostics','storage_archive_stream_verification_failed',waitMs);
     }
   }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('stalled archive and failed conversion settle and reap children; progressing archives may exceed idle budget',{timeout:15000},async()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'pp-storage-tar-stall-'));
+ try{
+  const key=path.join(root,'key'),body=crypto.randomBytes(2*1024**2),source=path.join(root,'one');
+  fs.writeFileSync(source,body);execFileSync('age-keygen',['-o',key],{stdio:'ignore'});
+  const recipient=execFileSync('age-keygen',['-y',key],{encoding:'utf8'}).trim();
+  execFileSync('tar',['-cf',path.join(root,'input.tar'),'-C',root,'one']);
+  execFileSync('age',['-r',recipient,'-o',path.join(root,'input.age'),path.join(root,'input.tar')]);
+  const data=fs.readFileSync(path.join(root,'input.age'));
+  const options={identity:key,ciphertextSha256:sha256Path(path.join(root,'input.age')),ciphertextBytes:data.length,
+   members:{one:{size:body.length,sha256:sha256Path(source)}},maxPlaintextBytes:body.length};
+  const children=()=>fs.readFileSync(`/proc/self/task/${process.pid}/children`,'utf8').trim();
+  const baseline=children();
+  const stalled=(bytes:number)=>Readable.from((async function*(){yield data.subarray(0,bytes);await new Promise(()=>{});})());
+  const begin=Date.now();
+  await assert.rejects(verifyTarStream({...options,stream:stalled(256*1024),idleMs:100}),{message:'storage_transfer_idle_timeout'});
+  assert.ok(Date.now()-begin<4000);assert.equal(children(),baseline);
+  let failed=false;const failedAt=Date.now();
+  await assert.rejects(verifyTarStream({...options,stream:stalled(1536*1024),idleMs:5000,onMember:async(_name,_size,stream)=>{
+   for await(const _data of stream){failed=true;throw new Error('storage_cloud_api_network');}
+  }}),{message:'storage_cloud_api_network'});
+  assert.equal(failed,true);assert.ok(Date.now()-failedAt<4000);assert.equal(children(),baseline);
+  const progressing=Readable.from((async function*(){for(let at=0;at<data.length;at+=65536){yield data.subarray(at,at+65536);await new Promise(resolve=>setTimeout(resolve,25));}})());
+  const slowAt=Date.now();let actual=0;
+  const result=await verifyTarStream({...options,stream:progressing,idleMs:200,onMember:async(_name,_size,stream)=>{for await(const chunk of stream)actual+=chunk.length;}});
+  assert.equal(result.files,1);assert.equal(actual,body.length);assert.ok(Date.now()-slowAt>400);assert.equal(children(),baseline);
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
 });

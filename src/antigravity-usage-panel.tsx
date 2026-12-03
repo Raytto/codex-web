@@ -3,11 +3,19 @@ import { Gauge, LoaderCircle, RefreshCw } from "lucide-react";
 import { api, type AntigravityUsage } from "./api";
 import { quotaGroup, quotaRemaining, quotaReset, quotaTime, quotaWindow } from "./antigravity-usage-format";
 
+const snapshots = new Map<string, AntigravityUsage>();
+export function clearAntigravityUsageSnapshots(): void { snapshots.clear(); }
+// Invalidations also apply while the panel is unmounted.
+if (typeof window !== "undefined") window.addEventListener("codex-web-models-changed", (event) => {
+  const executor = (event as CustomEvent<{ executorId?: string }>).detail?.executorId;
+  for (const key of snapshots.keys()) if (key.startsWith(`${executor}:`)) snapshots.delete(key);
+});
+
 /** Only mounted while its menu/account view is visible. Each node and account
  * gets a separate generation; a late response cannot leak into another view. */
 export function AntigravityUsagePanel({ executorId, accountId, refreshKey = 0 }: { executorId: string; accountId?: string; refreshKey?: number }) {
   const key = `${executorId}:${accountId ?? "active"}`;
-  const [snapshot, setSnapshot] = useState<{ key: string; value: AntigravityUsage } | null>(null);
+  const [snapshot, setSnapshot] = useState<{ key: string; value: AntigravityUsage } | null>(() => snapshots.has(key) ? { key, value: snapshots.get(key)! } : null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const generation = useRef(0), pending = useRef(false);
@@ -17,7 +25,7 @@ export function AntigravityUsagePanel({ executorId, accountId, refreshKey = 0 }:
     pending.current = true; setLoading(true);
     try {
       const value = await api.geminiUsage(executorId, accountId, force);
-      if (current === generation.current) { setSnapshot({ key, value }); setError(""); }
+      if (current === generation.current) { snapshots.set(key, value); setSnapshot({ key, value }); setError(""); }
     } catch (reason) {
       if (current === generation.current) setError(reason instanceof Error ? reason.message : "Antigravity 用量查询失败，请稍后刷新。");
     } finally {
@@ -26,24 +34,25 @@ export function AntigravityUsagePanel({ executorId, accountId, refreshKey = 0 }:
   }, [executorId, accountId, key]);
 
   useEffect(() => {
-    generation.current++; pending.current = false; setSnapshot(null); setError("");
-    void refresh(refreshKey > 0);
+    generation.current++; pending.current = false; setSnapshot(snapshots.has(key) ? { key, value: snapshots.get(key)! } : null); setError("");
+    void refresh();
     const visible = () => { if (document.visibilityState === "visible") void refresh(); };
     const changed = (event: Event) => {
       if ((event as CustomEvent<{ executorId?: string }>).detail?.executorId !== executorId) return;
-      generation.current++; pending.current = false; setSnapshot(null); void refresh();
+      generation.current++; pending.current = false; snapshots.delete(key); setSnapshot(null); void refresh();
     };
     const timer = window.setInterval(visible, 60_000);
     document.addEventListener("visibilitychange", visible);
     window.addEventListener("codex-web-models-changed", changed);
     return () => { generation.current++; pending.current = false; window.clearInterval(timer); document.removeEventListener("visibilitychange", visible); window.removeEventListener("codex-web-models-changed", changed); };
-  }, [refresh, refreshKey, executorId]);
+  }, [refresh, refreshKey, executorId, key]);
 
   const value = snapshot?.key === key ? snapshot.value : null;
   return <section className="antigravity-usage" aria-label="Antigravity 用量">
     <div className="antigravity-usage-heading"><span><Gauge size={15} />Antigravity 额度</span><button type="button" aria-label="刷新 Antigravity 用量" title="刷新用量" disabled={loading} onClick={() => void refresh(true)}>{loading ? <LoaderCircle size={15} className="spin" /> : <RefreshCw size={15} />}</button></div>
     {!value && !error && <p role="status">正在读取用量…</p>}
     {(error || value?.error) && <p className="antigravity-usage-error" role="status">{error || value?.error}{error && value ? " 以下为上次成功查询数据。" : ""}</p>}
+    {value?.quotaUpdatedAt && Date.now() - Date.parse(value.quotaUpdatedAt) > 10 * 60_000 && <p role="status">以下为较早的成功记录，后台将继续尝试更新。</p>}
     {value && value.state !== "unavailable" && <>
       {value.groups.map((group, index) => <div className="antigravity-usage-group" key={`${group.label}:${index}`}>
         <h4>{quotaGroup(group.label)}</h4>

@@ -241,3 +241,7 @@ Version 1.20.2 allows up to 256 automatically collected result files (including 
 账号管理可在当前节点添加 Gemini 账号。首次登录安装并校验受管 Antigravity CLI 1.4.6；Windows 包含 ConPTY 登录组件。Google 登录、账号配置与原生会话保留在本节点，模型和思考深度从活动账号的真实目录读取。没有有效账号时不提供 Gemini 模型。
 
 每次请求只运行所选模型的引擎。项目 AGENTS.md 与知识文件共用；Gemini 原生会话与 Codex 原生会话分别保存。Gemini 补充消息排队到下一轮，图片提供文件路径。完整机制与验收边界见 [多引擎说明](../docs/MULTI_ENGINE.md)。
+
+## Version 1.22.8
+
+The optional Gemini adapter uses pinned Antigravity CLI 1.5.20 and advertises ACP live-guidance and cached-usage capabilities. Existing accounts remain node-local; upgrading does not import a server account. Project text tools require explicit exact-scope authorization and an existing installation. Verify a real task, live guidance, usage refresh and reconnect on each configured device. See [ACP](../docs/GEMINI_ACP.md) and [text policies](../docs/WORK_TEXT_TOOLS.md).

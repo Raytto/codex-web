@@ -16,7 +16,7 @@ export type DeploymentStepStatus = {
   completedUnits?: number;
   totalUnits?: number;
 };
-export type DeploymentBlocker = { jobId: string; title: string; executor: string; startedAt: string | null };
+export type DeploymentBlocker = { jobId: string; title: string; executor: string; startedAt: string | null; lastActivityAt?: string };
 
 export function parseDeploymentSteps(input: unknown): DeploymentStepStatus[] {
   if (!Array.isArray(input)) return [];

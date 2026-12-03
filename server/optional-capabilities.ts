@@ -1,4 +1,5 @@
 export type OptionalAgentCapabilities = {
+  workTextTools?: boolean;
   apps: boolean;
   remotePlugin: boolean;
   goals: boolean;
@@ -20,7 +21,7 @@ export function isOptionalAgentCapabilities(value: unknown): value is OptionalAg
   return Object.keys(DEFAULT_OPTIONAL_AGENT_CAPABILITIES).every((key) => typeof record[key] === "boolean");
 }
 
-const CONNECTOR_SUBJECT = /(?:\b(?:apps?|connectors?|plugins?|github|gitlab|gmail|sharepoint|slack|notion|figma|box|teams|atlassian|rovo)\b|\bgoogle\s+(?:drive|calendar)\b|\boutlook(?:\s+(?:email|calendar))?\b|应用连接器|连接器|插件|谷歌(?:云端硬盘|日历)|邮箱|邮件|网盘|日历)/i;
+const CONNECTOR_SUBJECT = /(?:\b(?:apps?|connectors?|plugins?|lg-text|github|gitlab|gmail|sharepoint|slack|notion|figma|box|teams|atlassian|rovo)\b|\bgoogle\s+(?:drive|calendar)\b|\boutlook(?:\s+(?:email|calendar))?\b|文本平台|游戏文本|补英文|应用连接器|连接器|插件|谷歌(?:云端硬盘|日历)|邮箱|邮件|网盘|日历)/i;
 const APP_ACTION = /(?:使用|启用|打开|调用|接入|连接|授权|读取|查看|查找|搜索|列出|同步|发送|安装|创建|更新|修改|修复|调试|评论|提交|\b(?:use|enable|open|call|connect|authorize|read|view|find|search|list|sync|send|install|create|update|edit|fix|debug|comment|commit)\b)/i;
 const GOAL_SUBJECT = /(?:\bgoals?\b|长期目标|持续目标|目标追踪|目标跟踪)/i;
 const GOAL_ACTION = /(?:创建|建立|设置|启用|使用|追踪|跟踪|\b(?:create|set|enable|use|track)\b)/i;
@@ -28,12 +29,14 @@ const GAME_MCP_SUBJECT = /(?:owner_game_analysis_batch|游戏(?:视频)?分析\s
 const GAME_MCP_ACTION = /(?:使用|启用|调用|运行|执行|分析|批量处理|\b(?:use|enable|call|run|analy[sz]e|process)\b)/i;
 const DISABLE_ACTION = /(?:不要|无需|不用|关闭|禁用|停用|默认.{0,4}关闭|\bdisable\b|\bturn\s+off\b|\bdo\s+not\s+use\b)/i;
 
-function detectIntent(text: string, subject: RegExp, action: RegExp): boolean | undefined {
+const CONNECTOR_DISABLE_ACTION = /(?:禁用|停用|关闭|不要(?:再|自动)?(?:使用|调用|启用)|不(?:使用|调用|启用)|不用(?:再)?(?:插件|连接器|文本平台|lg-text)|\bdisable\b|\bturn\s+off\b|\bdo\s+not\s+use\b)/i;
+
+function detectIntent(text: string, subject: RegExp, action: RegExp, disable = DISABLE_ACTION): boolean | undefined {
   const chunks = text.split(/[。！？!?\n;；]/);
   let decision: boolean | undefined;
   for (const chunk of chunks) {
     if (!subject.test(chunk)) continue;
-    if (DISABLE_ACTION.test(chunk)) decision = false;
+    if (disable.test(chunk)) decision = false;
     else if (action.test(chunk)) decision = true;
   }
   return decision;
@@ -55,7 +58,7 @@ export function updateOptionalAgentCapabilities(
   for (const prompt of userPrompts) {
     const text = prompt.trim();
     if (!text) continue;
-    const appIntent = /app:\/\//i.test(text) ? true : detectIntent(text, CONNECTOR_SUBJECT, APP_ACTION);
+    const appIntent = /app:\/\//i.test(text) ? !CONNECTOR_DISABLE_ACTION.test(text) : detectIntent(text, CONNECTOR_SUBJECT, APP_ACTION, CONNECTOR_DISABLE_ACTION);
     if (appIntent !== undefined) {
       capabilities.apps = appIntent;
       capabilities.remotePlugin = appIntent;
@@ -66,6 +69,23 @@ export function updateOptionalAgentCapabilities(
     if (gameMcpIntent !== undefined) capabilities.gameAnalysisMcp = gameMcpIntent;
   }
   return capabilities;
+}
+
+// A project policy is authorization to expose the node's already installed tools,
+// never authorization to install a plugin, copy credentials, or perform a write.
+// Replay explicit user choices over the project default, not legacy inferred false.
+export function resolveProjectTextCapabilities(
+  stored: OptionalAgentCapabilities | null, prompts: string[], enabled: boolean,
+): OptionalAgentCapabilities {
+  if (!enabled) {
+    const base = stored?.workTextTools ? { ...stored, apps: false, remotePlugin: false } : stored;
+    const result = base ? updateOptionalAgentCapabilities(base, prompts.slice(-1)) : detectOptionalAgentCapabilities(prompts);
+    delete result.workTextTools;
+    return result;
+  }
+  const result = updateOptionalAgentCapabilities({ ...DEFAULT_OPTIONAL_AGENT_CAPABILITIES, ...stored, apps: true, remotePlugin: true }, prompts);
+  result.workTextTools = result.apps && result.remotePlugin;
+  return result;
 }
 
 const SPECIALIZED_SKILL_ROUTES: Array<{ name: string; intent: RegExp }> = [

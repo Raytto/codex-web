@@ -34,3 +34,7 @@ Validation covers HTTP status/block/phase/close, stale revisions, repeatable
 contract recovery, retained closing identity, persistent evidence and audit,
 plus existing wait/restart/authorization tests. Text token counts are estimates;
 they do not establish billing, cache, latency or paired task-quality improvements.
+
+## Scoped native context acknowledgements
+
+A context receipt binds the conversation, native thread and engine fingerprint. An accepted unchanged revision can skip repeated rendering only for that same native scope. Thread or engine changes require fresh context; failed delivery does not acknowledge input. This stores protocol metadata, never a copied account profile.

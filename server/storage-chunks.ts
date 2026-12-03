@@ -1,3 +1,4 @@
+import {storageTransferProgress,storageTransferCheck,storageTransferSignal,abortableStorageWork,watchStorageChild,stopStorageTransfer} from './storage-transfer-control.js';
 import { fileChunkBytes, LEGACY_CHUNK_BYTES, MAX_CHUNK_BYTES } from './storage-chunk-layout.js';
 import {isStorageIdentity} from './storage-key.js';
 import crypto from 'node:crypto';
@@ -32,24 +33,29 @@ function processExit(child:ReturnType<typeof spawn>,label:string):Promise<void> 
 }
 async function encodeRange(source:string,start:number,length:number,target:string,recipient:string,age:string):Promise<void> {
   const child=spawn(age,['-R',recipient],{stdio:['pipe','pipe','ignore']});
+  const unwatch=watchStorageChild(child);
+  const meter=new Transform({transform(data:Buffer,_encoding,done){storageTransferProgress('chunk_encrypt',data.length);done(null,data);}});
   const input=length ? fs.createReadStream(source,{fd:fs.openSync(source,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW),autoClose:true,start,end:start+length-1}) : (await import('node:stream')).Readable.from([]);
   const output=fs.createWriteStream(target,{flags:'wx',mode:0o600});
+  const work=[processExit(child,'storage_encrypt'),pipeline(input,meter,createGzip(),child.stdin!),pipeline(child.stdout!,output)];
   try {
-    await Promise.all([processExit(child,'storage_encrypt'),pipeline(input,createGzip(),child.stdin!),pipeline(child.stdout!,output)]);
+    await Promise.all(work);storageTransferCheck();
     const fd=fs.openSync(target,'r');try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
-  } catch(e){child.kill();throw e;}
+  } catch(e){await stopStorageTransfer([child],[input,meter,child.stdin,child.stdout,output],work);throw e;}finally{unwatch();}
 }
 async function decodeVerified(file:string,identity:string,age:string,expected:{sha256:string;bytes:number},destination?:Writable,onProgress?:(bytes:number)=>void):Promise<void> {
   const child=spawn(age,['-d','-i',identity,file],{stdio:['ignore','pipe','ignore']});
+  const unwatch=watchStorageChild(child);
   const hash=crypto.createHash('sha256');let bytes=0;
   const meter=new Transform({transform(data:Buffer,_enc,done){
     bytes+=data.length;
     if(bytes>expected.bytes){done(new Error('storage_plaintext_size_exceeded'));return;}
-    hash.update(data);onProgress?.(bytes);done(null,data);
+    hash.update(data);storageTransferProgress('chunk_verify',data.length);onProgress?.(bytes);done(null,data);
   }});
   const sink=destination??new Writable({write(_data,_enc,done){done();}});
-  try{await Promise.all([processExit(child,'storage_decrypt'),pipeline(child.stdout!,createGunzip(),meter,sink)]);}
-  catch(e){child.kill();throw e;}
+  const work=[processExit(child,'storage_decrypt'),pipeline(child.stdout!,createGunzip(),meter,sink)];
+  try{await Promise.all(work);storageTransferCheck();}
+  catch(e){await stopStorageTransfer([child],[child.stdout,meter,sink],work);throw e;}finally{unwatch();}
   if(bytes!==expected.bytes || hash.digest('hex')!==expected.sha256)throw new Error('storage_plaintext_hash_mismatch');
 }
 function hashRange(file:string,start:number,length:number):string {
@@ -85,12 +91,18 @@ export class StorageChunkStore {
     if(disk.bavail*disk.bsize-additionalBytes<disk.blocks*disk.bsize*0.1)throw new Error('storage_disk_reserve');
   }
   private async ioLock():Promise<()=>void> {
+    storageTransferCheck();
     const fd=fs.openSync(path.join(path.dirname(this.scratch),`.${path.basename(this.scratch)}.io.lock`),fs.constants.O_CREAT|fs.constants.O_RDWR|fs.constants.O_NOFOLLOW,0o600);
-    try{const child=spawn('flock',['--exclusive','--wait','900','3'],{stdio:['ignore','ignore','ignore',fd]});
-      await processExit(child,'storage_io_lock');return ()=>fs.closeSync(fd);
-    }catch(e){fs.closeSync(fd);throw e;}
+    const child=spawn('flock',['--exclusive','--wait','900','3'],{stdio:['ignore','ignore','ignore',fd]});
+    const unwatch=watchStorageChild(child),ended=processExit(child,'storage_io_lock');
+    try{
+      const signal=storageTransferSignal();await (signal?abortableStorageWork(ended,signal):ended);
+      storageTransferCheck();return ()=>fs.closeSync(fd);
+    }catch(e){try{await stopStorageTransfer([child],[],[ended]);}finally{fs.closeSync(fd);}throw e;}
+    finally{unwatch();}
   }
   async archiveFile(userId:string,source:string,options:{firstSeenAt?:number;legacyStream?:boolean}={}):Promise<{sha256:string;bytes:number;fingerprint:string;chunks:StorageChunk[]}> {
+    storageTransferCheck();
     if(isStorageIdentity(source,this.policy.identity))throw new Error('storage_identity_requires_external_custody');
     if(!/^[a-zA-Z0-9_-]+$/.test(userId))throw new Error('storage_user_path_invalid');
     const original=fs.lstatSync(source);
@@ -130,10 +142,10 @@ export class StorageChunkStore {
           if(ciphertextMatches(pending.stage_path,pending))await this.transport.put(pending.stage_path,pending.remote_path);
           // After interruption, a lost stage is recoverable only from this exact
           // immutable remote name. Never generate different ciphertext under it.
-          await this.transport.get(pending.remote_path,download);
+          await this.transport.get(pending.remote_path,download);storageTransferCheck();
           if(!ciphertextMatches(download,pending))throw new Error('storage_ciphertext_hash_mismatch');
           await decodeVerified(download,this.policy.identity,this.age,{sha256:plainHash,bytes});
-          chunk=this.catalog.recordChunk({...pending,remote_file_id:this.transport.fileId?.(pending.remote_path)??null,verified_at:this.catalog.now()});
+          storageTransferCheck();chunk=this.catalog.recordChunk({...pending,remote_file_id:this.transport.fileId?.(pending.remote_path)??null,verified_at:this.catalog.now()});
           this.catalog.db.prepare('DELETE FROM storage_chunk_uploads WHERE id=?').run(pending.id);
           try{fs.unlinkSync(pending.stage_path);}catch{}
         } catch(e) {
@@ -213,6 +225,7 @@ export class StorageChunkStore {
    * local copy. The parent archive remains authoritative until conversion
    * and its complete ciphertext verification have both committed. */
   async archiveStream(userId:string,input:Readable,expected:{sha256:string;bytes:number}):Promise<{sha256:string;bytes:number;fingerprint:string;chunks:StorageChunk[]}> {
+    storageTransferCheck();
     if(!/^[a-f0-9]{64}$/.test(expected.sha256) || !Number.isSafeInteger(expected.bytes) || expected.bytes<0)throw new Error('storage_stream_identity');
     const chunkBytes=Math.min(this.policy.chunkBytes,LEGACY_CHUNK_BYTES);
     this.checkBudget(chunkBytes);let total=0,partBytes=0,fd:number|undefined;

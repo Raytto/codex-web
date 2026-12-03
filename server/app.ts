@@ -1,3 +1,5 @@
+import { publicStreamEvent, type StreamTrial } from "./job-event-stream.js";
+import { deliverGeminiSteer, geminiSteerReceipt } from "./gemini-steering-delivery.js";
 import { personalMemoryConfigured } from "./personal-memory.js";
 import { availableHostMemory, memoryDispatchBlock, TASK_MEMORY_POLL_MS, MEMORY_WAIT_MESSAGE, MEMORY_GUARD_MESSAGE } from "./task-memory.js";
 import { workflowReceipt } from "./workflow-receipt.js";
@@ -49,7 +51,7 @@ import { sanitizeAgentMarkdown } from "../src/agent-content.js";
 import { ASK_AGENT_SELECTION_MAX_CHARS, buildAskAgentDraft, normalizeAskAgentSelection } from "../src/ask-agent-selection.js";
 import { CHAT_FONT_SIZE_DEFAULT, normalizeChatFontSize } from "../src/chat-font-size.js";
 import { parseCodexFileMentionRequest } from "../src/codex-file-mentions.js";
-import { AppDatabase, PublicShareStorageBusyError, StorageQuotaExceededError, type ComposerDraftWithFiles, type ConversationRow, type FileRow, type JobRow, type MessageRow, type PendingPromptWithFiles, type PersonalMemoryReviewAction, type ProjectRow, type SessionRow, type UserRow, type WakeEventKind, type WakePlanMode, type WakePlanRow } from "./db.js";
+import { AppDatabase, PublicShareStorageBusyError, StorageQuotaExceededError, type ComposerDraftWithFiles, type ConversationRow, type ConversationSelectionRow, type FileRow, type JobRow, type MessageRow, type PendingPromptWithFiles, type PersonalMemoryReviewAction, type ProjectRow, type SessionRow, type UserRow, type WakeEventKind, type WakePlanMode, type WakePlanRow } from "./db.js";
 import { isPublicShareActive } from "../src/public-share.js";
 import { availableAgentSelection, loadAgentOptions, mergeEngineOptions, repairAgentSelection, resolveAgentSelection, withPreferredAgentDefaults, type AgentOptions, type AgentSelection } from "./model-options.js";
 import { ensureTenant, ensureTenantWorkspace, isPersistedDeliverablePath, newId, persistDeliverableSync, removeCodexThreadFiles, removePersistedDeliverable, removeWorkspace, resolveInside, safeUploadName } from "./paths.js";
@@ -167,9 +169,11 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     const executor = executorView(project.executor_id);
     return {
       ...project,
+      text_tools_enabled: db.projectTextToolsEnabled(project),
       has_dot_coordinator: db.projectHasDotCoordinator(project.id, project.user_id),
       machine_name: executor?.machineName ?? "未知机器",
       executor_status: executor?.status ?? "offline",
+      gemini_steering_capable: executor?.geminiSteeringCapable ?? false,
       executor_last_seen_at: executor?.lastSeenAt ?? null,
       display_name: projectDisplayName(project.name, executor),
     };
@@ -207,7 +211,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     return mergeEngineOptions(withPreferredAgentDefaults(db.getExecutorRuntime(executorId)?.agentOptions ?? optionsForUser(userId)), geminiCatalogs.get(executorId), claudeCatalogs.get(executorId));
   }
 
-  function optionsForConversation(conversation: ConversationRow): AgentOptions {
+  function optionsForConversation(conversation: Pick<ConversationRow, "project_id" | "user_id">): AgentOptions {
     const project = conversation.project_id ? db.getProjectForUser(conversation.project_id, conversation.user_id) : undefined;
     return optionsForExecutor(conversation.user_id, project?.executor_id);
   }
@@ -221,7 +225,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     return selection;
   }
 
-  function conversationAgentSelection(conversation: ConversationRow, options: AgentOptions = optionsForConversation(conversation)): AgentSelection {
+  function conversationAgentSelection(conversation: ConversationSelectionRow, options: AgentOptions = optionsForConversation(conversation)): AgentSelection {
     const fallback = conversation.agent_model && conversation.reasoning_effort
       ? { model: conversation.agent_model, reasoningEffort: conversation.reasoning_effort }
       : userAgentSelection(conversation.user_id, options);
@@ -266,18 +270,23 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   }
 
   for (const user of db.listUsers()) initialize("user_selection_startup", () => userAgentSelection(user.id));
-  for (const conversation of db.listConversations()) {
-    if (conversation.agent_model || conversation.reasoning_effort) initialize("conversation_selection_startup", () => conversationAgentSelection(conversation));
+  for (const conversation of db.listStoredConversationSelections()) {
+    initialize("conversation_selection_startup", () => conversationAgentSelection(conversation));
   }
 
-  function publish(jobId: string, eventType: string, payload: unknown): void {
+  function publish(jobId: string, eventType: string, payload: unknown, trial?: StreamTrial): void {
     // Personal context is an internal model input. Never persist or stream a
     // reasoning/progress echo of it into the visible Codex Web conversation.
     if (containsPersonalContext(payload)) return;
-    const seq = db.appendEvent(jobId, eventType, payload);
+    const event = publicStreamEvent(payload);
+    payload = event.payload;
+    const seq = db.appendEvent(jobId, eventType, payload, trial, event.item);
     // Mirror actual queue/Job transitions; models do not author lifecycle facts.
-    const dotTask=db.sqlite.prepare('SELECT user_id,id FROM dot_tasks WHERE conversation_id=(SELECT conversation_id FROM jobs WHERE id=?)').get(jobId) as {user_id:string;id:string}|undefined;
-    if (dotTask && eventType !== "progress") dotStore.reconcile(dotTask.user_id);
+    if (eventType !== "progress") {
+      const task = db.sqlite.prepare("SELECT user_id FROM dot_tasks WHERE conversation_id=(SELECT conversation_id FROM jobs WHERE id=?)")
+        .get(jobId) as { user_id: string } | undefined;
+      if (task) dotStore.reconcile(task.user_id);
+    }
 
     const livePayload = {
       ...(payload && typeof payload === "object" ? payload : { payload }),
@@ -752,17 +761,23 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       : { maintenance: false, maintenancePhase };
   }
 
-  function systemStatusPayload(userId?: string): { instanceId: string; maintenance: boolean; maintenancePhase: MaintenancePhase; message: string | null; maintenanceWait: MaintenanceWaitStatus | null; deployment: DeploymentStatus | null } {
+  function readSystemStatus() {
     const maintenancePhase = codexUpdateMaintenancePhase();
     const deployment = deploymentStatus();
     const awaitingDrain = maintenancePhase === "preparing" || Boolean(deployment && ["queued", "building", "candidate_ready", "waiting_for_jobs"].includes(deployment.phase));
     const running = awaitingDrain ? db.listRunningJobSummaries() : [];
-    if (deployment && awaitingDrain) {
-      deployment.runningJobCount = running.length;
-      deployment.blockers = isHostRootUser(userId ?? "") ? running.slice(0, 10).map((job) => ({
-        jobId: job.id, title: job.title, executor: job.executor_label, startedAt: job.started_at,
-      })) : [];
-    }
+    return { maintenancePhase, deployment, awaitingDrain, running };
+  }
+
+  function systemStatusPayload(userId?: string, snapshot = readSystemStatus()): { instanceId: string; maintenance: boolean; maintenancePhase: MaintenancePhase; message: string | null; maintenanceWait: MaintenanceWaitStatus | null; deployment: DeploymentStatus | null } {
+    const { maintenancePhase, running, awaitingDrain } = snapshot;
+    const deployment = snapshot.deployment && awaitingDrain ? {
+      ...snapshot.deployment,
+      runningJobCount: running.length,
+      blockers: isHostRootUser(userId ?? "") ? running.slice(0, 10).map(job => ({
+        jobId: job.id, title: job.title, executor: job.executor_label, startedAt: job.started_at, lastActivityAt: job.updated_at,
+      })) : [],
+    } : snapshot.deployment;
     const lastActivityAt = running.reduce<string | null>((latest, job) => !latest || job.updated_at > latest ? job.updated_at : latest, null);
     const stalled = Boolean(lastActivityAt && Date.now() - Date.parse(lastActivityAt) >= 5 * 60_000);
     const taskTitle = isHostRootUser(userId ?? "") && running.length === 1 ? running[0].title : null;
@@ -785,11 +800,12 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   }
 
   function pollSystemStatus(): void {
-    const signature = JSON.stringify(systemStatusPayload(HOST_ROOT_USER_ID));
+    const snapshot = readSystemStatus();
+    const signature = JSON.stringify(systemStatusPayload(HOST_ROOT_USER_ID, snapshot));
     if (signature === lastPublishedSystemStatus) return;
     lastPublishedSystemStatus = signature;
     systemStatusSequence += 1;
-    for (const [response, userId] of systemSubscribers) writeSse(response, systemStatusSequence, "system_status", systemStatusPayload(userId));
+    for (const [response, userId] of systemSubscribers) writeSse(response, systemStatusSequence, "system_status", systemStatusPayload(userId, snapshot));
   }
 
   function startSystemStatusMonitor(): void {
@@ -1271,9 +1287,22 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   }
 
   function fairDispatchOrder<T extends { id: string; conversation_id: string; created_at: string }>(candidates: T[]): T[] {
+    if (candidates.length < 2) return candidates;
+    const owners = new Map<string, string>();
+    const runningByUser = new Map<string, number>();
     return candidates.map((candidate, originalIndex) => {
-      const userId = db.getConversation(candidate.conversation_id)?.user_id ?? "";
-      return { candidate, originalIndex, priority: realtimeVoicePriority(db,candidate.id), running: userId ? db.countRunningJobsForUser(userId) : Number.MAX_SAFE_INTEGER };
+      const conversationId = candidate.conversation_id;
+      let userId = owners.get(conversationId);
+      if (userId === undefined) {
+        userId = db.getConversation(conversationId)?.user_id ?? "";
+        owners.set(conversationId, userId);
+      }
+      let running = runningByUser.get(userId);
+      if (running === undefined) {
+        running = userId ? db.countRunningJobsForUser(userId) : Number.MAX_SAFE_INTEGER;
+        runningByUser.set(userId, running);
+      }
+      return { candidate, originalIndex, priority: realtimeVoicePriority(db, candidate.id), running };
     }).sort((left, right) => right.priority - left.priority || left.running - right.running || left.originalIndex - right.originalIndex)
       .map(({ candidate }) => candidate);
   }
@@ -2563,7 +2592,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     const executorId = typeof req.body?.executorId === "string" ? req.body.executorId : typeof req.query.executorId === "string" ? req.query.executorId : HOST_EXECUTOR_ID;
     const executor = remoteWorkers.executor(executorId);
     if (!executor) { res.status(404).json({ error: "执行机器不存在。" }); return null; }
-    if (executor.status !== "online") { res.status(409).json({ error: `${executor.machineName} 当前离线。` }); return null; }
+    if (executor.status !== "online" && req.path !== "/gemini-accounts/usage") { res.status(409).json({ error: `${executor.machineName} 当前离线。` }); return null; }
     if (req.method !== "GET") geminiCatalogs.delete(executorId);
     return { userId: session.user_id, executorId };
   }
@@ -2993,6 +3022,19 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   api.post("/projects/:id/skills/:name/enable", projectSkillRoute("enable"));
   api.post("/projects/:id/skills/:name/disable", projectSkillRoute("disable"));
   api.delete("/projects/:id/skills/:name", projectSkillRoute("delete"));
+
+  // Explicit owner-scoped opt-in. Bind to the current node and root, never a name
+  // such as "work" which another account/project can also use.
+  api.put("/projects/:id/text-tools", (req, res) => {
+    const session = res.locals.session as SessionRow;
+    if (!isHostRootUser(session.user_id)) return res.status(403).json({ error: "当前账号不能配置远端文本能力。" });
+    const project = db.getActiveProjectForUser(String(req.params.id), session.user_id);
+    if (!project) return res.status(404).json({ error: "项目不存在。" });
+    if (!project.executor_id.startsWith("remote:")) return res.status(400).json({ error: "文本能力策略仅适用于已授权的远端项目。" });
+    if (typeof req.body?.enabled !== "boolean") return res.status(400).json({ error: "enabled 必须为布尔值。" });
+    db.setProjectTextTools(project, req.body.enabled);
+    return res.json({ project: projectView(project) });
+  });
 
   api.patch("/projects/:id", (req, res) => {
     const session = res.locals.session as SessionRow;
@@ -4205,11 +4247,12 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   });
 
   const claudeSteersInFlight = new Set<string>();
+  const geminiSteersInFlight = new Set<string>();
   api.use('/conversations/:id/pending-prompts/:promptId', (req, res, next) => {
     const session = res.locals.session as SessionRow;
     const id = String(req.params.promptId);
-    if (claudeSteersInFlight.has(id) && db.getPendingPromptForUser(id, session.user_id)) {
-      return res.status(409).json({ error: '正在发送 Claude 引导，请等待发送结果后再编辑或重发。' });
+    if ((claudeSteersInFlight.has(id) || geminiSteersInFlight.has(id)) && db.getPendingPromptForUser(id, session.user_id)) {
+      return res.status(409).json({ error: '正在发送引导，请等待发送结果后再编辑或重发。' });
     }
     next();
   });
@@ -4326,6 +4369,14 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     }
     const unavailable = liveSteeringUnavailableReason(running, pending);
     if (unavailable) throw new Error(unavailable);
+    // Recognition already completed: claim it exactly like a text input.
+    // Deferred voice delivery owns its separate durable sending state.
+    if (engineForModel(running.agent_model) === 'antigravity' && !pending.voiceSubmission?.steer_state) {
+      geminiSteersInFlight.add(pending.id);
+      try { return await deliverGeminiSteer(db, pending, running.id,
+        () => runner.steer(running.id, agentPrompt(pending.content, pending.quote_excerpt), pending.files)); }
+      finally { geminiSteersInFlight.delete(pending.id); publishConversationChanged(db.getConversation(pending.conversation_id)!); publishQueuePositions(); }
+    }
     if (engineForModel(running.agent_model) === 'claude' && !pending.voiceSubmission) {
       if (claudeSteersInFlight.has(pending.id)) throw new Error('正在发送 Claude 引导，请等待发送结果。');
       claudeSteersInFlight.add(pending.id);
@@ -4364,6 +4415,10 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     if (!conversation) return res.status(404).json({ error: "会话不存在。" });
     if ((!config.storageLifecycleEnabled && conversation.cold_storage_state !== "local")) return res.status(409).json({ code: "COLD_STORAGE_RESTORE_REQUIRED", state: conversation.cold_storage_state, error: "历史正在恢复，请恢复完成后再引导任务。" });
     db.touchConversationActivity(conversation.id);
+    try {
+      const receipt = geminiSteerReceipt(db, String(req.params.promptId), conversation.id);
+      if (receipt) return res.json(receipt);
+    } catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "Gemini 引导状态未确认。" }); }
     const pending = db.getPendingPromptForUser(String(req.params.promptId), session.user_id);
     if (!pending || pending.conversation_id !== conversation.id) return res.status(404).json({ error: "待发送任务不存在。" });
     if (pending.voiceSubmission && (pending.voiceSubmission.state !== "completed" || pending.voiceSubmission.steer_state)) {

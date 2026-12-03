@@ -143,7 +143,7 @@ test("parallel account, catalog and run checks share a full-budget CLI probe wit
   fs.writeFileSync(stateFile, JSON.stringify({ delayMs: 4_200, authenticated: true }));
   fs.writeFileSync(executable, `
     const fs = require('node:fs');
-    if (process.argv.includes('--version')) { process.stdout.write('1.4.6\\n'); process.exit(0); }
+    if (process.argv.includes('--version')) { process.stdout.write('1.5.20\\n'); process.exit(0); }
     fs.appendFileSync(${JSON.stringify(captureFile)}, 'models\\n');
     const state = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'));
     setTimeout(() => {
@@ -151,7 +151,7 @@ test("parallel account, catalog and run checks share a full-budget CLI probe wit
       else process.stdout.write(JSON.stringify({ models: ['gemini-fixture-high'] }));
     }, state.delayMs);
   `);
-  const manager = new GeminiAccountManager({ root, platform: "linux", executable: () => executable, assertSwitchAllowed: () => {}, launchLogin: () => { throw new Error("Probe-only fixture must not open a terminal"); } });
+  const manager = new GeminiAccountManager({ root, platform: "linux", executable: () => executable, assertSwitchAllowed: () => {}, readUsage: async () => { throw new Error("fixture has no quota"); }, launchLogin: () => { throw new Error("Probe-only fixture must not open a terminal"); } });
   t.after(() => { manager.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const id = "76ec966c-d7ce-4082-8278-130b5b8e9ec9";
   fs.mkdirSync(path.join(root, "profiles", id));
@@ -180,12 +180,12 @@ test("a failed native version probe is shared but later account refresh can veri
       const previous = fs.existsSync(capture) ? fs.readFileSync(capture, 'utf8') : '';
       fs.appendFileSync(capture, 'version\\n');
       if (!previous.includes('version')) { process.stderr.write('Temporary probe failure'); process.exit(1); }
-      process.stdout.write('1.4.6\\n'); process.exit(0);
+      process.stdout.write('1.5.20\\n'); process.exit(0);
     }
     fs.appendFileSync(capture, 'models\\n');
     process.stdout.write(JSON.stringify({ models: ['gemini-fixture-high'] }));
   `);
-  const manager = new GeminiAccountManager({ root, platform: "linux", executable: () => executable, assertSwitchAllowed: () => {}, launchLogin: () => { throw new Error("Probe-only fixture must not open a terminal"); } });
+  const manager = new GeminiAccountManager({ root, platform: "linux", executable: () => executable, assertSwitchAllowed: () => {}, readUsage: async () => { throw new Error("fixture has no quota"); }, launchLogin: () => { throw new Error("Probe-only fixture must not open a terminal"); } });
   t.after(() => { manager.close(); fs.rmSync(root, { recursive: true, force: true }); });
   const id = "68a27f57-d7ce-4082-8278-130b5b8e9ec9";
   fs.mkdirSync(path.join(root, "profiles", id));

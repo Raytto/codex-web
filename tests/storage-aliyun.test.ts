@@ -129,3 +129,17 @@ test('background range reads and immutable upload data share the same paced requ
  assert.ok(calls.some(c=>c.method==='GET'));assert.ok(calls.some(c=>c.method==='PUT'));
  for(let i=1;i<calls.length;i++)assert.ok(calls[i].at-calls[i-1].at>=1000);
 });
+
+test('destroy cancels an in-flight range body before waiting for the async iterator', {timeout:3000},async t=>{
+ let began!:()=>void,cancelled=false;const started=new Promise<void>(r=>{began=r;});
+ const f=fixture(t,(async(url,init)=>{
+  if(String(url).includes('openapi'))return Response.json({url:'https://test.aliyuncs.com/download',size:3});
+  const body=new ReadableStream<Uint8Array>({start(controller){
+   init!.signal!.addEventListener('abort',()=>{cancelled=true;controller.error(new Error('cancelled'));},{once:true});began();
+  }});
+  return new Response(body,{status:206,headers:{'content-range':'bytes 0-2/3'}});
+ }) as typeof fetch);
+ const stream=await f.reader.stream('/test/file',3,'known');
+ const ended=new Promise<void>(resolve=>{stream.once('close',resolve);});stream.on('error',()=>{});stream.resume();
+ await started;stream.destroy();await ended;assert.equal(cancelled,true);
+});

@@ -35,6 +35,12 @@ export function remoteExecutionPromptHash(prompt: string): string {
   return crypto.createHash('sha256').update(normalizeRemoteExecutionPrompt(prompt, true)).digest('hex');
 }
 
+// Prefixed digests coexist with old rows so rolling back the server still
+// recognizes the compatibility digest recorded by the same dispatch.
+export function exactRemotePromptHash(prompt: string): string {
+  return "v2:" + crypto.createHash("sha256").update(prompt).digest("hex");
+}
+
 type UserItem = { turnId: string; content: string; createdAt: string };
 export type ControlledClaim = { jobId: string; messageId: string; source: string };
 type Job = { id: string; message_id: string; content: string; quote_excerpt: string | null; created_at: string; updated_at: string; status: string };
@@ -60,6 +66,12 @@ export function resolveRemoteControlledTurns(db: DatabaseSync, conversationId: s
   }
   const inputs = db.prepare(`SELECT i.job_id,i.prompt_hash FROM remote_execution_inputs i JOIN jobs j ON j.id=i.job_id WHERE j.conversation_id=?`)
     .all(conversationId) as Array<{job_id:string;prompt_hash:string}>;
+  const hashesByJob = new Map<string, Set<string>>();
+  for (const input of inputs) {
+    const hashes = hashesByJob.get(input.job_id) ?? new Set<string>();
+    hashes.add(input.prompt_hash);
+    hashesByJob.set(input.job_id, hashes);
+  }
   const candidates = new Map<string, Job[]>();
   const seenTurns = new Set<string>();
   for (const item of items) {
@@ -67,14 +79,18 @@ export function resolveRemoteControlledTurns(db: DatabaseSync, conversationId: s
     seenTurns.add(item.turnId);
     if (claims.has(item.turnId)) continue;
     const time = Date.parse(item.createdAt);
+    let exact: string | undefined, legacy: string | undefined;
     const matches = jobs.filter(job => {
       if (bound.has(job.id) || job.status === 'queued') return false;
-      if (job.status !== 'running' && item.content.trim() === job.content.trim() && !inputs.some(i=>i.job_id===job.id)) return false;
-      const dispatched = inputs.filter(i=>i.job_id===job.id);
+      const dispatched = hashesByJob.get(job.id);
+      if (job.status !== 'running' && item.content.trim() === job.content.trim() && !dispatched) return false;
       const end = job.status === 'running' ? Date.now() : Date.parse(job.updated_at);
-      return time >= Date.parse(job.created_at)-30_000 && time <= end+30_000
-        && (dispatched.length ? dispatched.some(i=>i.prompt_hash===remoteExecutionPromptHash(item.content))
-          : remoteUserMessageMatchesJob(item.content,job.content,job.quote_excerpt));
+      if (!(time >= Date.parse(job.created_at)-30_000 && time <= end+30_000)) return false;
+      if (!dispatched) return remoteUserMessageMatchesJob(item.content, job.content, job.quote_excerpt);
+      exact ??= exactRemotePromptHash(item.content);
+      if (dispatched.has(exact)) return true;
+      legacy ??= remoteExecutionPromptHash(item.content);
+      return dispatched.has(legacy);
     });
     candidates.set(item.turnId, matches);
   }

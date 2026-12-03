@@ -104,3 +104,14 @@ test('restore accounts actual expanded ciphertext alongside interrupted staging 
   assert.equal(fs.statSync(path.join(f.store.scratch,'interrupted.age')).size,2*1024**2);
  }finally{f.close();}
 });
+
+test('cancelled transfer releases a real pending flock and cannot publish chunks later',{timeout:5000},async()=>{
+ const {spawn}=await import('node:child_process');const {withStorageTransfer}=await import('../server/storage-transfer-control.js');
+ const f=fixture(),lock=path.join(f.root,'.scratch.io.lock');
+ const holder=spawn('flock',['--exclusive',lock,'sh','-c','echo locked; cat'],{stdio:['pipe','pipe','ignore']});
+ await new Promise<void>((resolve,reject)=>{holder.stdout.once('data',()=>resolve());holder.once('error',reject);});
+ try{
+  await assert.rejects(withStorageTransfer(()=>f.store.archiveFile('alice',f.source),100),/storage_transfer_idle_timeout/);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM storage_chunks').get()!.n,0);assert.deepEqual(f.counts(),{uploads:0,downloads:0});
+ }finally{holder.stdin.end();await new Promise<void>(resolve=>{if(holder.exitCode!==null)resolve();else holder.once('exit',()=>resolve());});f.close();}
+});

@@ -1,6 +1,6 @@
 {
   "name": "codex-web-remote-worker",
-  "version": "1.22.5",
+  "version": "1.22.8",
   "private": true,
   "type": "module",
   "engines": {
@@ -16,7 +16,7 @@
   "dependencies": {
     "libsodium-wrappers-sumo": "0.8.4",
     "werift": "0.25.0",
-    "ws": "^8.18.3"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^22.19.19",

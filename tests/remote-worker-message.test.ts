@@ -106,7 +106,7 @@ test("Gemini title capability is optional for old workers and retained for upgra
 });
 
 test("Gemini usage capability and sanitized snapshots cross the server schema without accepting credentials", () => {
-  const parsed = parseRemoteWorkerMessage(JSON.stringify(hello({ capabilities: { geminiAccounts: true, geminiUsage: true } })));
+  const parsed = parseRemoteWorkerMessage(JSON.stringify(hello({ capabilities: { geminiAccounts: true, geminiUsage: true, geminiUsageCached: true, geminiSteering: true } })));
   assert.equal(parsed.ok, true);
   const checkedAt = new Date().toISOString();
   const message = { type: "gemini_accounts_result", requestId: crypto.randomUUID(), ok: true, usage: {

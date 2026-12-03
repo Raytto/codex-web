@@ -472,7 +472,7 @@ test("remote Worker capacity zero means unlimited and is displayed explicitly", 
 test("mobile wake plan cards give copy and actions their own responsive rows", () => {
   const appSource = fs.readFileSync(path.join(process.cwd(), "src", "App.tsx"), "utf8");
   const styles = fs.readFileSync(path.join(process.cwd(), "src", "styles.css"), "utf8");
-  assert.match(appSource, /pendingActionMode=\{pendingPromptActionMode\(job, selectedModel, reasoningEffort\)\}/);
+  assert.match(appSource, /pendingActionMode=\{pendingPromptActionMode\(job, selectedModel, reasoningEffort, currentProject\?\.gemini_steering_capable\)\}/);
   assert.match(appSource, /canRunPendingPromptImmediately\(actionMode, prompt\.agent_model, runningModel, prompt\.reasoning_effort, runningEffort\)\) && <button[^\n]+className="steer-action"/);
   assert.match(appSource, /const actionLabel = actionMode === "steer" \? "引导" : "插入"/);
   assert.match(appSource, /会话正在等待时间或事件，待发送任务会保持排队；可选择“插入”立即发送。/);
@@ -938,9 +938,11 @@ test("workspace header identifies the selected task and its project", () => {
   assert.match(appSource, /const workspaceSubtitle = selectedProject\?\.display_name \|\| selectedProject\?\.name \|\| instance\.tagline/);
   assert.match(appSource, /className="workspace-context-copy"><strong>\{workspaceTitle\}/);
   assert.match(appSource, /<small>\{workspaceSubtitle\}<\/small>/);
-  assert.match(appSource, /deploymentStatusTone\(maintenanceStatus\.deployment\)/);
-  assert.match(appSource, /发布 \{deploymentStageNumber\(maintenanceStatus\.deployment\.phase\)\}\/\{DEPLOYMENT_STAGES\.length\}/);
-  assert.match(appSource, /候选构建|候选就绪/);
+  const panel = fs.readFileSync(path.join(process.cwd(), "src", "deployment-progress.tsx"), "utf8");
+  assert.match(appSource, /<DeploymentStatusPanel status=\{maintenanceStatus\.deployment\}/);
+  assert.match(panel, /deploymentStatusTone\(status\)/);
+  assert.match(panel, /发布 \{position\}\/\{DEPLOYMENT_STAGES\.length\}/);
+  assert.match(panel, /候选构建|候选就绪/);
   assert.match(styles, /\.deployment-status-panel \{/);
   assert.match(styles, /\.deployment-status-panel li\.current/);
   assert.match(styles, /\.workspace-header-start \{ min-width: 0; \}/);

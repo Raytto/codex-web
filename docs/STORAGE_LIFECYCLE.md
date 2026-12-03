@@ -172,3 +172,33 @@ explicit failure; it is never trusted by filename or silently downloaded again.
 Successful reuse records `legacy_ciphertext_cache_verified`. Cache entries are
 rebuildable maintenance inputs; operators remove only their own exact staged
 copy after accepted conversion, retaining the original recovery material.
+
+## Interrupted conversion and reclamation retries (2026-12-01)
+
+Legacy tar/raw-age conversion uses a five-minute **inactivity** watchdog, not a
+maximum object age. Actual download, encryption, upload and verification work
+refreshes it, including nested work while the archive reader is backpressured.
+Range requests bound header/read waits individually; time spent yielding bytes
+to a healthy consumer is not network inactivity. Cancellation reaches fetch,
+chunk crypto and pending `flock` children. Error cleanup closes owned pipes,
+terminates/reaps children and bounds joining an uncooperative source iterator.
+Pending immutable upload identities remain reusable; after cancellation a
+conversion cannot commit another verified chunk or import. Every member and full ciphertext still
+must pass validation. The two-minute between-object budget remains unchanged.
+
+`maintenance-progress.json` records the active phase and subject before work;
+the durable phase cursor advances before entering an operation. The next
+lock-owning pass audits an unfinished predecessor as `maintenance_interrupted`.
+Transfer diagnostics report only stage, elapsed/idle duration and byte counts,
+never provider URLs, tokens or member contents. The six-hour systemd limit is
+still a final process boundary, not the ordinary recovery mechanism.
+
+Legacy and replica reclamation failures last attempted more than one day ago
+receive priority over untouched candidates. A new failure returns behind fresh
+work, within the same one-object cap and foreground checks. Missing legacy
+isolation is not by itself proof of release: reconciliation needs the exact
+kind/subject/generation's historical purge audit (after real grace) and no
+surviving renamed trash, or the current ledger's validated removal intent.
+Existing ownership, immutable cloud/portable proof and path checks remain.
+`legacy_release_reconciled` records zero newly released bytes at the actual
+reconciliation time; only actual removal records physical release.

@@ -1,3 +1,4 @@
+import {storageTransferSignal,storageTransferProgress,storageTransferCheck,abortableStorageWork} from './storage-transfer-control.js';
 import { MAX_CHUNK_CIPHERTEXT_BYTES } from './storage-chunk-layout.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -48,7 +49,8 @@ export class AliyunStorageReader {
         if(delay)await clock.wait(delay);
         queue.nextAt=clock.now()+interval;
       }
-      return (this.config.fetch??fetch)(input,init);
+      storageTransferCheck();const parent=storageTransferSignal();
+      return (this.config.fetch??fetch)(input,{...init,signal:parent?AbortSignal.any([parent,...(init.signal?[init.signal]:[])]):init.signal});
     });
   }
   private cooldown(notBefore?:number):number {
@@ -84,6 +86,7 @@ export class AliyunStorageReader {
     if(token.expired*1000<clock.now()+60_000){await this.config.refresh();token=read();}
     let refreshed=false,rateRetries=0,waited=0;
     for(;;){
+      storageTransferCheck();
       const delay=Math.max(0,queue.nextAt,this.cooldown())-clock.now();
       if(delay>API_WAIT_BUDGET_MS-waited)throw new Error('storage_cloud_api_http_429');
       if(delay>0){await clock.wait(delay);waited+=delay;}
@@ -91,8 +94,8 @@ export class AliyunStorageReader {
       let response:Response;
       try{response=await (this.config.fetch??fetch)(`https://openapi.alipan.com/adrive/v1.0/openFile/${endpoint}`,{
         method:'POST',headers:{authorization:`Bearer ${token.accessToken}`,'content-type':'application/json'},
-        body:JSON.stringify({drive_id:this.config.driveId,...body}),redirect:'error',signal:AbortSignal.timeout(30_000)});}
-      catch{throw new Error('storage_cloud_api_network');}
+        body:JSON.stringify({drive_id:this.config.driveId,...body}),redirect:'error',signal:AbortSignal.any([AbortSignal.timeout(30_000),...(storageTransferSignal()?[storageTransferSignal()!]:[])])});}
+      catch{storageTransferCheck();throw new Error('storage_cloud_api_network');}
       if(response.status===401 && !refreshed){await response.body?.cancel();await this.config.refresh();token=read();refreshed=true;continue;}
       if(response.status===429){
         const header=response.headers.get('retry-after')?.trim();await response.body?.cancel();
@@ -104,6 +107,7 @@ export class AliyunStorageReader {
       }
       if(!response.ok){await response.body?.cancel();throw new Error(`storage_cloud_api_http_${response.status}`);}
       const value=await response.json() as Record<string,unknown>;
+      storageTransferCheck();storageTransferProgress('cloud_api_'+endpoint);
       if(value.code)throw new Error('storage_cloud_api_rejected');
       return value;
     }
@@ -134,7 +138,7 @@ export class AliyunStorageReader {
   fileId(remote:string):string|undefined {return this.files.get(remote)?.file_id;}
   private async child(parent:string,name:string):Promise<CloudFile|undefined>{
     let marker='',match:CloudFile|undefined;const seen=new Set<string>();
-    do{if(seen.has(marker))throw new Error('storage_cloud_listing_loop');seen.add(marker);
+    do{if(seen.has(marker)||seen.size>=10_000)throw new Error('storage_cloud_listing_loop');seen.add(marker);
       const page=await this.api('list',{parent_file_id:parent,limit:100,marker,order_by:'name',order_direction:'ASC'});
       if(!Array.isArray(page.items))throw new Error('storage_cloud_listing_invalid');
       for(const file of page.items as CloudFile[])if(file.name===name){if(match)throw new Error('storage_cloud_ambiguous');match=file;}
@@ -198,9 +202,10 @@ export class AliyunStorageReader {
     if(!Array.isArray(parts)||parts.length!==1||parts[0].part_number!==1)throw new Error('storage_upload_part_identity');
     const url=new URL(parts[0].upload_url);
     if(url.protocol!=='https:'||!['aliyuncs.com','aliyundrive.com','aliyundrive.net','aliyundrive.cloud','alipan.com','alicdn.com'].some(h=>url.hostname===h||url.hostname.endsWith('.'+h)))throw new Error('storage_upload_host_invalid');
-    let response:Response;const stream=fs.createReadStream(source);
+    let response:Response;const fileStream=fs.createReadStream(source);
+    const stream=Readable.from((async function*(){for await(const data of fileStream){storageTransferCheck();storageTransferProgress('cloud_upload',(data as Buffer).length);yield data;}})());
     try{response=await this.transferFetch(url.href,{method:'PUT',body:stream,duplex:'half',headers:{'content-length':String(st.size)},redirect:'error',signal:AbortSignal.timeout(30*60_000)} as unknown as RequestInit);}
-    catch{throw new Error('storage_cloud_upload_network');}finally{stream.destroy();}
+    catch{throw new Error('storage_cloud_upload_network');}finally{stream.destroy();fileStream.destroy();}
     await response.body?.cancel();if(!response.ok)throw new Error(`storage_cloud_upload_http_${response.status}`);
     const complete=await this.api('complete',{file_id:intent.fileId,upload_id:intent.uploadId});
     if(complete.file_id!==intent.fileId || complete.size!==st.size || complete.content_hash && String(complete.content_hash).toLowerCase()!==hash)throw new Error('storage_cloud_upload_commit_mismatch');
@@ -224,11 +229,13 @@ export class AliyunStorageReader {
     if(knownFileId && (!/^[a-zA-Z0-9_-]{1,200}$/.test(knownFileId) || !Number.isSafeInteger(expectedBytes)))throw new Error('storage_cloud_file_id_invalid');
     const file=knownFileId?{file_id:knownFileId,size:expectedBytes!}:this.files.get(remote)??await this.locate(remote);
     if(expectedBytes!==undefined && file.size!==expectedBytes)throw new Error('storage_cloud_size_mismatch');
+    const cancelled=new AbortController();
     const api=this.api.bind(this),fetcher=this.transferFetch.bind(this),rangeBytes=this.config.rangeBytes??16*1024**2;
     if(!Number.isSafeInteger(rangeBytes) || rangeBytes<1 || rangeBytes>64*1024**2)throw new Error('storage_range_budget_invalid');
     async function* content(){
       let offset=0,url='',expires=0,failures=0;
       while(offset<file.size){
+        cancelled.signal.throwIfAborted();storageTransferCheck();
         if(!url || expires<Date.now()+30_000){
           const signed=await api('getDownloadUrl',{file_id:file.file_id,expire_sec:900});
           if(signed.size!==file.size || typeof signed.url!=='string')throw new Error('storage_cloud_download_identity');
@@ -237,29 +244,38 @@ export class AliyunStorageReader {
           url=parsed.href;expires=Date.parse(String(signed.expiration));
           if(!Number.isFinite(expires))expires=Date.now()+5*60_000;
         }
-        const end=Math.min(file.size-1,offset+rangeBytes-1),start=offset;
+        const end=Math.min(file.size-1,offset+rangeBytes-1),start=offset,request=new AbortController();
+        const parent=storageTransferSignal(),signal=AbortSignal.any([cancelled.signal,request.signal,...(parent?[parent]:[])]);
+        let timer:ReturnType<typeof setTimeout>|undefined=setTimeout(()=>request.abort(),120_000);
         try{
           const response=await fetcher(url,{headers:{range:`bytes=${start}-${end}`,referer:'https://www.aliyundrive.com/',
-            'user-agent':'PP-Agent-Storage/1'},redirect:'error',signal:AbortSignal.timeout(120_000)});
+            'user-agent':'PP-Agent-Storage/1'},redirect:'error',signal});
+          clearTimeout(timer);timer=undefined;
           if(response.status!==206 || response.headers.get('content-range')!==`bytes ${start}-${end}/${file.size}` || !response.body){
             await response.body?.cancel();if(response.status===401 || response.status===403)url='';throw new Error('storage_cloud_range_response');
           }
           const reader=response.body.getReader();
           try{
-            for(;;){const next=await reader.read();if(next.done)break;
+            for(;;){
+              timer=setTimeout(()=>request.abort(),120_000);
+              let next:ReadableStreamReadResult<Uint8Array>;
+              try{next=await abortableStorageWork(reader.read(),signal);}finally{clearTimeout(timer);timer=undefined;}
+              if(next.done)break;
               if(offset+next.value.length>end+1)throw new Error('storage_cloud_range_overflow');
-              offset+=next.value.length;yield Buffer.from(next.value);
+              offset+=next.value.length;storageTransferProgress('cloud_download',next.value.length);yield Buffer.from(next.value);
             }
-          }finally{await reader.cancel().catch(()=>undefined);reader.releaseLock();}
+          }finally{await abortableStorageWork(reader.cancel(),AbortSignal.timeout(1000)).catch(()=>undefined);reader.releaseLock();}
           if(offset!==end+1)throw new Error('storage_cloud_range_truncated');
           failures=0;
         }catch{
           // Continue exactly after delivered bytes; never feed duplicated
           // ciphertext to age following a mid-response connection failure.
-          if(++failures>2)throw new Error('storage_cloud_stream_failed');url='';
-        }
+          cancelled.signal.throwIfAborted();storageTransferCheck();if(++failures>2)throw new Error('storage_cloud_stream_failed');url='';
+        }finally{if(timer)clearTimeout(timer);request.abort();}
       }
     }
-    return Readable.from(content());
+    const stream=Readable.from(content()),destroy=stream._destroy.bind(stream);
+    stream._destroy=(error,done)=>{cancelled.abort();destroy(error,done);};
+    return stream;
   }
 }

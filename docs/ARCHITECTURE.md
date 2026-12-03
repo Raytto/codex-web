@@ -81,3 +81,5 @@ The [build and capacity guide](BUILD_AND_STORAGE.md) defines the base/document p
 ## Complete workflows
 
 The queue also tracks durable complete-task ownership, independent of individual Jobs. Epoch-bound claims survive waits and transport uncertainty; verified completion releases a slot after execution exits. Instance policy defaults to unlimited complete workflows (`MAX_ACTIVE_WORKFLOWS=-1`) while the existing resource guards remain active. See [complete task ownership](COMPLETE_WORKFLOWS.md).
+
+Conversation lists now page IDs before hydration. Ordered attachment grouping is shared across history readers; voice history is projected once. Status subscribers share one read snapshot, recurring task workspaces load lazily, and dispatch caches owner counts within a single decision. These change read paths while preserving ownership and persisted history.

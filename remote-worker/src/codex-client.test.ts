@@ -40,6 +40,9 @@ test("new and resumed managed turns receive output env and collect shell HTML wi
         fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify(message));
         require("node:child_process").execFileSync(process.execPath, ["-e", ${JSON.stringify("const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');const body='<body><button onclick=\"this.textContent=1\">0</button></body>';const file=path.join(process.env.CWW_OUTPUTS_DIR,'shell.html');fs.writeFileSync(file,body);fs.writeFileSync(file+'.pp-agent.json',JSON.stringify({presentation_mode:'web',sha256:crypto.createHash('sha256').update(body).digest('hex')}));")}], { env: { ...process.env, ...message.params.config.shell_environment_policy.set } });
         send({ id: message.id, result: { thread: { id: "managed-thread" } } });
+      } else if (message.method === "mcpServerStatus/list") {
+        fs.writeFileSync(${JSON.stringify(capture)} + '.probe', JSON.stringify(message.params));
+        send({ id: message.id, result: { data: [{ name: "lg-text", authStatus: "oAuth", runtimeStatus: "connected", tools: { describe: {}, query: {} } }] } });
       } else if (message.method === "turn/start") {
         send({ id: message.id, result: { turn: { id: "managed-turn" } } });
         setTimeout(() => {
@@ -60,7 +63,7 @@ test("new and resumed managed turns receive output env and collect shell HTML wi
     const directories = createRunDirectories(root, threadId ? "00000000-0000-4000-8000-000000000002" : "00000000-0000-4000-8000-000000000001");
     const changed: string[] = [];
     const execution = new CodexExecution({
-      cwd: project, threadId, prompt: "build HTML", imagePaths: [], model: "gpt-test", reasoningEffort: "low", optionalCapabilities: {}, directories,
+      cwd: project, threadId, prompt: "build HTML", imagePaths: [], model: "gpt-test", reasoningEffort: "low", optionalCapabilities: {apps:true,remotePlugin:true,workTextTools:true}, directories,
     }, {
       signal: new AbortController().signal, onThreadStarted: () => {}, onProgress: () => {}, onContextUsage: () => {}, onQuotaUsage: () => {}, onChangedFile: (file) => changed.push(file),
     });
@@ -72,6 +75,12 @@ test("new and resumed managed turns receive output env and collect shell HTML wi
     assert.match(request.params.developerInstructions, /HTML 交付展示类型/);
     assert.match(request.params.developerInstructions, /pp-agent\.json/);
     assert.match(request.params.developerInstructions, /默认私有/);
+    assert.equal(request.params.config.features.plugins, true);
+    assert.match(request.params.developerInstructions, /lg-text/);
+    const probe = JSON.parse(fs.readFileSync(capture + '.probe', 'utf8'));
+    assert.equal(probe.threadId, 'managed-thread');
+    assert.equal(probe.serverName, 'lg-text');
+    assert.equal(probe.detail, 'toolsAndAuthOnly');
     const uploaded: string[] = [];
     await collectChangedFiles(project, changed, async (_, name) => { uploaded.push(name); }, { managedOutputRoot: directories.outputs });
     assert.deepEqual(uploaded, ["shell.html", "shell.html.pp-agent.json"]);

@@ -145,7 +145,7 @@ CODEX_WEB_BUILD_TARGET=documents ./scripts/build-image.sh
 
 The build helper reads exported shell variables, not the Compose `.env`. The example's Speech and memory models are blank by default and must be explicitly selected: replace them with models your provider supports. See the [deployment-options guide](docs/DEPLOYMENT_OPTIONS.md) for complete setup and acceptance checks.
 
-Models and reasoning levels come from the selected executor's authenticated catalog. Live Codex steering requires the same model and reasoning level as the active request. Gemini / Antigravity additions remain queued for the next request. Switching engines transfers bounded conversation context, not the complete native session.
+Models and reasoning levels come from the selected executor's authenticated catalog. Live Codex steering requires the same model and reasoning level as the active request. Gemini / Antigravity supports live guidance on compatible nodes; older nodes retain the next-request queue. Switching engines transfers bounded conversation context, not the complete native session.
 
 ## Task and data persistence
 
@@ -216,3 +216,5 @@ Brand, icon, theme and base path now use shared runtime configuration instead of
 ## Current update
 
 Send a recording into the durable queue while recognition continues, keep the next draft available, and preview files without losing call ownership. Durable progress receipts survive contention; external queues notify the original owner. Optional reply badges color unread results, and configured Claude nodes expose their own account usage. The base install remains unchanged; see [upgrade and migration](docs/UPGRADE_20261128.md).
+
+Current update: snapshot-only Gemini usage, live guidance on compatible nodes, explicit project text-tool policies, lighter conversation reads and verified workflow settlement. See [upgrade and rollback](docs/UPGRADE_20261203.md).

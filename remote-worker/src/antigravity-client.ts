@@ -1,3 +1,4 @@
+import { AntigravityAcpExecution } from "./antigravity-acp.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 import { antigravityLaunch, ANTIGRAVITY_MODEL_PREFIX } from "./antigravity-runtime.js";
@@ -58,7 +59,7 @@ export function buildAntigravityArguments(options: AntigravityTurnOptions): stri
   return args;
 }
 
-/** One Codex Web request owns exactly one native AGY process and one turn. */
+/** Legacy one-turn stream adapter retained only for isolated title generation. */
 export class AntigravityExecution {
   private child?: ChildProcessWithoutNullStreams;
   private terminal = false;
@@ -248,6 +249,6 @@ function safeDiagnostic(value: string): string {
   return value.replace(/https?:\/\/[^\s]+/g, "[链接已隐藏]").replace(/(?:access_token|refresh_token|authorization|bearer)[=: ]+[^\s]+/gi, "[凭据已隐藏]").trim().slice(-1500);
 }
 
-export function startAntigravityTurn(options: AntigravityTurnOptions, callbacks: AntigravityCallbacks): AntigravityExecution {
-  return new AntigravityExecution(options, callbacks);
+export function startAntigravityTurn(options: AntigravityTurnOptions, callbacks: AntigravityCallbacks): AntigravityExecution | AntigravityAcpExecution {
+  return options.titleOnly ? new AntigravityExecution(options, callbacks) : new AntigravityAcpExecution(options, callbacks);
 }

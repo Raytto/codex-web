@@ -96,3 +96,7 @@ verification follows. Matching retry verifies the same data without re-importing
 file copy, archive extraction or checksum runs under the write lock. The tool
 removes only fresh empty workflow bookkeeping created by historical job INSERT
 triggers inside the still-uncommitted import; it does not release live workflows.
+
+## Scoped reversible stream checkpoints
+
+New stream dictionaries, shadow counts and a compatibility read view are additive migrations. Defaults keep full events. An operator may enable shadow mode for a single authorized conversation, then delta mode only after matching shadow evidence. Disable writes and expand bounded pages before a downgrade; see [upgrade instructions](UPGRADE_20261203.md). No global compression switch or private conversation is preconfigured.

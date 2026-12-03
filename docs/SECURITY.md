@@ -85,3 +85,5 @@ Reader cleanup locks use the instance-owned persistent cold-state mount. The ini
 
 
 Optional host Claude uses an independently installed root-owned boundary and empty-default settings; see [its prerequisites and limits](CLAUDE_CODE.md). Website authentication remains username/password. Ordinary sessions default to 720 hours unless overridden; existing rows retain their expiry.
+
+Project text-tool opt-in binds the exact owner, node and root. It exposes already installed tools only, without installing plugins, transferring credentials or granting write permissions. Explicit opt-out wins; inventory changes remain queued rather than replaying an accepted turn. See [project text tools](WORK_TEXT_TOOLS.md).
