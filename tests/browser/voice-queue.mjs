@@ -68,117 +68,135 @@ try {
   await page.reload();
   const composer = () => page.locator('.composer:visible');
   const queue = () => page.getByRole('region', { name: '待发送任务队列' });
-  const noChatMessage = async () => assert.equal(await page.locator('.message.user').count(), 0, 'queued voice must not appear as a chat message');
-  const record = async (text, expectedMessages = 0) => {
+  const bubble = id => page.locator(`.message.user[data-message-id="${id}"]`);
+  const row = id => queue().locator(`[data-pending-prompt-id="${id}"]`);
+  const record = async text => {
     await composer().locator('textarea').fill(text);
     await composer().getByRole('button', { name: '录音输入', exact: true }).click();
     const response = page.waitForResponse(r => r.url().endsWith('/voice-messages'));
     await composer().getByRole('button', { name: '发送语音', exact: true }).click();
-    assert.equal((await response).status(), 202);
-    await queue().getByText('正在进行语音识别…', { exact: true }).waitFor();
-    assert.equal(await page.locator('.message.user').count(), expectedMessages, 'recognition must not add a chat placeholder');
-    return (await api('GET', '/conversations/' + conversation.id)).pendingPrompts.at(-1).id;
+    const ack = await response;
+    assert.equal(ack.status(), 202);
+    return (await ack.json()).pendingPrompt.id;
   };
-  const first = await record('typed context');
-  assert.equal(await queue().getByTitle('编辑', { exact: true }).isDisabled(), true);
-  assert.equal(await queue().getByTitle('立即插入并发送这项任务').isEnabled(), true);
-  report.checks.push('recognizing_only_in_queue_edit_locked_insert_available');
-  await page.reload(); await queue().getByText('正在进行语音识别…', { exact: true }).waitFor(); await noChatMessage();
-  report.checks.push('recognition_survives_reload_without_chat_placeholder');
-  gates[0].resolve(); await instance.waitForBackgroundTasks();
-  await queue().getByText('typed context\nrecognized queue fixture 0', { exact: true }).waitFor();
-  assert.equal(await queue().locator('[data-pending-prompt-id="' + first + '"]').count(), 1);
-  assert.equal(await queue().locator('.pending-voice-status').count(), 0); await noChatMessage();
-  assert.equal(await queue().getByTitle('编辑', { exact: true }).isEnabled(), true);
-  report.checks.push('recognition_updates_same_queue_item_only');
-  await page.reload(); await queue().getByText('typed context\nrecognized queue fixture 0', { exact: true }).waitFor(); await noChatMessage();
-  report.checks.push('completed_transcript_survives_reload_only_in_queue');
-  await queue().getByTitle('编辑', { exact: true }).click();
-  await composer().locator('textarea').fill('edited recognized task');
-  await composer().getByRole('button', { name: '发送', exact: true }).click();
-  await queue().getByText('edited recognized task', { exact: true }).waitFor(); await noChatMessage();
-  report.checks.push('recognized_queue_item_remains_editable');
-  await instance.pumpQueue();
-  assert.equal(executions.length, 1);
-  assert.equal(instance.db.getJob(executions[0]).status, 'running');
-  await page.reload(); await page.locator('.message.user').filter({ hasText: 'edited recognized task' }).waitFor();
-  assert.equal(await page.locator('.message.user').count(), 1);
+  const clickAction = async (id, name) => {
+    const [ack] = await Promise.all([
+      page.waitForResponse(r => r.url().endsWith(id + '/steer')),
+      row(id).getByTitle(name === '引导' ? '立即引导当前任务' : '立即插入并发送这项任务').click(),
+    ]);
+    assert.equal(ack.status(), 202);
+    await bubble(id).waitFor();
+    assert.equal(await row(id).count(), 0);
+  };
+  const imageNames = ['red-wide.png', 'blue-tall.png'];
+  for (const [index, name] of imageNames.entries()) {
+    const buffer = await require('sharp')({ create: { width: index ? 32 : 96, height: index ? 96 : 32,
+      channels: 3, background: index ? 'blue' : 'red' } }).png().toBuffer();
+    await composer().locator('input[type=file]').setInputFiles({ name, mimeType: 'image/png', buffer });
+    await composer().getByRole('button', { name: '移除附件 ' + name, exact: true }).waitFor();
+  }
+  const first = await record('');
+  const firstBubble = bubble(first);
+  const paragraph = firstBubble.locator('.message-body > p');
+  await paragraph.getByText('正在转录…', { exact: true }).waitFor();
+  assert.ok(await paragraph.locator('[role=status] > svg.spin:first-child').isVisible());
+  assert.match(await paragraph.evaluate(p => getComputedStyle(p).backgroundImage), /linear-gradient/);
   assert.equal(await queue().count(), 0);
-  report.checks.push('dispatch_moves_task_to_chat_once');
-  await page.reload(); await page.locator('.message.user').filter({ hasText: 'edited recognized task' }).waitFor();
-  assert.equal(await page.locator('.message.user').count(), 1); assert.equal(await queue().count(), 0);
-  report.checks.push('dispatched_message_survives_reload_without_duplicate');
-  await instance.pumpQueue(); assert.equal(executions.length, 1);
-  executionGate.resolve(); await instance.waitForBackgroundTasks();
-  assert.equal(instance.db.getJob(executions[0]).status, 'completed');
-  // A separate blank task keeps the remaining pending assertions independent.
-  const next = (await api('POST', '/conversations', { projectId: project.id, reuseEmpty: false })).conversation;
-  await page.evaluate(({ account, id }) => localStorage.setItem(`cww:account:${encodeURIComponent(account)}:selected-conversation`, id), { account: auth.accountId, id: next.id });
-  conversation.id = next.id; await page.goto(origin + '/?conversation=' + next.id);
+  await page.reload(); await paragraph.getByText('正在转录…', { exact: true }).waitFor();
+  const capture = () => firstBubble.evaluate(el => {
+    const p = el.querySelector('.message-body > p');
+    const cards = [...el.querySelectorAll('.file-grid > .file-card')];
+    const box = node => {
+      const rect = node.getBoundingClientRect();
+      return [rect.x, rect.y - p.getBoundingClientRect().bottom, rect.width, rect.height];
+    };
+    return cards.map(card => ({ name: card.querySelector('strong').textContent,
+      url: card.querySelector('a').href, src: card.querySelector('img').src, card: box(card), image: box(card.querySelector('img')) }));
+  });
+  await firstBubble.locator('.file-card img').evaluateAll(imgs => Promise.all(imgs.map(img => img.decode())));
+  const nodes = await firstBubble.evaluateHandle(el => [el, el.querySelector('.message-body > p'), ...el.querySelectorAll('.file-grid, .file-card, .file-card img')]);
+  const snapshots = [];
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const snapshot = await capture();
+    assert.deepEqual(snapshot.map(card => card.name), imageNames);
+    snapshots.push(snapshot);
+  }
+  gates[0].resolve(); await instance.waitForBackgroundTasks();
+  await firstBubble.getByText('已转录，等待发送').waitFor();
+  await paragraph.getByText('recognized queue fixture 0', { exact: true }).waitFor();
+  const job = instance.db.materializePendingPrompt(first, crypto.randomUUID(), crypto.randomUUID());
+  assert.equal(job.message_id, first);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await firstBubble.getByText('已发送').waitFor();
+  assert.equal(await firstBubble.count(), 1);
+  assert.ok(await nodes.evaluate(group => group.every(n => n.isConnected)));
+  for (const [index, width] of [390, 1440].entries()) {
+    await page.setViewportSize({ width, height: 900 });
+    assert.deepEqual(await capture(), snapshots[index]);
+  }
+  report.checks.push('voice_only_content_with_two_pictures_same_bubble_nodes_links_and_geometry_on_mobile_and_desktop');
   await page.setViewportSize({ width: 390, height: 844 });
-  const retry = await record('retry context'); gates[1].resolve(); await instance.waitForBackgroundTasks();
-  await queue().getByRole('button', { name: '重试识别', exact: true }).waitFor(); await noChatMessage();
-  await page.screenshot({ path: output + '/mobile-failed.png' });
-  report.checks.push('mobile_failure_and_retry_remain_in_queue');
-  await page.reload(); await queue().getByRole('button', { name: '重试识别', exact: true }).waitFor(); await noChatMessage();
-  assert.equal(await queue().locator('[data-pending-prompt-id="' + retry + '"]').count(), 1);
-  report.checks.push('failed_recognition_survives_reload_with_retry');
-  const retryAck = page.waitForResponse(r => r.url().endsWith('/retry-voice'));
-  await queue().getByRole('button', { name: '重试识别', exact: true }).click(); assert.equal((await retryAck).status(), 202);
-  await queue().getByText('正在进行语音识别…', { exact: true }).waitFor(); await noChatMessage();
+  const insert = await record('insert');
+  await row(insert).getByText('正在转录').waitFor();
+  assert.equal(await bubble(insert).count(), 0);
+  await clickAction(insert, '插入');
+  gates[1].resolve(); await instance.waitForBackgroundTasks();
+  await bubble(insert).getByRole('button', {name:'重试识别'}).click();
+  await bubble(insert).getByText('正在转录').waitFor();
   gates[2].resolve(); await instance.waitForBackgroundTasks();
-  await queue().getByText('retry context\nrecognized queue fixture 2', { exact: true }).waitFor(); await noChatMessage();
-  assert.equal(await queue().locator('[data-pending-prompt-id="' + retry + '"]').count(), 1);
-  report.checks.push('retry_updates_original_queue_item');
-  await queue().getByTitle('删除', { exact: true }).click();
-  await queue().waitFor({ state: 'hidden' }); await noChatMessage();
-  report.checks.push('delete_removes_pending_voice');
-  const runningConversation = instance.db.getConversation(conversation.id);
-  const runningJob = instance.db.createJob(crypto.randomUUID(), conversation.id, null, { model: runningConversation.agent_model, reasoningEffort: runningConversation.reasoning_effort });
-  instance.db.updateJob(runningJob.id, 'running');
+  await bubble(insert).getByText('已发送').waitFor();
+  assert.equal(instance.db.listActiveJobsForConversation(conversation.id).length, 2);
+  report.checks.push('queued_voice_insert_at_click_keeps_position_through_retry');
+  instance.db.updateJob(job.id, 'running');
   instance.db.updateConversation(conversation.id, { status: 'running' });
-  let steerCalls = 0;
-  instance.runner.steer = async (jobId, text) => {
-    assert.equal(jobId, runningJob.id); assert.match(text, /deferred context/);
-    steerCalls++; return 'fixture-turn';
-  };
   await page.reload();
-  const armed = await record('deferred context');
-  assert.equal(await queue().getByTitle('立即引导当前任务').isEnabled(), true);
-  const armedResponse = page.waitForResponse(r => r.url().endsWith('/steer'));
-  await queue().getByTitle('立即引导当前任务').click(); assert.equal((await armedResponse).status(), 202);
-  const status = '正在进行语音识别…语音识别完成后会自动引导';
-  await queue().getByText(status, { exact: true }).waitFor();
-  assert.equal(await queue().getByTitle('语音识别完成后会自动引导').isDisabled(), true);
-  report.checks.push('steer_during_recognition_acknowledged_disabled_and_visible');
-  await page.reload(); await queue().getByText(status, { exact: true }).waitFor();
+  const ids = {};
+  for (const key of ['C','A','B']) {
+    ids[key] = await record('voice ' + key);
+    await row(ids[key]).getByText('正在转录').waitFor();
+  }
+  const deliveries = [];
+  instance.runner.steer = async (jobId, text) => {
+    assert.equal(jobId, job.id);
+    deliveries.push(text);
+    return 'fixture-turn';
+  };
+  for (const key of ['A','B','C']) await clickAction(ids[key], '引导');
+  gates[5].resolve(); gates[3].resolve();
+  for (const key of ['B','C']) {
+    await bubble(ids[key]).getByText('已转录，等待前序').waitFor();
+    assert.match(await bubble(ids[key]).innerText(), /recognized queue fixture/);
+  }
+  assert.deepEqual(deliveries, []);
+  const order = () => page.locator('.message.user').evaluateAll(items => items.map(el => el.dataset.messageId));
+  assert.deepEqual((await order()).slice(-3), [ids.A,ids.B,ids.C]);
+  const other = (await api('POST', '/conversations', { projectId: project.id, reuseEmpty: false })).conversation;
+  await page.goto(origin + '/?conversation=' + other.id);
+  await composer().waitFor(); assert.equal(await bubble(ids.A).count(), 0);
+  gates[4].resolve(); await instance.waitForBackgroundTasks();
+  assert.deepEqual(deliveries.map(text => text.split('\n')[0]), ['voice A','voice B','voice C']);
+  await page.goto(origin + '/?conversation=' + conversation.id);
+  await page.reload();
+  for (const id of Object.values(ids)) {
+    await bubble(id).getByText('已引导').waitFor();
+    assert.equal(await bubble(id).count(), 1);
+  }
+  assert.deepEqual((await order()).slice(-3), [ids.A,ids.B,ids.C]);
   const sizes = [[382,580],[382,618],[594,368],[594,406],[669,867],[669,902],[951,585],[951,620],[385,571],[385,609],[390,844],[402,874],[1440,900],[1280,800]];
   for (const [width,height] of sizes) {
     await page.setViewportSize({ width, height });
-    await queue().getByText(status, { exact: true }).scrollIntoViewIfNeeded();
-    const layout = await queue().evaluate(el => { const r=el.getBoundingClientRect(); return {left:r.left,right:r.right,width:innerWidth,overflow:document.documentElement.scrollWidth>innerWidth}; });
-    assert.ok(layout.left>=-1 && layout.right<=layout.width+1 && !layout.overflow, JSON.stringify({width,height,layout}));
-    assert.equal(await queue().getByTitle('语音识别完成后会自动引导').isDisabled(), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   }
-  await page.screenshot({ path: output + '/deferred-steer.png' });
-  report.checks.push('deferred_intent_survives_reload_and_14_viewports');
-  await page.close(); gates[3].resolve(); await instance.waitForBackgroundTasks();
-  assert.equal(steerCalls, 1); assert.equal(instance.db.getPendingPrompt(armed), undefined);
-  assert.equal(instance.db.listMessages(conversation.id).length, 1);
-  page = await context.newPage(); await page.goto(origin + '/?conversation=' + conversation.id);
-  await page.locator('.message.user').filter({ hasText: 'deferred context' }).waitFor();
-  assert.equal(await queue().count(), 0);
-  report.checks.push('closed_page_still_delivers_single_steer_and_reopen_shows_message');
-  const fallback = await record('ended task context', 1);
-  await queue().getByTitle('立即引导当前任务').click();
-  await queue().getByText(status, { exact: true }).waitFor();
-  instance.db.finishJob(runningJob.id, conversation.id, 'completed');
-  gates[4].resolve(); await instance.waitForBackgroundTasks();
-  assert.equal(steerCalls, 1); assert.equal(instance.db.getPendingPrompt(fallback), undefined);
-  assert.equal(instance.db.listActiveJobsForConversation(conversation.id).length, 1);
-  assert.equal(instance.db.listMessages(conversation.id).length, 2);
-  await page.locator('.message.user').filter({ hasText: 'ended task context' }).waitFor();
-  report.checks.push('finished_current_task_falls_back_to_one_new_queued_job');
+  report.checks.push('click_order_ABC_upload_CAB_completion_BCA_navigation_exactly_once_14_viewports');
+  const ended = await record('ended');
+  await clickAction(ended, '引导');
+  instance.db.finishJob(job.id, conversation.id, 'completed');
+  gates[6].resolve(); await instance.waitForBackgroundTasks();
+  await bubble(ended).getByText(/原任务已结束/).waitFor();
+  assert.equal(deliveries.length, 3);
+  assert.equal(instance.db.listMessages(conversation.id).length, 5);
+  report.checks.push('ended_target_keeps_text_and_recovery_without_misdirected_delivery');
   assert.deepEqual(report.pageErrors, []); report.ok = true;
 } catch (e) {
   report.error = String(e.stack); process.exitCode = 1;

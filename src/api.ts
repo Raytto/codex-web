@@ -203,12 +203,17 @@ export type PublicFilePreview = {
   content: string | null;
 };
 export type Message = {
+  voice_delivery?: "direct" | "steer" | "insert" | null;
   voice_playback?: "confirmed" | "unconfirmed";
   id: string; role: "user" | "assistant" | "system"; content: string; quote_excerpt: string | null; is_scheduled?: number; attachment_references: string[]; created_at: string; files: WorkFile[];
 };
 export type PendingPrompt = {
+  steer_state?: "requested" | "sending" | "failed" | null;
+  steer_error?: string | null;
+  target_job_id?: string | null;
+  steer_slot_at?: string | null;
   voiceDelegation?: boolean;
-  voiceSubmission?: { id: string; state: "queued" | "processing" | "failed" | "completed" | "cancelled"; error: string | null; steer_state: "requested" | "sending" | "failed" | null; steer_action: "steer" | "insert" | null; steer_error: string | null };
+  voiceSubmission?: { id: string; state: "queued" | "processing" | "failed" | "completed" | "cancelled"; error: string | null; steer_state: "requested" | "sending" | "failed" | null; steer_action: "steer" | "insert" | null; steer_error: string | null; slot_at?: string | null };
   id: string;
   conversation_id: string;
   content: string;
@@ -409,7 +414,9 @@ export type JobEvent = {
   message?: string;
   agents?: SubagentEventState[];
 };
+export type FinalChoiceSource = { jobId: string; messageId: string; questions: { title: string; options: string[] }[] };
 export type ConversationDetail = {
+  finalChoices?: FinalChoiceSource | null;
   conversation: Conversation;
   conversationStatus: Conversation["status"];
   externalStatus: Conversation["external_status"];
@@ -855,9 +862,13 @@ export const api = {
     `/conversations/${conversationId}/pending-prompts/${promptId}`, { method: "DELETE" }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
   ),
   choiceSession: (jobId: string) => request<{ token: string; replies: Array<{id:string;content:string}> }>(`/jobs/${jobId}/choice-session`),
+  replyFinalChoice: (conversationId: string, jobId: string, messageId: string, question: number, option: string) =>
+    request<{ message: Message }>(`/conversations/${conversationId}/final-choice`, {
+      method: "POST", body: JSON.stringify({ jobId, messageId, question, option }),
+    }),
   replyChoice: (jobId: string, seq: number, question: number, option: string, token: string) => request<{ message: Message }>(`/jobs/${jobId}/choice`, { method: "POST", body: JSON.stringify({ seq, question, option, token }) }),
-  steerPendingPrompt: (conversationId: string, promptId: string) => request<{ ok: true; mode: "steer" | "insert" | "deferred"; pendingPrompt?: PendingPrompt; turnId?: string; job?: Job }>(
-    `/conversations/${conversationId}/pending-prompts/${promptId}/steer`, { method: "POST" }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
+  steerPendingPrompt: (conversationId: string, promptId: string, targetJobId?: string | null) => request<{ ok: true; mode: "steer" | "insert" | "deferred"; pendingPrompt?: PendingPrompt; turnId?: string; job?: Job }>(
+    `/conversations/${conversationId}/pending-prompts/${promptId}/steer`, { method: "POST", keepalive: true, body: JSON.stringify({ targetJobId }) }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
   ),
   cancelJob: (id: string) => request<{ ok: true }>(`/jobs/${id}/cancel`, { method: "POST" }),
   filePreview: (id: string, signal?: AbortSignal) => request<FilePreviewMetadata>(

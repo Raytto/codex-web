@@ -217,3 +217,6 @@ rollback. Optional integrations retain empty credentials and explicit setup.
 ## December update
 
 The base installation commands, low-privilege Compose mounts and empty optional configuration remain unchanged. Review [the December migration guide](UPGRADE_20261203.md) before upgrading an existing database. Gemini is optional; its compatible node runtime is installed separately from the base image.
+
+
+For additive voice-delivery migrations, ordered guidance and footer reply checks, use the [December 8 upgrade checklist](UPGRADE_20261208.md). Default build commands, UID separation, empty optional settings and username/password authentication are unchanged.

@@ -1,8 +1,10 @@
 import { browserStorage } from "./browser-storage";
+import { DraftAttachmentLabel, DraftImagePreview, type DraftAttachment } from "./conversation/DraftImagePreview";
 import { replyStatusDescription, parseReplyStatus } from "../server/reply-status";
 import { ReplyStatusLink } from "./reply-status-label";
 import {CallPreview,openCallPreview} from './call-preview';
 import {ClaudeUsagePanel} from './claude-usage-panel';
+import { FinalChoices } from "./FinalChoices";
 import { ProcessChoices } from "./ProcessChoices";
 import { instance, BrandIcon } from "./instance";
 import {ConversationVoiceProvider,ConversationVoiceWorkspace,ConversationCallControl,useConversationCallActive} from './conversation-voice';
@@ -128,7 +130,7 @@ async function loadReaderAnnotationsWithRetry(versionId: string, signal: AbortSi
 }
 
 type DraftSaveState = "idle" | "unsaved" | "saving" | "saved" | "error";
-type DraftUpload = { id: string; name: string; resumable: boolean; progress: number; status: "uploading" | "retrying" | "paused" | "error" };
+type DraftUpload = { id: string; name: string; file: File; resumable: boolean; progress: number; status: "uploading" | "retrying" | "paused" | "error" };
 type ProjectSearchState = {
   query: string;
   titleOffset: number;
@@ -3100,7 +3102,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
 
   useEffect(() => {
     if (!selectedId || detail?.conversation.id !== selectedId || !detail.pendingPrompts.some(prompt =>
-      prompt.voiceSubmission && (["queued", "processing"].includes(prompt.voiceSubmission.state) || ["requested", "sending"].includes(prompt.voiceSubmission.steer_state ?? "")))) return;
+      ["requested","sending"].includes(prompt.steer_state ?? "") || prompt.voiceSubmission && (["queued", "processing"].includes(prompt.voiceSubmission.state) || ["requested", "sending"].includes(prompt.voiceSubmission.steer_state ?? "")))) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible" && selectedIdRef.current === selectedId) void reconcile(selectedId);
     }, 3_000);
@@ -3373,7 +3375,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     const accepted = incoming.slice(0, available);
     if (accepted.length === 0) { setNotice("单个会话草稿最多包含 12 个附件。"); return; }
     const uploads = accepted.map((file): DraftUpload => ({
-      id: crypto.randomUUID(), name: file.name, resumable: file.size >= RESUMABLE_UPLOAD_THRESHOLD_BYTES, progress: 0, status: "uploading",
+      id: crypto.randomUUID(), name: file.name, file, resumable: file.size >= RESUMABLE_UPLOAD_THRESHOLD_BYTES, progress: 0, status: "uploading",
     }));
     setDraftUploads((current) => [...current, ...uploads]);
     setComposerError("");
@@ -3560,8 +3562,11 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         await api.uploadConversationDraftFiles(id, files);
         setFiles([]);
       }
-      await api.sendVoiceMessage(id, audio, fileName, context.clientRecordingId, context.draftText, context.quoteExcerpt, voiceTranscriptionIds, upload);
+      const { pendingPrompt } = await api.sendVoiceMessage(id, audio, fileName, context.clientRecordingId, context.draftText, context.quoteExcerpt, voiceTranscriptionIds, upload);
       draftMutationGenerationRef.current.set(id, (draftMutationGenerationRef.current.get(id) ?? 0) + 1);
+      if (pendingPrompt) setDetail(current => current?.conversation.id === id &&
+        !current.pendingPrompts.some(item => item.id === pendingPrompt.id) && !current.messages.some(item => item.id === pendingPrompt.id)
+        ? { ...current, pendingPrompts: [...current.pendingPrompts, pendingPrompt] } : current);
       draftCacheRef.current.delete(id);
       setComposerDraft.for(id, null); setInput.for(id, ""); setAskAgentQuote.for(id, ""); setFiles.for(id, []);
       draftSyncedSignaturesRef.current.set(id, composerDraftSignature("", ""));
@@ -3688,14 +3693,15 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     finally { setSubmitting(false); }
   }
 
-  async function steerPendingPrompt(prompt: PendingPrompt) {
+  async function steerPendingPrompt(prompt: PendingPrompt, insert = false) {
     if (!selectedId || submitting || steeringRef.current.has(selectedId)) return;
     const id = selectedId;
-    const action = job?.status === "running" ? "引导当前任务" : "插入任务";
+    const target = !insert && job?.conversation_id === id && ["queued", "running"].includes(job.status) ? job : null;
+    const action = target ? "引导当前任务" : "插入任务";
     steeringRef.current.add(id); setSteering(true); setError("");
     try {
-      const result = await api.steerPendingPrompt(id, prompt.id);
-      // Keep deferred acknowledgements visible; only delivered items leave the queue.
+      const result = await api.steerPendingPrompt(id, prompt.id, target?.id ?? null);
+      // The durable acknowledgement supplies the position before the next refresh.
       draftMutationGenerationRef.current.set(id, (draftMutationGenerationRef.current.get(id) ?? 0) + 1);
       setDetail((current) => current?.conversation.id === id
         ? { ...current, pendingPrompts: result.mode === "deferred" && result.pendingPrompt
@@ -3712,9 +3718,11 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   async function reorderPendingPrompts(ordered: PendingPrompt[]) {
     if (!selectedId || !detail) return;
     const previous = detail.pendingPrompts;
-    setDetail({ ...detail, pendingPrompts: ordered });
+    let index = 0;
+    const all = previous.map(prompt => prompt.voiceSubmission?.slot_at ? prompt : ordered[index++]);
+    setDetail({ ...detail, pendingPrompts: all });
     try {
-      const result = await api.reorderPendingPrompts(selectedId, ordered.map((prompt) => prompt.id));
+      const result = await api.reorderPendingPrompts(selectedId, all.map((prompt) => prompt.id));
       setDetail((current) => current?.conversation.id === selectedId ? { ...current, pendingPrompts: result.pendingPrompts } : current);
     } catch (reason) {
       setDetail((current) => current?.conversation.id === selectedId ? { ...current, pendingPrompts: previous } : current);
@@ -3914,6 +3922,11 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
 
   const filtered = conversations;
   const currentDetail = detail?.conversation.id === selectedId ? detail : null;
+  const queuePrompts = currentDetail?.pendingPrompts.filter(prompt => !prompt.voiceSubmission?.slot_at) ?? [];
+  async function retryVoice(prompt: PendingPrompt) {
+    await api.retryVoiceMessage(prompt.conversation_id, prompt.id);
+    await reconcile(prompt.conversation_id);
+  }
   const showingGeminiMetrics = Boolean((job?.status === "running" ? job.agent_model : selectedModel)?.startsWith("antigravity:"));
   const showingClaudeMetrics = Boolean((job?.status === "running" ? job.agent_model : selectedModel)?.startsWith("claude:"));
   const displayedContextUsage = contextUsageForModel(job?.status === "running" ? job.agent_model : selectedModel, currentDetail?.contextUsage);
@@ -4251,7 +4264,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       onMenu={() => setSidebarOpen(true)}
       onOpenConversation={(id, engineId) => { setParaVisible(false); setOpportunityVisible(false); setSidebarOpen(false); selectProjectConversation(engineId, id); void refreshList(false, engineId); }} />}
     {recurringView && projects.find(p => p.id === recurringView.projectId) && <WorkspaceLoadBoundary onBack={() => setRecurringView(null)}><Suspense fallback={<main className="workspace" role="status">正在加载定时任务…</main>}><RecurringWorkspace onJudgment={features.judgmentBook ? id=>openJudgments(id):undefined} onOpportunity={features.opportunityCards ? id => openOpportunities(id) : undefined} loading={recurringLoading} loadError={recurringError} project={projects.find(p => p.id === recurringView.projectId)!} tasks={recurringTasks.filter(t => t.project_id === recurringView.projectId)} taskId={recurringView.taskId} onOpen={id => openRecurring(recurringView.projectId, id)} onChanged={refreshRecurring} onMenu={() => setSidebarOpen(true)} onDirty={markRecurringDirty} onConversation={id => { selectProjectConversation(recurringView.projectId, id); void refreshList(false, recurringView.projectId); }} /></Suspense></WorkspaceLoadBoundary>}
-    <ConversationVoiceProvider onActivityChange={handleRealtimeVoiceActivity} recordingBusy={voiceInputActive} conversationId={selectedId} enabled={Boolean(session.dotEligible)} workspaceVisible={!(judgmentVisible || opportunityVisible || recurringView || (features.paraBoard && paraVisible))} onOpen={id=>{setJudgmentVisible(false);setOpportunityVisible(false);setParaVisible(false);setRecurringView(null);setConversationRoute({...readConversationLocation(conversationLocation(window.location.href,id)),fromHistory:true});}}><CallPreview renderReader={id=><FilePreviewPage key={id} fileId={id} userInitials={resolveAccountIdentity(session).initials} onSessionExpired={onLogout} resolvedTheme={resolveTheme(themePreference,window.matchMedia("(prefers-color-scheme: dark)").matches)} themePreference={themePreference} onThemePreferenceChange={onThemePreferenceChange}/>}/><DotProvider conversationId={selectedId} enabled={Boolean(session.dotEligible)}><main style={judgmentVisible || opportunityVisible || recurringView || (features.paraBoard && paraVisible) ? { display: "none" } : undefined} className={`workspace ${currentDetail?.pendingPrompts.length ? "has-pending-queue" : ""}`}>
+    <ConversationVoiceProvider onActivityChange={handleRealtimeVoiceActivity} recordingBusy={voiceInputActive} conversationId={selectedId} enabled={Boolean(session.dotEligible)} workspaceVisible={!(judgmentVisible || opportunityVisible || recurringView || (features.paraBoard && paraVisible))} onOpen={id=>{setJudgmentVisible(false);setOpportunityVisible(false);setParaVisible(false);setRecurringView(null);setConversationRoute({...readConversationLocation(conversationLocation(window.location.href,id)),fromHistory:true});}}><CallPreview renderReader={id=><FilePreviewPage key={id} fileId={id} userInitials={resolveAccountIdentity(session).initials} onSessionExpired={onLogout} resolvedTheme={resolveTheme(themePreference,window.matchMedia("(prefers-color-scheme: dark)").matches)} themePreference={themePreference} onThemePreferenceChange={onThemePreferenceChange}/>}/><DotProvider conversationId={selectedId} enabled={Boolean(session.dotEligible)}><main style={judgmentVisible || opportunityVisible || recurringView || (features.paraBoard && paraVisible) ? { display: "none" } : undefined} className={`workspace ${queuePrompts.length ? "has-pending-queue" : ""}`}>
       <header className="workspace-header workspace-context-header" ref={workspaceHeaderRef}>
         <div className="workspace-header-row">
           <button className="icon-button context-round-button mobile-only" onClick={() => setSidebarOpen(true)} aria-label="打开侧栏"><Menu size={19} /></button>
@@ -4332,21 +4345,33 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       <ConversationVoiceWorkspace>
       {currentDetail?.conversation.cold_storage_state === "restoring" && <ConversationRestoreStatus key={currentDetail.conversation.id} conversationId={currentDetail.conversation.id} compact/>}
       {conversationLinkError ? <section className="conversation-loading" role="alert"><span>{conversationLinkError}</span><button type="button" onClick={() => { resolvingLinkRef.current = true; setConversationRoute({ ...readConversationLocation(window.location.href), fromHistory: true }); }}>重试打开会话</button></section>
-        : currentDetail ? <Chat detail={currentDetail} activities={activities} activitiesLoading={activitiesLoading} sending={sending} loadingOlderMessages={loadingOlderMessages} messagesRef={messagesRef} onMessageLayout={followMessageLayout} onMessagesScroll={handleMessagesScroll} onAskAgent={askAgentAbout} onFetchRemoteFile={fetchRemoteMessageFile} remoteFileFetchEnabled={remoteFileFetchEnabled} userInitials={account.initials} chatFontSize={chatFontSize} onCancelWake={cancelWakePlan} onPostponeWake={postponeWakePlan} onTriggerWake={triggerWakePlan} onEditWake={() => openWakeDetails(currentDetail.conversation)} />
+          : currentDetail ? <Chat detail={currentDetail} renderVoiceStatus={(prompt, waiting) =>
+          <span className="voice-slot-status"><PendingVoiceStatus prompt={prompt} waiting={waiting} disabled={submitting || steering} onRetry={retryVoice} />
+            {prompt.voiceSubmission?.steer_state === "failed" && <>
+              <button disabled={submitting || steering} onClick={() => void steerPendingPrompt(prompt)}>{job && ["queued","running"].includes(job.status) ? "重新引导" : "插入发送"}</button>
+              <button disabled={submitting} onClick={() => void beginPendingEdit(prompt)}>编辑</button></>}
+            {(prompt.voiceSubmission?.steer_state === "failed" || prompt.voiceSubmission?.state === "failed") &&
+              <button disabled={submitting} onClick={() => void deletePendingPrompt(prompt)}>删除</button>}
+          </span>} activities={activities} activitiesLoading={activitiesLoading} sending={sending} loadingOlderMessages={loadingOlderMessages} messagesRef={messagesRef} onMessageLayout={followMessageLayout} onMessagesScroll={handleMessagesScroll} onAskAgent={askAgentAbout} onFetchRemoteFile={fetchRemoteMessageFile} remoteFileFetchEnabled={remoteFileFetchEnabled} userInitials={account.initials} chatFontSize={chatFontSize} onCancelWake={cancelWakePlan} onPostponeWake={postponeWakePlan} onTriggerWake={triggerWakePlan} onEditWake={() => openWakeDetails(currentDetail.conversation)} />
         : loadingConversation ? <ConversationLoading conversationId={selectedId??undefined} restoring={restoringConversationSelection} state={conversationLoad?.id === selectedId ? conversationLoad.state : undefined} onRetry={() => { if (selectedId) { setError(""); void reconcile(selectedId, true); } }} />
         : <Welcome onSuggestion={(text) => setInput(text)} />}
       {(error || composerError) && <TransientNotice className="toast" role="alert" message={error || composerError} revision={`${errorRevision}:${composerScope}:${composerErrorNotice.revision}`} onDismiss={() => { setError(""); setComposerError(""); setCleanupRetry(null); }}><span>{error || composerError}</span>{cleanupRetry && <button type="button" onClick={() => void deleteConversation(cleanupRetry, true)}>重试清理</button>}<button aria-label="关闭错误提示" onClick={() => { setError(""); setComposerError(""); setCleanupRetry(null); }}><X size={16} /></button></TransientNotice>}
       {notice && <TransientNotice className="toast info" message={notice} revision={noticeRevision} onDismiss={() => setNotice("")}><span>{notice}</span><button aria-label="关闭提示" onClick={() => setNotice("")}><X size={16} /></button></TransientNotice>}
       {currentDetail?.conversation.archived_at && <div className="archived-conversation-banner"><Archive size={15} /><span>这是已归档会话，只读查看；消息、附件和 rollout 仍保存在原处。</span><button type="button" onClick={() => void restoreConversation(currentDetail.conversation)}>恢复</button></div>}
+      {conversationSelectionReady && !conversationLinkError && currentDetail?.finalChoices &&
+        currentDetail.conversation.id === selectedId && !sending && !currentDetail.activeJob && !currentDetail.wakePlan &&
+        !currentDetail.pendingPrompts.length && currentDetail.messages.at(-1)?.id === currentDetail.finalChoices.messageId &&
+        <FinalChoices key={currentDetail.finalChoices.messageId} source={currentDetail.finalChoices}
+          conversationId={currentDetail.conversation.id} refresh={() => reconcile(currentDetail.conversation.id)} />}
       {conversationSelectionReady && !conversationLinkError && (!selectedId || !selectedConversation?.archived_at) && <ComposerSessions sessionKey={composerScope} onTransfersChange={setVoiceTransfers} accountId={session.accountId ?? null} input={input} setInput={setInput} askAgentQuote={askAgentQuote} onClearAskAgentQuote={() => setAskAgentQuote("")} focusRequest={composerFocusRequest} files={files} setFiles={setFiles} draftFiles={composerDraft?.files ?? []} draftUploads={draftUploads} draftSaveState={draftSaveState} sending={sending} submitting={submitting} pendingBusy={submitting || steering} selectionSaving={selectionSaving}
         conversationId={selectedId}
-        pendingPrompts={currentDetail?.pendingPrompts ?? []} editingPending={editingPending} removedEditingFileIds={removedEditingFileIds}
+        pendingPrompts={queuePrompts} editingPending={editingPending} removedEditingFileIds={removedEditingFileIds}
         agentOptions={agentOptions} selectedModel={selectedModel} reasoningEffort={reasoningEffort}
         onModelChange={changeModel} onReasoningChange={changeReasoning}
         onReorderPending={(ordered) => void reorderPendingPrompts(ordered)} onEditPending={(prompt) => void beginPendingEdit(prompt)}
-        onDeletePending={(prompt) => void deletePendingPrompt(prompt)} onSteerPending={(prompt) => void steerPendingPrompt(prompt)}
-        onRetryVoice={async (prompt) => { await api.retryVoiceMessage(prompt.conversation_id, prompt.id); await reconcile(prompt.conversation_id); }}
-        pendingActionMode={pendingPromptActionMode(job, selectedModel, reasoningEffort, currentProject?.gemini_steering_capable)} runningModel={job?.status === "running" ? job.agent_model : undefined} runningEffort={job?.reasoning_effort} waitingForWake={Boolean(currentDetail?.wakePlan)} onCancelPendingEdit={() => void cancelPendingEdit()}
+        onDeletePending={(prompt) => void deletePendingPrompt(prompt)} onSteerPending={(prompt, insert) => void steerPendingPrompt(prompt, insert)} queuedTarget={job?.status === "queued"}
+        onRetryVoice={retryVoice}
+        pendingActionMode={pendingPromptActionMode(job, selectedModel, reasoningEffort, currentProject?.gemini_steering_capable)} runningModel={job?.agent_model} runningEffort={job?.reasoning_effort} waitingForWake={Boolean(currentDetail?.wakePlan)} onCancelPendingEdit={() => void cancelPendingEdit()}
         onAddFiles={(incoming) => void addComposerFiles(incoming)} onCancelDraftUpload={cancelComposerDraftUpload} onPauseDraftUpload={pauseComposerDraftUpload} onResumeDraftUpload={resumeComposerDraftUpload} onRemoveDraftFile={(file) => void removeComposerDraftFile(file)} onClearDraft={() => void clearComposerDraft()}
         onRemoveEditingFile={(fileId) => setRemovedEditingFileIds((current) => [...current, fileId])}
         onRestoreEditingFile={(fileId) => setRemovedEditingFileIds((current) => current.filter((id) => id !== fileId))}
@@ -5113,7 +5138,13 @@ function ErrorBubble({ content }: { content: string }) {
   </div>;
 }
 
-function Chat({ detail, activities, activitiesLoading, sending, loadingOlderMessages, messagesRef, onMessageLayout, onMessagesScroll, onAskAgent, onFetchRemoteFile, remoteFileFetchEnabled, userInitials, chatFontSize, onCancelWake, onPostponeWake, onTriggerWake, onEditWake }: { detail: ConversationDetail; activities: JobEvent[]; activitiesLoading: boolean; sending: boolean; loadingOlderMessages: boolean; messagesRef: React.RefObject<HTMLDivElement | null>; onMessageLayout: () => void; onMessagesScroll: (event: React.UIEvent<HTMLDivElement>) => void; onAskAgent: (selectedText: string) => void; onFetchRemoteFile: (messageId: string, sourcePath: string) => Promise<WorkFile>; remoteFileFetchEnabled: boolean; userInitials: string; chatFontSize: number; onCancelWake: (plan: WakePlan) => Promise<void>; onPostponeWake: (plan: WakePlan) => Promise<void>; onTriggerWake: (plan: WakePlan) => Promise<void>; onEditWake: () => void }) {
+function Chat({ detail, renderVoiceStatus, activities, activitiesLoading, sending, loadingOlderMessages, messagesRef, onMessageLayout, onMessagesScroll, onAskAgent, onFetchRemoteFile, remoteFileFetchEnabled, userInitials, chatFontSize, onCancelWake, onPostponeWake, onTriggerWake, onEditWake }: { detail: ConversationDetail; renderVoiceStatus: (prompt: PendingPrompt, waiting: boolean) => React.ReactNode; activities: JobEvent[]; activitiesLoading: boolean; sending: boolean; loadingOlderMessages: boolean; messagesRef: React.RefObject<HTMLDivElement | null>; onMessageLayout: () => void; onMessagesScroll: (event: React.UIEvent<HTMLDivElement>) => void; onAskAgent: (selectedText: string) => void; onFetchRemoteFile: (messageId: string, sourcePath: string) => Promise<WorkFile>; remoteFileFetchEnabled: boolean; userInitials: string; chatFontSize: number; onCancelWake: (plan: WakePlan) => Promise<void>; onPostponeWake: (plan: WakePlan) => Promise<void>; onTriggerWake: (plan: WakePlan) => Promise<void>; onEditWake: () => void }) {
+  const slots = detail.pendingPrompts.filter(prompt => prompt.voiceSubmission?.slot_at)
+    .sort((a,b) => a.voiceSubmission!.slot_at!.localeCompare(b.voiceSubmission!.slot_at!) || a.id.localeCompare(b.id));
+  const messages = slots.length ? [...detail.messages, ...slots.filter(prompt => !detail.messages.some(message => message.id === prompt.id))
+    .map(prompt => ({ id: prompt.id, role: "user" as const, content: prompt.content, quote_excerpt: prompt.quote_excerpt,
+      files: prompt.files, attachment_references: [], created_at: prompt.voiceSubmission!.slot_at! }))]
+    .sort((a,b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id)) : detail.messages;
   const citationFiles = detail.messages.flatMap((message) => message.files);
   const latestJobError = detail.latestJob && ["failed", "interrupted"].includes(detail.latestJob.status)
     ? detail.latestJob.error?.trim() ?? ""
@@ -5190,7 +5221,7 @@ function Chat({ detail, activities, activitiesLoading, sending, loadingOlderMess
   }
 
   return <section ref={chatRef} className="chat"><ConversationMessageList
-      messages={detail.messages}
+      messages={messages}
       variant="main"
       containerRef={messagesRef}
       className="messages"
@@ -5198,22 +5229,35 @@ function Chat({ detail, activities, activitiesLoading, sending, loadingOlderMess
       style={{ "--chat-font-size": `${chatFontSize}px` } as CSSProperties}
       beforeMessages={detail.messagePage.hasMore ? <div className="history-loader" aria-live="polite">{loadingOlderMessages ? <><LoaderCircle className="spin" size={14} /><span>正在加载更早消息…</span></> : <span>向上滚动加载更早消息</span>}</div> : null}
       messageProps={(message) => {
+        const slot = message.voice_delivery ? undefined : slots.find(prompt => prompt.id === message.id);
+        const voice = slot?.voiceSubmission;
+        const failed = voice?.state === "failed" || voice?.steer_state === "failed";
+        const transcribing = !failed && (voice?.state === "queued" || voice?.state === "processing");
+        const waiting = Boolean(slot?.voiceSubmission?.steer_state && slots.some(prompt =>
+          prompt.voiceSubmission?.steer_state && prompt.voiceSubmission.slot_at! < slot.voiceSubmission!.slot_at!));
         const errorNotice = isErrorNoticeMessage(message);
         const scheduledMessage = message.role === "user" && Boolean(message.is_scheduled);
         const remoteFiles = message.role === "assistant" && remoteFileFetchEnabled
           ? remoteMessageFileReferences(message.content, message.files, true)
           : [];
         return {
-          className: errorNotice ? "error" : undefined,
+          className: errorNotice ? "error" : slot ? "voice-message voice-slot" : message.voice_delivery ? "voice-message" : undefined,
           avatarClassName: scheduledMessage ? "scheduled" : undefined,
           avatar: errorNotice ? <CircleAlert size={16} /> : scheduledMessage ? <Clock size={15} /> : message.role === "assistant" ? <BrandIcon size={15} /> : userInitials,
           name: errorNotice ? "任务错误" : scheduledMessage ? "定时任务" : message.role === "assistant" ? instance.productName : "你",
           timeLabel: formatMessageDateTime(message.created_at),
           timeTitle: formatFullDateTime(message.created_at),
           hideQuote: errorNotice,
-          beforeContent: message.voice_playback === "unconfirmed" ? <small className="live-label">语音转写（部分内容可能未播出）</small> : !errorNotice && message.role !== "assistant" && message.attachment_references.length > 0 ? <div className="message-reference" title={message.attachment_references.join("、")}><Paperclip size={14} /><span><strong>引用</strong>{message.attachment_references.join("、")}</span></div> : null,
+          renderEmptyUser: transcribing,
+          statusLabel: slot && !failed ? (transcribing
+            ? (voice?.steer_action === "steer" ? "等待引导" : undefined)
+            : renderVoiceStatus(slot, waiting)) : message.voice_delivery === "steer" ? "已引导" : message.voice_delivery ? "已发送" : undefined,
+          beforeContent: slot && failed ? renderVoiceStatus(slot, waiting) : message.voice_playback === "unconfirmed" ? <small className="live-label">语音转写（部分内容可能未播出）</small> : !errorNotice && message.role !== "assistant" && message.attachment_references.length > 0 ? <div className="message-reference" title={message.attachment_references.join("、")}><Paperclip size={14} /><span><strong>引用</strong>{message.attachment_references.join("、")}</span></div> : null,
           renderAssistant: () => errorNotice ? <ErrorBubble content={message.content} /> : <><AssistantMarkdown content={message.content} files={message.files} citationFiles={citationFiles} messageId={message.id} remoteFileFetchEnabled={remoteFileFetchEnabled} onFetchRemoteFile={onFetchRemoteFile} />{message.content && <AssistantCopyButton content={message.content} messageId={message.id} />}</>,
-          renderUser: () => errorNotice ? <ErrorBubble content={message.content} /> : <><p data-agent-selectable="true">{message.content}</p><ParaCollectButton messageId={message.id} /></>,
+          renderUser: () => errorNotice ? <ErrorBubble content={message.content} /> : <>
+            <p data-agent-selectable={message.content ? "true" : undefined}>{transcribing && <span className="voice-transcribing" role="status"><LoaderCircle className="spin" size="1em" aria-hidden="true" />正在转录…</span>}{message.content}</p>
+            <ParaCollectButton messageId={message.id} />
+          </>,
           afterContent: !errorNotice && (message.files.length > 0 || remoteFiles.length > 0) ? <div className="file-grid">
             {message.files.map((file) => <FileCard key={file.id} file={file} />)}
             {remoteFiles.map((file) => <RemoteFileCard key={file.sourcePath} sourcePath={file.sourcePath} onFetch={() => onFetchRemoteFile(message.id, file.sourcePath)} />)}
@@ -5233,22 +5277,18 @@ function Chat({ detail, activities, activitiesLoading, sending, loadingOlderMess
   </section>;
 }
 
-function PendingVoiceStatus({ prompt, disabled, onRetry }: { prompt: PendingPrompt; disabled: boolean; onRetry: (prompt: PendingPrompt) => Promise<void> }) {
+function PendingVoiceStatus({ prompt, disabled, onRetry, waiting = false }: { prompt: PendingPrompt; disabled: boolean; onRetry: (prompt: PendingPrompt) => Promise<void>; waiting?: boolean }) {
   const [retrying, setRetrying] = useState(false);
   const [error, setError] = useState("");
   const voice = prompt.voiceSubmission!;
   const failed = voice.state === "failed" || voice.steer_state === "failed";
-  const action = voice.steer_action === "insert" ? "发送" : "引导";
-  const detail = voice.steer_state === "failed" ? `自动${action}未完成，请核对后重试或编辑`
-    : voice.steer_state === "sending" || (voice.state === "completed" && voice.steer_state === "requested") ? `正在自动${action}…`
-    : voice.state === "failed" ? `识别失败，音频和附件已保留${voice.steer_state === "requested" ? `；重试识别完成后会自动${action}` : ""}`
-    : `正在进行语音识别…${voice.steer_state === "requested" ? `语音识别完成后会自动${action}` : ""}`;
-  const status = voice.steer_state === "failed" ? `自动${action}未完成`
-    : voice.steer_state === "sending" || (voice.state === "completed" && voice.steer_state === "requested") ? `正在自动${action}…`
-    : voice.state === "failed" ? "识别失败"
-    : voice.steer_state === "requested" ? `识别后自动${action}` : "正在识别…";
-  return <span className={`pending-voice-status ${failed ? "failed" : ""}`} role="status" aria-live="polite" aria-label={detail}>
-    <span className="pending-voice-caption" title={detail}>（{failed ? <CircleAlert size={12} /> : <LoaderCircle className="spin" size={12} />}{status}）</span>
+  const action = voice.steer_action === "steer" ? "引导" : "发送";
+  const status = voice.state === "failed" ? "转录失败" : voice.steer_state === "failed" ? `${action}未确认`
+    : voice.steer_state === "requested" && action === "引导" ? (voice.state === "completed" ? (waiting ? "已转录，等待前序" : "等待引导") : "等待引导 · 正在转录")
+    : voice.steer_state === "sending" ? `正在${action}`
+    : voice.state === "completed" ? (waiting ? "已转录，等待前序" : `已转录，等待${action}`) : "正在转录";
+  return <span className={`pending-voice-status ${failed ? "failed" : ""}`} role="status" aria-live="polite">
+    <span className="pending-voice-caption">{failed ? <CircleAlert size={12} /> : <LoaderCircle className="spin" size={12} />}{status}</span>
     {voice.state === "failed" && <button type="button" disabled={disabled || retrying} onClick={() => {
       setRetrying(true); setError("");
       void onRetry(prompt).catch(reason => setError(reason instanceof Error ? reason.message : "重试失败")).finally(() => setRetrying(false));
@@ -5483,7 +5523,7 @@ function FileCard({ file }: { file: WorkFile }) {
   </div>;
 }
 
-function PendingQueue({ prompts, busy, actionMode, runningModel, runningEffort, waitingForWake, onReorder, onEdit, onDelete, onSteer, onRetryVoice }: {
+function PendingQueue({ prompts, busy, actionMode, runningModel, runningEffort, queuedTarget, waitingForWake, onReorder, onEdit, onDelete, onSteer, onRetryVoice }: {
   prompts: PendingPrompt[];
   busy: boolean;
   actionMode: "steer" | "insert" | "queue";
@@ -5493,7 +5533,8 @@ function PendingQueue({ prompts, busy, actionMode, runningModel, runningEffort, 
   onReorder: (ordered: PendingPrompt[]) => void;
   onEdit: (prompt: PendingPrompt) => void;
   onDelete: (prompt: PendingPrompt) => void;
-  onSteer: (prompt: PendingPrompt) => void;
+  onSteer: (prompt: PendingPrompt, insert?: boolean) => void;
+  queuedTarget: boolean;
   onRetryVoice: (prompt: PendingPrompt) => Promise<void>;
 }) {
   const actionLabel = actionMode === "steer" ? "引导" : "插入";
@@ -5563,15 +5604,20 @@ function PendingQueue({ prompts, busy, actionMode, runningModel, runningEffort, 
         <div className="pending-queue-copy" title={prompt.content || prompt.quote_excerpt || prompt.files.map((file) => file.original_name).join("、")}>
           <div className="pending-queue-title">
             <span className="pending-queue-label">{prompt.content || prompt.quote_excerpt || prompt.files.map((file) => file.original_name).join("、") || (prompt.voiceSubmission ? "语音消息" : "附件任务")}</span>
+            {prompt.steer_state && <span role="status" className={`pending-voice-status ${prompt.steer_state === "failed" ? "failed" : ""}`}>
+              {prompt.steer_state === "failed" ? prompt.steer_error || "引导未确认，请核对原任务。" : "等待引导"}
+            </span>}
             {prompt.voiceSubmission && (prompt.voiceSubmission.state !== "completed" || prompt.voiceSubmission.steer_state) && <PendingVoiceStatus prompt={prompt} disabled={busy} onRetry={onRetryVoice} />}
           </div>
           {prompt.quote_excerpt && <small><CornerUpLeft size={11} />含引用</small>}
           {prompt.files.length > 0 && <small><Paperclip size={11} />{prompt.files.length} 个附件</small>}
         </div>
         <div className="pending-queue-actions">
-          {(prompt.voiceSubmission?.steer_state || canRunPendingPromptImmediately(actionMode, prompt.agent_model, runningModel, prompt.reasoning_effort, runningEffort)) && <button type="button" className="steer-action" disabled={busy || prompt.voiceSubmission?.state === "failed" || prompt.voiceSubmission?.state === "cancelled" || prompt.voiceSubmission?.steer_state === "requested" || prompt.voiceSubmission?.steer_state === "sending"} onClick={() => onSteer(prompt)} title={prompt.voiceSubmission?.steer_state === "requested" ? `语音识别完成后会自动${prompt.voiceSubmission.steer_action === "insert" ? "发送" : "引导"}` : actionMode === "steer" ? (runningModel?.startsWith("claude:") ? "当前工具完成后处理引导" : "立即引导当前任务") : "立即插入并发送这项任务"}><CornerUpLeft size={14} /><span>{actionLabel}</span></button>}
-          <button type="button" disabled={busy || prompt.voiceDelegation || Boolean(prompt.voiceSubmission && (prompt.voiceSubmission.state !== "completed" || prompt.voiceSubmission.steer_state === "requested" || prompt.voiceSubmission.steer_state === "sending"))} onClick={() => onEdit(prompt)} title="编辑"><Pencil size={14} /></button>
-          <button type="button" disabled={busy || prompt.voiceSubmission?.steer_state === "sending"} onClick={() => onDelete(prompt)} title="删除"><Trash2 size={14} /></button>
+          {queuedTarget && actionMode !== "insert" && !prompt.steer_state && !prompt.voiceSubmission?.steer_state &&
+            <button type="button" disabled={busy || prompt.voiceSubmission?.state === "failed" || prompt.voiceSubmission?.state === "cancelled"} onClick={() => onSteer(prompt, true)} title="立即插入并发送这项任务">插入</button>}
+          {(prompt.voiceSubmission?.steer_state || canRunPendingPromptImmediately(actionMode, prompt.agent_model, runningModel, prompt.reasoning_effort, runningEffort)) && <button type="button" className="steer-action" disabled={busy || (prompt.steer_state === "failed" && actionMode !== "steer") || prompt.steer_state === "requested" || prompt.steer_state === "sending" || prompt.voiceSubmission?.state === "failed" || prompt.voiceSubmission?.state === "cancelled" || prompt.voiceSubmission?.steer_state === "requested" || prompt.voiceSubmission?.steer_state === "sending"} onClick={() => onSteer(prompt)} title={prompt.voiceSubmission?.steer_state === "requested" ? `语音识别完成后会自动${prompt.voiceSubmission.steer_action === "insert" ? "发送" : "引导"}` : actionMode === "steer" ? (runningModel?.startsWith("claude:") ? "当前工具完成后处理引导" : "立即引导当前任务") : "立即插入并发送这项任务"}><CornerUpLeft size={14} /><span>{actionLabel}</span></button>}
+          <button type="button" disabled={busy || prompt.steer_state === "requested" || prompt.steer_state === "sending" || prompt.voiceDelegation || Boolean(prompt.voiceSubmission && (prompt.voiceSubmission.state !== "completed" || prompt.voiceSubmission.steer_state === "requested" || prompt.voiceSubmission.steer_state === "sending"))} onClick={() => onEdit(prompt)} title="编辑"><Pencil size={14} /></button>
+          <button type="button" disabled={busy || prompt.steer_state === "sending" || prompt.voiceSubmission?.steer_state === "sending"} onClick={() => onDelete(prompt)} title="删除"><Trash2 size={14} /></button>
         </div>
       </article>)}
     </div>
@@ -5606,7 +5652,7 @@ function ComposerSessions({ sessionKey, onTransfersChange, ...props }: Component
   </div>)}</>;
 }
 
-function Composer({ active = true, accountId, conversationId, input, setInput, askAgentQuote, onClearAskAgentQuote, focusRequest, files, setFiles, draftFiles, draftUploads, draftSaveState, sending, submitting, pendingBusy, selectionSaving, pendingPrompts, editingPending, removedEditingFileIds, agentOptions, selectedModel, reasoningEffort, onModelChange, onReasoningChange, onReorderPending, onEditPending, onDeletePending, onSteerPending, onRetryVoice, pendingActionMode, runningModel, runningEffort, waitingForWake, onCancelPendingEdit, onAddFiles, onCancelDraftUpload, onPauseDraftUpload, onResumeDraftUpload, onRemoveDraftFile, onClearDraft, onRemoveEditingFile, onRestoreEditingFile, onVoiceActivityChange, onSend, onVoiceTranscript, onVoiceSendAfterTranscription, onVoiceSendRecording, onCancel }: {
+function Composer({ active = true, accountId, conversationId, input, setInput, askAgentQuote, onClearAskAgentQuote, focusRequest, files, setFiles, draftFiles, draftUploads, draftSaveState, sending, submitting, pendingBusy, selectionSaving, pendingPrompts, editingPending, removedEditingFileIds, agentOptions, selectedModel, reasoningEffort, onModelChange, onReasoningChange, onReorderPending, onEditPending, onDeletePending, onSteerPending, onRetryVoice, pendingActionMode, runningModel, runningEffort, queuedTarget, waitingForWake, onCancelPendingEdit, onAddFiles, onCancelDraftUpload, onPauseDraftUpload, onResumeDraftUpload, onRemoveDraftFile, onClearDraft, onRemoveEditingFile, onRestoreEditingFile, onVoiceActivityChange, onSend, onVoiceTranscript, onVoiceSendAfterTranscription, onVoiceSendRecording, onCancel }: {
   active?: boolean;
   accountId: string | null;
   conversationId: string | null;
@@ -5635,7 +5681,8 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
   onReorderPending: (ordered: PendingPrompt[]) => void;
   onEditPending: (prompt: PendingPrompt) => void;
   onDeletePending: (prompt: PendingPrompt) => void;
-  onSteerPending: (prompt: PendingPrompt) => void;
+  onSteerPending: (prompt: PendingPrompt, insert?: boolean) => void;
+  queuedTarget: boolean;
   onRetryVoice: (prompt: PendingPrompt) => Promise<void>;
   pendingActionMode: "steer" | "insert" | "queue";
   runningModel?: string;
@@ -5657,6 +5704,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
   onVoiceSendAfterTranscription: (conversationId: string | null, content: string, quoteExcerpt: string, transcriptionIds: string[]) => void;
   onCancel?: () => void;
 }) {
+  const [previewFile, setPreviewFile] = useState<DraftAttachment | null>(null);
   const dotCallActive = useConversationCallActive();
   const fileInput = useRef<HTMLInputElement>(null);
   const pasteTimer = useRef<number | undefined>(undefined);
@@ -5829,7 +5877,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
     : draftSaveState === "error" ? "草稿暂未保存，将在继续编辑时重试"
     : draftSaveState === "saved" || draftFiles.length > 0 ? "草稿已保存到服务器"
     : "";
-  const pendingQueueGuidance = pendingActionMode === "steer"
+  const pendingQueueGuidance = queuedTarget && pendingActionMode === "steer" ? "选择“引导”可在任务开始后自动送达补充内容。" : pendingActionMode === "steer"
     ? (runningModel?.startsWith('claude:') ? "新内容会先排队；选择“引导”后，Claude 将在当前工具完成后处理补充。" : "任务运行中，新内容会先进入待发送队列；也可选择“引导”立即调整当前任务。")
     : pendingActionMode === "queue"
     ? (runningModel?.startsWith("antigravity:") ? "当前节点尚未启用 Gemini 实时引导，或补充消息的模型/思考深度不同；内容保留在队列中。" : "任务运行中，新内容会按所选模型和思考深度排队，当前任务完成后依次发送。")
@@ -5837,7 +5885,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
     ? "会话正在等待时间或事件，待发送任务会保持排队；可选择“插入”立即发送。"
     : "新内容会进入待发送队列；可选择“插入”立即发送。";
   return <div className={`composer-wrap ${compactWrap ? "compact" : ""}`}>
-    {pendingPrompts.length > 0 && <PendingQueue prompts={pendingPrompts} busy={pendingBusy} actionMode={pendingActionMode} runningModel={runningModel} runningEffort={runningEffort} waitingForWake={waitingForWake}
+    {pendingPrompts.length > 0 && <PendingQueue prompts={pendingPrompts} busy={pendingBusy} actionMode={pendingActionMode} queuedTarget={queuedTarget} runningModel={runningModel} runningEffort={runningEffort} waitingForWake={waitingForWake}
       onReorder={onReorderPending} onEdit={onEditPending} onDelete={onDeletePending} onSteer={onSteerPending} onRetryVoice={onRetryVoice} />}
     {editingPending && <div className="editing-pending-banner"><span><Pencil size={13} />正在编辑待发送任务</span><button type="button" onClick={onCancelPendingEdit} disabled={submitting}><X size={14} />取消编辑</button></div>}
     <div ref={composerRef} className={`composer ${composerExpanded ? "expanded" : "compact"}`}
@@ -5849,18 +5897,20 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
     {askAgentQuote && <ConversationComposerReference className="ask-agent-reference" reference={{ excerpt: askAgentQuote, kind: "conversation" }} onRemove={onClearAskAgentQuote} />}
     {editingPending && editingPending.files.length > 0 && <div className="editing-pending-files">{editingPending.files.map((file) => {
       const removed = removedEditingFileIds.includes(file.id);
-      return <span key={file.id} className={removed ? "removed" : ""}><FileIcon size={14} /><span className="attachment-chip-name">{file.original_name}</span><button type="button" onClick={() => removed ? onRestoreEditingFile(file.id) : onRemoveEditingFile(file.id)} aria-label={`${removed ? "恢复" : "移除"}附件 ${file.original_name}`} title={removed ? "恢复附件" : "移除附件"}>{removed ? <Plus size={13} /> : <X size={13} />}</button></span>;
+      return <span key={file.id} className={removed ? "removed" : ""}><DraftAttachmentLabel file={file} onPreview={setPreviewFile} /><button type="button" onClick={() => removed ? onRestoreEditingFile(file.id) : onRemoveEditingFile(file.id)} aria-label={`${removed ? "恢复" : "移除"}附件 ${file.original_name}`} title={removed ? "恢复附件" : "移除附件"}>{removed ? <Plus size={13} /> : <X size={13} />}</button></span>;
     })}</div>}
-    {!editingPending && draftFiles.length > 0 && <div className="pending-files">{draftFiles.map((file) => <span key={file.id}><FileIcon size={14} /><span className="attachment-chip-name">{file.original_name}</span><button type="button" aria-label={`移除附件 ${file.original_name}`} title="移除附件" onClick={() => onRemoveDraftFile(file)}><X size={13} /></button></span>)}</div>}
+    {!editingPending && draftFiles.length > 0 && <div className="pending-files">{draftFiles.map((file) => <span key={file.id}><DraftAttachmentLabel file={file} onPreview={setPreviewFile} /><button type="button" aria-label={`移除附件 ${file.original_name}`} title="移除附件" onClick={() => onRemoveDraftFile(file)}><X size={13} /></button></span>)}</div>}
     {!editingPending && draftUploads.length > 0 && <div className="pending-files">{draftUploads.map((file) => <span key={file.id} className={`uploading ${file.status}`}>
-      {file.status === "paused" || file.status === "error" ? <Pause size={14} /> : <LoaderCircle className="spin" size={14} />}
-      <span className="attachment-upload-copy"><span className="attachment-chip-name">{file.name}</span><small>{file.resumable ? `${file.status === "retrying" ? "正在重试 · " : file.status === "paused" ? "已暂停 · " : file.status === "error" ? "等待继续 · " : ""}${Math.round(file.progress * 100)}%` : "正在上传"}</small>{file.resumable && <i style={{ width: `${Math.max(2, file.progress * 100)}%` }} />}</span>
+      <DraftAttachmentLabel file={file.file} onPreview={setPreviewFile} icon={file.status === "paused" || file.status === "error" ? <Pause size={14} /> : <LoaderCircle className="spin" size={14} />}>
+        <span className="attachment-upload-copy"><span className="attachment-chip-name">{file.name}</span><small>{file.resumable ? `${file.status === "retrying" ? "正在重试 · " : file.status === "paused" ? "已暂停 · " : file.status === "error" ? "等待继续 · " : ""}${Math.round(file.progress * 100)}%` : "正在上传"}</small>{file.resumable && <i style={{ width: `${Math.max(2, file.progress * 100)}%` }} />}</span>
+      </DraftAttachmentLabel>
       {file.resumable && (file.status === "paused" || file.status === "error")
         ? <button type="button" aria-label={`继续上传 ${file.name}`} title="继续上传" onClick={() => onResumeDraftUpload(file.id)}><Play size={12} /></button>
         : file.resumable ? <button type="button" aria-label={`暂停上传 ${file.name}`} title="暂停上传" onClick={() => onPauseDraftUpload(file.id)}><Pause size={12} /></button> : null}
       <button type="button" aria-label={`取消上传 ${file.name}`} title="取消并删除上传" onClick={() => onCancelDraftUpload(file.id)}><X size={13} /></button>
     </span>)}</div>}
-    {files.length > 0 && <div className="pending-files">{files.map((file, index) => <span key={`${file.name}-${index}`}><FileIcon size={14} /><span className="attachment-chip-name">{file.name}</span><button type="button" aria-label={`移除附件 ${file.name}`} title="移除附件" onClick={() => setFiles(files.filter((_, i) => i !== index))}><X size={13} /></button></span>)}</div>}
+    {files.length > 0 && <div className="pending-files">{files.map((file, index) => <span key={`${file.name}-${index}`}><DraftAttachmentLabel file={file} onPreview={setPreviewFile} /><button type="button" aria-label={`移除附件 ${file.name}`} title="移除附件" onClick={() => setFiles(files.filter((_, i) => i !== index))}><X size={13} /></button></span>)}</div>}
+    {active && previewFile && <DraftImagePreview file={previewFile} onClose={() => setPreviewFile(null)} />}
     {pasteNotice && <div className="paste-notice" role="status" aria-live="polite"><Check size={14} />{pasteNotice}</div>}
     <textarea ref={textareaRef} value={input} onFocus={() => setInputFocused(true)} onChange={(e) => setInput(e.target.value)} onKeyDown={keyDown} onPaste={pasted} placeholder={voice.state === "recording" ? "可以继续输入文字；发送后在云端识别…" : editingPending ? "修改这条待发送任务…" : askAgentQuote ? "输入你想询问的问题…" : sending ? "继续输入，新任务会先进入待发送队列…" : "给 Agent 发送任务，或粘贴、拖入文件…"} rows={1} disabled={submitting || voice.state === "transcribing"} />
     <ConversationVoicePanel voice={voice} />

@@ -1,3 +1,4 @@
+import { steerNotReady } from "./steer-readiness.js";
 import { SqliteTelemetry, guardedCallback, reportBackgroundError, shortSqliteAttempt } from './sqlite-contention.js';
 import { ExecutionUncertainError } from "./execution-ownership.js";
 import type { GeminiAccountRequest, GeminiAccountResult, GeminiAccountsState } from "../remote-worker/src/gemini-account-types.js";
@@ -733,7 +734,7 @@ export class RemoteWorkerGateway extends EventEmitter {
     turnContext?: { version: 1; userPrompt: string; imageInput: "preload" | "path_only" | "none" },
   ): Promise<string> {
     const pending = this.pendingJobs.get(jobId);
-    if (!pending) return Promise.reject(new Error("当前远程任务已经结束"));
+    if (!pending) return Promise.reject(new Error(steerNotReady));
     const connection = this.connection(pending.workerId);
     const requestId = crypto.randomUUID();
     for (const input of inputs) pending.inputFiles.set(input.row.id, input);

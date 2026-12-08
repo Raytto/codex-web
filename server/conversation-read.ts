@@ -15,7 +15,7 @@ export const conversationReadSql = `SELECT
   storage.last_error AS cold_storage_error,
   CASE WHEN
     EXISTS (SELECT 1 FROM jobs WHERE jobs.conversation_id=conversations.id AND jobs.status='queued')
-    OR EXISTS (SELECT 1 FROM pending_prompts WHERE pending_prompts.conversation_id=conversations.id AND pending_prompts.status='queued')
+    OR EXISTS (SELECT 1 FROM pending_prompts WHERE pending_prompts.conversation_id=conversations.id AND (pending_prompts.status='queued' OR pending_prompts.steer_state IS NOT NULL))
     OR EXISTS (SELECT 1 FROM voice_submissions WHERE voice_submissions.conversation_id=conversations.id AND voice_submissions.state IN ('queued','processing','failed'))
   THEN 1 ELSE 0 END AS has_pending_work,
   (SELECT w.state FROM workflow_conversations wc JOIN workflows w ON w.id=wc.workflow_id

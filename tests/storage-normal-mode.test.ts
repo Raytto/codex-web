@@ -144,3 +144,41 @@ test('old replica failure gets one retry ahead of untouched backlog; fresh failu
   const fresh=await run();assert.equal(fresh.blocked[0].id,ids[1]);assert.equal(fresh.releasedBytes,0);
  }finally{f.close();}
 });
+
+test('tick defers a real inventory writer conflict, persists its outcome and resumes under the original lock',async()=>{
+ const {spawn}=await import('node:child_process');const {once}=await import('node:events');
+ const f=fixture();let writer:ReturnType<typeof spawn>|undefined;
+ try{
+  const item=f.catalog.enroll({userId:LEGACY_USER_ID,scope:'test',sourceKey:'existing',kind:'file',locator:{root:'fixture',path:'existing'},name:'fixture'});
+  f.catalog.link(LEGACY_USER_ID,item.id,'path','existing');
+  const file=String(f.db.sqlite.prepare('PRAGMA database_list').get()!.file);
+  writer=spawn(process.execPath,['--input-type=module','-e',`import {DatabaseSync} from 'node:sqlite';const db=new DatabaseSync(process.argv[1]);db.exec('BEGIN IMMEDIATE');process.stdout.write('ready\\n');setTimeout(()=>{db.exec('COMMIT');db.close()},400);`,file],{stdio:['ignore','pipe','ignore']});
+  const ended=once(writer,'exit');await once(writer.stdout!,'data');
+  f.db.sqlite.exec('PRAGMA busy_timeout=20');
+  assert.doesNotThrow(()=>f.catalog.link(LEGACY_USER_ID,item.id,'path','existing'));
+  assert.equal(f.catalog.item(LEGACY_USER_ID,item.id).last_used_at,item.last_used_at);
+  f.host.inventory=()=>{f.catalog.issue('probe','inventory',null,'synthetic');return {} as ReturnType<StorageHost['inventory']>;};
+  const first=await runStorageMaintenance(f.host,{maxItems:1});await ended;
+  assert.equal(first.outcome,'deferred');assert.equal(first.failurePhase,'inventory');assert.equal(first.error,'storage_database_busy');assert.equal(first.operationsAttempted,0);
+  assert.equal(f.db.sqlite.prepare("SELECT COUNT(*) n FROM storage_audit WHERE action='maintenance_pass'").get()!.n,0);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.host.roots.lifecycleRoot!,'maintenance-progress.json'),'utf8')).state,'deferred');
+  const next=await runStorageMaintenance(f.host,{maxItems:1});assert.equal(next.outcome,'completed');assert.equal(next.operationsAttempted,1);assert.ok(next.releasedBytes>0);
+  assert.equal(f.db.sqlite.prepare("SELECT COUNT(*) n FROM storage_audit WHERE action='maintenance_interrupted'").get()!.n,1);
+ }finally{if(writer?.exitCode===null)writer.kill();f.close();}
+});
+
+test('receipt contention retries metadata only; primary errors keep independent failure receipts',async()=>{
+ const f=fixture();try{
+  const audit=f.catalog.audit.bind(f.catalog);let calls=0;
+  f.catalog.audit=(...args)=>{if(args[3]==='maintenance_pass' && calls++===0)throw Object.assign(new Error('database is locked'),{code:'SQLITE_BUSY'});return audit(...args);};
+  const result=await runStorageMaintenance(f.host,{maxItems:1});assert.equal(result.outcome,'completed');assert.equal(result.operationsAttempted,1);assert.deepEqual(f.counts(),{checks:2,reads:0});
+  f.host.inventory=()=>{throw new Error('original_inventory_failure');};
+  f.catalog.audit=(...args)=>{if(args[3]==='maintenance_failed')throw new Error('secondary_audit_failure');return audit(...args);};
+  await assert.rejects(runStorageMaintenance(f.host,{maxItems:1}),/original_inventory_failure/);
+  const receipt=JSON.parse(fs.readFileSync(path.join(f.host.roots.lifecycleRoot!,'last-maintenance.json'),'utf8'));
+  assert.equal(receipt.outcome,'failed');assert.equal(receipt.auditPending,true);
+  // The same flock is usable after both success and failure.
+  f.catalog.audit=audit;f.host.inventory=()=>({} as ReturnType<StorageHost['inventory']>);
+  assert.equal((await runStorageMaintenance(f.host,{maxItems:1})).outcome,'completed');
+ }finally{f.close();}
+});

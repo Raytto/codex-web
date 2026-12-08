@@ -334,3 +334,79 @@ test("API defers running-turn steering, rejects incompatible models, and never s
   assert.equal(calls, 1); assert.equal(instance.db.listMessages(conversation.id).length, 1);
   assert.equal(instance.db.getPendingPrompt(id), undefined);
 });
+
+test("failed first action holds already recognized followers across restart until an explicit retry", async t => {
+  const f = fixture(t);
+  const target = f.db.createJob(crypto.randomUUID(), f.input.conversation.id, null, f.input.selection);
+  const received: string[] = [];
+  const service = new VoiceSubmissionService(f.config, f.db, { audioRoot: f.audioRoot, transcribe: async (_file, context) => {
+    if (context?.draftText?.startsWith("A")) throw new Error("first recognition failed");
+    return "ready";
+  } }, () => {}, () => {});
+  const upload = (content: string) => service.accept({ ...f.input, content, recordingId: crypto.randomUUID() })!;
+  const c = upload("C"), b = upload("B");
+  await service.pump();
+  const a = upload("A");
+  for (const item of [a,b,c]) service.requestSteer(LEGACY_USER_ID, item.id, "steer", target.id);
+  await service.pump();
+  assert.equal(f.db.getPendingPrompt(a.id)?.voiceSubmission?.state, "failed");
+  assert.equal(f.db.getPendingPrompt(b.id)?.content, "B\nready");
+  assert.equal(f.db.getPendingPrompt(c.id)?.voiceSubmission?.steer_state, "requested");
+  assert.deepEqual(f.db.listDispatchablePendingPrompts(), []);
+  service.stop();
+  const recovered = new VoiceSubmissionService(f.config, f.db, { audioRoot: f.audioRoot, transcribe: async () => "retried" },
+    () => {}, () => {}, async item => {
+      received.push(item.id);
+      assert.equal(item.voiceSubmission?.target_job_id, target.id);
+      assert.equal(f.db.materializeSteeredPrompt(item.id, crypto.randomUUID())!.id, item.id);
+    });
+  await recovered.pump();
+  assert.deepEqual(received, []);
+  f.db.updateJob(target.id, "running");
+  assert.ok(recovered.retry(LEGACY_USER_ID, a.id));
+  await Promise.all([recovered.pump(), recovered.pump()]);
+  assert.deepEqual(received, [a.id,b.id,c.id]);
+  assert.deepEqual(f.db.listMessages(f.input.conversation.id).map(m => [m.id,m.voice_delivery]),
+    received.map(id => [id,"steer"]));
+});
+
+test("ordinary steer survives a queued target and an unready executor, holds FIFO and records one receipt", async t => {
+  const f = fixture(t);
+  const { conversation, selection } = f.input;
+  const job = f.db.createJob(crypto.randomUUID(), conversation.id, null, selection);
+  const prompts = ["second", "first"].map(content => f.db.createPendingPrompt(crypto.randomUUID(), conversation.id, content, selection));
+  const [second, first] = prompts;
+  const initial = new VoiceSubmissionService(f.config, f.db, { audioRoot: f.audioRoot, transcribe: async () => "unused" }, () => {}, () => {});
+  for (const item of [first, first, second]) initial.requestSteer(LEGACY_USER_ID, item.id, "steer", job.id);
+  await initial.pump();
+  assert.equal(f.db.getPendingPrompt(first.id)?.target_job_id, job.id);
+  assert.equal(f.db.getPendingPrompt(first.id)?.steer_state, "requested");
+  initial.stop();
+
+  const received: string[] = [];
+  let attempts = 0;
+  const db = new AppDatabase(f.config.dataRoot, undefined, false);
+  const recovered = new VoiceSubmissionService(f.config, db, { audioRoot: f.audioRoot, transcribe: async () => "unused" },
+    () => {}, () => {}, async item => {
+      assert.equal(item.target_job_id, job.id);
+      assert.equal(db.restorePendingPrompt(item.id), undefined);
+      assert.equal(db.materializePendingPrompt(item.id, crypto.randomUUID(), crypto.randomUUID()), undefined);
+      if (attempts++ === 0) throw new Error("执行端尚未就绪，等待引导");
+      received.push(item.content);
+      assert.equal(db.materializeSteeredPrompt(item.id, crypto.randomUUID(), { jobId: job.id, turnId: "test-turn" })?.id, item.id);
+    });
+  try {
+    db.updateJob(job.id, "running");
+    await recovered.pump();
+    assert.equal(attempts, 1);
+    assert.deepEqual(received, []);
+    assert.equal(db.listPendingPrompts(conversation.id).length, 2);
+    assert.equal(db.listPendingPrompts(conversation.id, "editing").length, 0);
+    const limit = Date.now() + 5000;
+    while (received.length < 2 && Date.now() < limit) await new Promise(resolve => setTimeout(resolve, 30));
+    await Promise.all([recovered.pump(), recovered.pump()]);
+    assert.deepEqual(received, ["first", "second"]);
+    assert.deepEqual(db.listMessages(conversation.id).map(m => [m.id,m.voice_delivery]), [[first.id,"steer"],[second.id,"steer"]]);
+    assert.equal(db.listActiveJobsForConversation(conversation.id).length, 1);
+  } finally { recovered.stop(); await recovered.wait(); db.close(); }
+});

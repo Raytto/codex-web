@@ -1,3 +1,4 @@
+import { currentFinalChoices, sendFinalChoice, FinalChoiceExpired } from "./final-choices.js";
 import { publicStreamEvent, type StreamTrial } from "./job-event-stream.js";
 import { deliverGeminiSteer, geminiSteerReceipt } from "./gemini-steering-delivery.js";
 import { personalMemoryConfigured } from "./personal-memory.js";
@@ -30,6 +31,7 @@ import { PRESENTATION_SUFFIX, WEB_RUNTIME_CSP, validateWebDocument, verifiedWebB
 import { WebRuntimeTickets, webRuntimeDocument } from "./web-runtime.js";
 import { mountJudgmentRoutes, mountJudgmentAutomation } from "./judgment-routes.js";
 import { mountOpportunityRoutes, mountOpportunityAutomation } from "./opportunity-routes.js";
+import { steerNotReady } from "./steer-readiness.js";
 import { VoiceSubmissionService, VoiceSubmissionError } from "./voice-submissions.js";
 import { RecurringStore } from "./recurring-store.js";
 import { mountRecurringRoutes } from "./recurring-routes.js";
@@ -3442,6 +3444,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     return res.json({
       conversation,
       agentSelection,
+      finalChoices: currentFinalChoices(db, conversation),
       messages: safeMessages,
       messagePage: { hasMore: messagePage.hasMore, nextCursor: messagePage.nextCursor },
       pendingPrompts,
@@ -4268,6 +4271,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     if (db.listPendingPrompts(conversation.id, "editing").length > 0) return res.status(409).json({ error: "请先完成或取消正在编辑的待发送任务。" });
     if(isVoicePending(db,prompt.id))return res.status(409).json({error:"请通过新消息或语音补充要求。"});
     const editingPrompt = db.beginEditingPendingPrompt(prompt.id);
+    if (editingPrompt && (prompt.steer_state || prompt.voiceSubmission?.steer_state)) scheduleBackground("voice_after_edit", () => voiceSubmissions.pump());
     return editingPrompt ? res.json({ editingPrompt }) : res.status(409).json({ error: "待发送队列已经变化，请刷新后重试。" });
   });
 
@@ -4351,16 +4355,26 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     db.touchConversationActivity(conversation.id);
     const pending = db.getPendingPromptForUser(String(req.params.promptId), session.user_id);
     if (!pending || pending.conversation_id !== conversation.id) return res.status(404).json({ error: "待发送任务不存在。" });
-    if (pending.voiceSubmission?.steer_state === "sending") return res.status(409).json({ error: "正在自动发送，请等待结果后再操作。" });
+    if (pending.steer_state === "sending" || pending.voiceSubmission?.steer_state === "sending") return res.status(409).json({ error: "正在自动发送，请等待结果后再操作。" });
     removePendingPromptFiles(pending, session.user_id);
     db.deletePendingPrompt(pending.id);
+    if ((pending.steer_state || pending.voiceSubmission?.steer_state)) scheduleBackground("voice_after_delete", () => voiceSubmissions.pump());
     if (config.queueAutoStart) await pumpQueue();
     return res.status(204).end();
   });
 
   async function deliverPendingPrompt(pending: PendingPromptWithFiles) {
-    const running = db.listActiveJobsForConversation(pending.conversation_id).find(job => job.status === "running");
-    if (!running) {
+    const voice = pending.voiceSubmission;
+    const bound = Boolean(pending.steer_state || voice?.steer_action === "steer");
+    const targetId = pending.target_job_id ?? voice?.target_job_id;
+    const running = bound ? (targetId ? db.getJob(targetId) : undefined)
+      : db.listActiveJobsForConversation(pending.conversation_id).find(job => job.status === "running");
+    if (bound) {
+      if (!running || running.conversation_id !== pending.conversation_id || !["queued","running"].includes(running.status))
+        throw new Error("原任务已结束或无法确认，内容已保留。可编辑后重新发送。");
+      if (running.status === "queued") throw new Error(steerNotReady);
+    }
+    if (!running || voice?.steer_action === "insert") {
       const job = db.materializePendingPrompt(pending.id, newId(), newId());
       if (!job) throw new Error("待发送队列已经变化，请刷新后重试。");
       publishQueuePositions();
@@ -4371,13 +4385,13 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     if (unavailable) throw new Error(unavailable);
     // Recognition already completed: claim it exactly like a text input.
     // Deferred voice delivery owns its separate durable sending state.
-    if (engineForModel(running.agent_model) === 'antigravity' && !pending.voiceSubmission?.steer_state) {
+    if (engineForModel(running.agent_model) === 'antigravity' && !bound && !pending.voiceSubmission?.steer_state) {
       geminiSteersInFlight.add(pending.id);
       try { return await deliverGeminiSteer(db, pending, running.id,
         () => runner.steer(running.id, agentPrompt(pending.content, pending.quote_excerpt), pending.files)); }
       finally { geminiSteersInFlight.delete(pending.id); publishConversationChanged(db.getConversation(pending.conversation_id)!); publishQueuePositions(); }
     }
-    if (engineForModel(running.agent_model) === 'claude' && !pending.voiceSubmission) {
+    if (engineForModel(running.agent_model) === 'claude' && !bound && !pending.voiceSubmission) {
       if (claudeSteersInFlight.has(pending.id)) throw new Error('正在发送 Claude 引导，请等待发送结果。');
       claudeSteersInFlight.add(pending.id);
       try {
@@ -4397,6 +4411,27 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     publishQueuePositions();
     return { ok: true, mode: "steer", turnId, message: message.is_internal ? {id:message.id} : message };
   }
+
+  api.post('/conversations/:id/final-choice', (req, res) => {
+    const conversation = db.getConversationForUser(String(req.params.id), (res.locals.session as SessionRow).user_id);
+    if (!conversation) return res.status(404).json({ error: '会话不存在。' });
+    if (deletingConversations.has(conversation.id) || conversation.archived_at ||
+      (!config.storageLifecycleEnabled && conversation.cold_storage_state !== 'local'))
+      return res.status(409).json({ error: '当前会话不可发送。' });
+    try {
+      const result = sendFinalChoice(db, conversation, conversationAgentSelection(conversation), req.body ?? {});
+      if (result.created) {
+        db.touchConversationActivity(conversation.id);
+        publishConversationChanged(db.getConversation(conversation.id)!);
+        publishQueuePositions();
+        if (config.queueAutoStart) scheduleQueuePump();
+      }
+      return res.status(result.created ? 202 : 200).json({ message: result.message });
+    } catch (error) {
+      if (error instanceof FinalChoiceExpired) return res.status(409).json({ error: '这道问题已失效，请查看当前回复。' });
+      throw error;
+    }
+  });
 
   const choiceReplies = new ConversationChoiceReplies(db, (jobId, text) => runner.steer(jobId, text, []), id => publishConversationChanged(db.getConversation(id)!));
   api.get('/jobs/:id/choice-session', (req, res) => {
@@ -4420,24 +4455,45 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       if (receipt) return res.json(receipt);
     } catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "Gemini 引导状态未确认。" }); }
     const pending = db.getPendingPromptForUser(String(req.params.promptId), session.user_id);
-    if (!pending || pending.conversation_id !== conversation.id) return res.status(404).json({ error: "待发送任务不存在。" });
-    if (pending.voiceSubmission && (pending.voiceSubmission.state !== "completed" || pending.voiceSubmission.steer_state)) {
-      const running = db.listActiveJobsForConversation(conversation.id).find(job => job.status === "running");
-      // A repeated click only reads the durable acknowledgement, even if the
-      // active turn changed while recognition was in progress.
-      if (!db.pendingVoiceActionBusy(pending.id)) {
-        const unavailable = running && liveSteeringUnavailableReason(running, pending);
-        if (unavailable) return res.status(409).json({ code: "LIVE_STEERING_UNAVAILABLE", error: unavailable });
+    if (!pending) {
+      const message = db.getMessage(String(req.params.promptId));
+      if (message?.conversation_id === conversation.id && (message.voice_delivery === "steer" || message.voice_delivery === "insert")) {
+        return res.json({ ok: true, mode: message.voice_delivery, message: { id: message.id } });
       }
+    }
+    if (!pending || pending.conversation_id !== conversation.id) return res.status(404).json({ error: "待发送任务不存在。" });
+    const targetId = req.body?.targetJobId;
+    const active = db.listActiveJobsForConversation(conversation.id);
+    const running = active.find(job => job.status === "running");
+    const specified = typeof targetId === "string" ? db.getJobForUser(targetId, session.user_id) : undefined;
+    const target = typeof targetId === "string" ? (specified?.conversation_id === conversation.id ? specified : undefined) : running;
+    const alreadyAccepted = pending.steer_state === "requested" || pending.steer_state === "sending" || db.pendingVoiceActionBusy(pending.id);
+    if (!alreadyAccepted && targetId !== undefined && targetId !== (target?.id ?? null)) {
+      return res.status(409).json({ error: "原任务已变化，请核对后重新选择引导或插入。" });
+    }
+    if (pending.voiceSubmission || (targetId && target) || alreadyAccepted) {
+      if (pending.status === "editing" && !pending.steer_state && (!pending.voiceSubmission || pending.voiceSubmission.state === "completed"))
+        return res.status(409).json({ error: "请先完成编辑。" });
+      const unavailable = !alreadyAccepted && target && liveSteeringUnavailableReason(target, pending);
+      if (unavailable) return res.status(409).json({ code: "LIVE_STEERING_UNAVAILABLE", error: unavailable });
       try {
-        const pendingPrompt = voiceSubmissions.requestSteer(session.user_id, pending.id, running ? "steer" : "insert");
-        res.status(202).json({ ok: true, mode: "deferred", pendingPrompt });
-        scheduleBackground("voice_deferred_steer", () => voiceSubmissions.pump());
+        const pendingPrompt = alreadyAccepted ? pending : voiceSubmissions.requestSteer(session.user_id, pending.id, target ? "steer" : "insert", target?.id ?? null);
+        // Existing clients expect the delivery receipt when they submit already
+        // recognized speech. A predecessor still takes priority for these clients.
+        if (targetId === undefined && pending.voiceSubmission?.state === "completed" && !pending.voiceSubmission.steer_state) {
+          try {
+            const delivered = await voiceSubmissions.dispatchRequested(pending.voiceSubmission.id);
+            if (delivered) return res.json(delivered);
+          } finally { scheduleBackground("voice_deferred_steer", () => voiceSubmissions.pump()); }
+        } else {
+          scheduleBackground("voice_deferred_steer", () => voiceSubmissions.pump());
+        }
+        res.status(202).json({ ok: true, mode: "deferred", pendingPrompt: publicVoicePending(db,pendingPrompt) });
         return;
       } catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "预约引导失败。" }); }
     }
+    if (pending.steer_state === "failed") return res.status(409).json({ error: "请先编辑已保留的内容，再重新发送。" });
     if (pending.status !== "queued") return res.status(409).json({ error: "请先完成编辑。" });
-    const running = db.listActiveJobsForConversation(conversation.id).find(job => job.status === "running");
     const unavailable = running && liveSteeringUnavailableReason(running, pending);
     if (unavailable) return res.status(409).json({ code: "LIVE_STEERING_UNAVAILABLE", error: unavailable });
     try { return res.json(await deliverPendingPrompt(pending)); }

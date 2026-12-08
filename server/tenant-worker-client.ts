@@ -1,3 +1,4 @@
+import { steerNotReady } from "./steer-readiness.js";
 import { ExecutionUncertainError } from "./execution-ownership.js";
 import { taskMemoryError } from "./task-memory.js";
 import crypto from "node:crypto";
@@ -159,7 +160,7 @@ export class TenantWorkerClient {
   }
 
   steer(jobId: string, prompt: string, imagePaths: string[] = []): Promise<string> {
-    if (!this.jobs.has(jobId) || !process.send || !process.connected) return Promise.reject(new Error("当前任务已经结束"));
+    if (!this.jobs.has(jobId) || !process.send || !process.connected) return Promise.reject(new Error(steerNotReady));
     const requestId = crypto.randomUUID();
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {

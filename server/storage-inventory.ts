@@ -119,7 +119,7 @@ export function enrollRegisteredFiles(catalog:StorageCatalog,roots:StorageRoots,
         name:String(file.original_name),trustedUsedAt:used||undefined,timeBasis:'legacy-business-upper-bound',
         recoveryDependency:Boolean(file.composer_draft_id || file.pending_prompt_id)});
       catalog.link(owner,item.id,'file',id);catalog.link(owner,item.id,'conversation',String(file.conversation_id));items++;
-    }catch(e){catalog.issue('file',id,owner,e instanceof Error?e.message:'storage_inventory_failed');issues++;}
+    }catch(e){if(isSqliteBusy(e))throw e;catalog.issue('file',id,owner,e instanceof Error?e.message:'storage_inventory_failed');issues++;}
   }
   return {items,issues};
 }

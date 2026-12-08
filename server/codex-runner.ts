@@ -163,9 +163,11 @@ export class CodexRunner {
     return this.abortControllers.size;
   }
 
-  private async publishJobResult(jobId: string, recovered = false): Promise<void> {
+  private async publishJobResult(jobId: string, messageId: string, recovered = false): Promise<void> {
     await retrySqliteWrite(this.db.sqlite, () => {
-      if (!this.db.hasJobEvent(jobId, "done")) this.publish(jobId, "done", { status: "completed", ...(recovered ? { recovered: true } : {}) });
+      if (!this.db.hasJobEvent(jobId, "done")) {
+        this.publish(jobId, "done", { status: "completed", messageId, ...(recovered ? { recovered: true } : {}) });
+      }
     });
     await retrySqliteWrite(this.db.sqlite, () => this.db.publishJobFinalization(jobId));
   }
@@ -195,7 +197,7 @@ export class CodexRunner {
           await retrySqliteWrite(this.db.sqlite, () => this.db.finalizeJob(job.id, job.conversation_id, ready));
           report.resumed += 1;
         }
-        await this.publishJobResult(job.id, true);
+        await this.publishJobResult(job.id, ready.message.id, true);
         await cleanupFinalizationDirectory(this.config.dataRoot, job.id);
         report.published += 1;
       } catch (error) {
@@ -1052,7 +1054,7 @@ export class CodexRunner {
         ...(personalContextSnapshot ? { personalContextRevision: personalContextSnapshot.revision, personalContextFingerprint: personalContextSnapshot.fingerprint } : {}) };
       await retrySqliteWrite(this.db.sqlite, () => this.db.markJobFilesReady(jobId, readyPayload));
       await retrySqliteWrite(this.db.sqlite, () => this.db.finalizeJob(jobId, conversationId, readyPayload));
-      await this.publishJobResult(jobId);
+      await this.publishJobResult(jobId, messageId);
       if (remoteWorkerId) this.remoteWorkers.release(jobId);
       await cleanupFinalizationDirectory(this.config.dataRoot, jobId).catch((error) => {
         console.warn("Finalization staging cleanup failed", error instanceof Error ? error.message : error);

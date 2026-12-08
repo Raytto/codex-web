@@ -972,7 +972,8 @@ test("terminal task errors use a distinct inline error bubble instead of a norma
   assert.match(messageSource, /const className = `\$\{reader \? "reader-ask-message " : ""\}message \$\{message\.role\}`/);
   assert.match(messageSource, /message-avatar/);
   assert.match(messageSource, /message-meta/);
-  assert.match(appSource, /className: errorNotice \? "error" : undefined/);
+  assert.match(appSource, /className: errorNotice \? "error" :/);
+  assert.match(appSource, /renderAssistant: \(\) => errorNotice \? <ErrorBubble content=\{message.content\}/);
   assert.match(appSource, /latestJobError && !hasPersistedErrorNotice/);
   assert.match(styles, /\.error-bubble \{[^}]*border: 1px solid #[0-9a-f]+;[^}]*border-radius: 12px;/);
   assert.match(styles, /\.message\.system \.message-avatar, \.message\.assistant\.error \.message-avatar/);
@@ -1376,7 +1377,7 @@ test("composer chips expose visible cancellable attachment and quote actions", (
 test("pending queue stays translucent and vertically compact in both themes", () => {
   const appSource = fs.readFileSync(path.join(process.cwd(), "src", "App.tsx"), "utf8");
   const styles = fs.readFileSync(path.join(process.cwd(), "src", "styles.css"), "utf8");
-  assert.match(appSource, /className=\{`workspace \$\{currentDetail\?\.pendingPrompts\.length \? "has-pending-queue" : ""\}`\}/);
+  assert.match(appSource, /className=\{`workspace \$\{queuePrompts\.length \? "has-pending-queue" : ""\}`\}/);
   assert.match(styles, /\.pending-queue \{[^}]*background: rgba\(255, 255, 255, \.72\);[^}]*backdrop-filter: blur\(10px\)/);
   assert.match(styles, /\.pending-queue-heading \{[^}]*min-height: 26px;[^}]*padding: 4px 9px 3px;/);
   assert.match(styles, /\.pending-queue-list \{[^}]*max-height: 174px;[^}]*overflow-y: auto;[^}]*overscroll-behavior-y: contain;[^}]*touch-action: pan-y;/);

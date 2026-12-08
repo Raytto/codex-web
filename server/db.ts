@@ -294,6 +294,7 @@ export type MessageRow = {
   content: string;
   quote_excerpt?: string | null;
   is_scheduled?: number;
+  voice_delivery?: "direct" | "insert" | "steer" | null;
   is_internal?: number;
   created_at: string;
 };
@@ -559,6 +560,10 @@ export type MessagePage = {
 };
 
 export type PendingPromptRow = {
+  steer_state?: "requested" | "sending" | "failed" | null;
+  steer_error?: string | null;
+  target_job_id?: string | null;
+  steer_slot_at?: string | null;
   id: string;
   conversation_id: string;
   content: string;
@@ -571,7 +576,7 @@ export type PendingPromptRow = {
   updated_at: string;
 };
 
-export type PendingPromptWithFiles = PendingPromptRow & { files: FileRow[]; voiceSubmission?: { id: string; state: "queued" | "processing" | "failed" | "completed" | "cancelled"; error: string | null; steer_state: "requested" | "sending" | "failed" | null; steer_action: "steer" | "insert" | null; steer_error: string | null } };
+export type PendingPromptWithFiles = PendingPromptRow & { files: FileRow[]; voiceSubmission?: { id: string; state: "queued" | "processing" | "failed" | "completed" | "cancelled"; error: string | null; steer_state: "requested" | "sending" | "failed" | null; steer_action: "steer" | "insert" | null; steer_error: string | null; slot_at: string | null; target_job_id: string | null } };
 
 export type WakePlanMode = "time" | "event_or_deadline";
 export type WakePlanState = "armed" | "triggered" | "cancelled";
@@ -1937,6 +1942,27 @@ export class AppDatabase {
       this.sqlite.exec(`ALTER TABLE voice_submissions ADD COLUMN steer_state TEXT CHECK(steer_state IN ('requested','sending','failed'));
         ALTER TABLE voice_submissions ADD COLUMN steer_action TEXT CHECK(steer_action IN ('steer','insert'));
         ALTER TABLE voice_submissions ADD COLUMN steer_error TEXT;`);
+    });
+    this.applyMigration(2026120501, "voice-action-slots", () => {
+      this.sqlite.exec(`ALTER TABLE voice_submissions ADD COLUMN slot_at TEXT;
+        ALTER TABLE voice_submissions ADD COLUMN target_job_id TEXT;
+        ALTER TABLE messages ADD COLUMN voice_delivery TEXT;
+        CREATE INDEX voice_submission_slots ON voice_submissions(conversation_id,slot_at) WHERE slot_at IS NOT NULL;
+        UPDATE voice_submissions SET slot_at=updated_at
+          WHERE pending_prompt_id IS NOT NULL AND steer_state IS NOT NULL;`);
+    });
+    this.applyMigration(2026120502, "waiting-steer-actions", () => {
+      this.sqlite.exec(`ALTER TABLE pending_prompts ADD COLUMN steer_state TEXT CHECK(steer_state IN ('requested','sending','failed'));
+        ALTER TABLE pending_prompts ADD COLUMN steer_error TEXT;
+        ALTER TABLE pending_prompts ADD COLUMN target_job_id TEXT;
+        ALTER TABLE pending_prompts ADD COLUMN steer_slot_at TEXT;
+        CREATE INDEX pending_steer_slots ON pending_prompts(conversation_id,steer_slot_at) WHERE steer_state IS NOT NULL;
+        CREATE VIEW pending_delivery_actions AS
+          SELECT id AS pending_id, id AS action_id, conversation_id, steer_state, steer_slot_at AS slot_at, 1 AS ready
+          FROM pending_prompts WHERE steer_state IS NOT NULL
+          UNION ALL
+          SELECT pending_prompt_id,id,conversation_id,steer_state,slot_at,state='completed'
+          FROM voice_submissions WHERE pending_prompt_id IS NOT NULL AND steer_state IS NOT NULL;`);
     });
     this.applyMigration(2026082602, "reader-sources-and-annotations", () => {
       this.sqlite.exec(`
@@ -5321,7 +5347,7 @@ export class AppDatabase {
   }
 
   private pendingVoice(id: string): PendingPromptWithFiles["voiceSubmission"] {
-    return this.sqlite.prepare("SELECT id,state,error,steer_state,steer_action,steer_error FROM voice_submissions WHERE pending_prompt_id=?").get(id) as PendingPromptWithFiles["voiceSubmission"];
+    return this.sqlite.prepare("SELECT id,state,error,steer_state,steer_action,steer_error,slot_at,target_job_id FROM voice_submissions WHERE pending_prompt_id=?").get(id) as PendingPromptWithFiles["voiceSubmission"];
   }
 
   pendingVoiceActionBusy(id: string): boolean {
@@ -5353,8 +5379,8 @@ export class AppDatabase {
 
   listPendingPrompts(conversationId: string, status: PendingPromptRow["status"] = "queued"): PendingPromptWithFiles[] {
     const prompts = this.sqlite.prepare(`SELECT * FROM pending_prompts WHERE conversation_id=? AND (
-      (?='queued' AND (status='queued' OR EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state IN ('queued','processing','failed'))))
-      OR (?='editing' AND status='editing' AND NOT EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state IN ('queued','processing','failed')))
+      (?='queued' AND (status='queued' OR steer_state IS NOT NULL OR EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state IN ('queued','processing','failed'))))
+      OR (?='editing' AND status='editing' AND steer_state IS NULL AND NOT EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state IN ('queued','processing','failed')))
     ) ORDER BY position,id`).all(conversationId, status, status) as PendingPromptRow[];
     const files = this.sqlite.prepare("SELECT * FROM files WHERE conversation_id=? AND pending_prompt_id IS NOT NULL ORDER BY created_at,id").all(conversationId) as FileRow[];
     return prompts.map((prompt) => ({ ...prompt, voiceSubmission: this.pendingVoice(prompt.id), files: files.filter((file) => file.pending_prompt_id === prompt.id) }));
@@ -5362,23 +5388,23 @@ export class AppDatabase {
 
   beginEditingPendingPrompt(id: string): PendingPromptWithFiles | undefined {
     const prompt = this.getPendingPrompt(id);
-    if (!prompt || prompt.status !== "queued" || !this.pendingVoiceReady(id) || this.pendingVoiceActionBusy(id)) return undefined;
-    this.sqlite.prepare("UPDATE voice_submissions SET steer_state=NULL,steer_action=NULL,steer_error=NULL WHERE pending_prompt_id=?").run(id);
-    this.sqlite.prepare("UPDATE pending_prompts SET status='editing',updated_at=? WHERE id=? AND status='queued'").run(new Date().toISOString(), id);
+    if (!prompt || (prompt.status !== "queued" && prompt.steer_state !== "failed") || !this.pendingVoiceReady(id) || this.pendingVoiceActionBusy(id)) return undefined;
+    this.sqlite.prepare("UPDATE voice_submissions SET steer_state=NULL,steer_action=NULL,steer_error=NULL,slot_at=NULL,target_job_id=NULL WHERE pending_prompt_id=?").run(id);
+    this.sqlite.prepare("UPDATE pending_prompts SET status='editing',updated_at=?,steer_state=NULL,steer_error=NULL,target_job_id=NULL,steer_slot_at=NULL WHERE id=? AND (status='queued' OR steer_state='failed')").run(new Date().toISOString(), id);
     return this.getPendingPrompt(id);
   }
 
   restorePendingPrompt(id: string): PendingPromptWithFiles | undefined {
     if (!this.pendingVoiceReady(id) || this.pendingVoiceActionBusy(id)) return undefined;
     const now = new Date().toISOString();
-    this.sqlite.prepare("UPDATE pending_prompts SET status='queued',updated_at=? WHERE id=? AND status='editing'").run(now, id);
-    return this.getPendingPrompt(id);
+    const result = this.sqlite.prepare("UPDATE pending_prompts SET status='queued',updated_at=? WHERE id=? AND status='editing' AND steer_state IS NULL").run(now, id);
+    return result.changes ? this.getPendingPrompt(id) : undefined;
   }
 
   updatePendingPrompt(id: string, content: string, selection: StoredAgentSelection, quoteExcerpt: string | null = null): PendingPromptWithFiles | undefined {
     if (!this.pendingVoiceReady(id) || this.pendingVoiceActionBusy(id)) return undefined;
     const result = this.sqlite.prepare(`
-      UPDATE pending_prompts SET content=?,quote_excerpt=?,agent_model=?,reasoning_effort=?,status='queued',updated_at=? WHERE id=?
+      UPDATE pending_prompts SET content=?,quote_excerpt=?,agent_model=?,reasoning_effort=?,status='queued',updated_at=? WHERE id=? AND steer_state IS NULL
     `).run(content, quoteExcerpt, selection.model, selection.reasoningEffort, new Date().toISOString(), id);
     return result.changes ? this.getPendingPrompt(id) : undefined;
   }
@@ -5386,7 +5412,7 @@ export class AppDatabase {
   updateEditingPendingPrompt(id: string, content: string, selection: StoredAgentSelection, quoteExcerpt: string | null = null): PendingPromptWithFiles | undefined {
     if (!this.pendingVoiceReady(id) || this.pendingVoiceActionBusy(id)) return undefined;
     const result = this.sqlite.prepare(`
-      UPDATE pending_prompts SET content=?,quote_excerpt=?,agent_model=?,reasoning_effort=?,updated_at=? WHERE id=? AND status='editing'
+      UPDATE pending_prompts SET content=?,quote_excerpt=?,agent_model=?,reasoning_effort=?,updated_at=? WHERE id=? AND status='editing' AND steer_state IS NULL
     `).run(content, quoteExcerpt, selection.model, selection.reasoningEffort, new Date().toISOString(), id);
     return result.changes ? this.getPendingPrompt(id) : undefined;
   }
@@ -5410,7 +5436,7 @@ export class AppDatabase {
       const current = this.sqlite.prepare(`
         SELECT pending.conversation_id,conversation.user_id
         FROM pending_prompts pending JOIN conversations conversation ON conversation.id=pending.conversation_id
-        WHERE pending.id=? AND pending.status='editing' AND pending.updated_at=? AND conversation.deleted_at IS NULL
+        WHERE pending.id=? AND pending.status='editing' AND pending.steer_state IS NULL AND pending.updated_at=? AND conversation.deleted_at IS NULL
       `).get(input.id, input.expectedUpdatedAt) as { conversation_id: string; user_id: string } | undefined;
       if (!current) {
         this.sqlite.exec("ROLLBACK");
@@ -5460,7 +5486,7 @@ export class AppDatabase {
     }
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
-      const update = this.sqlite.prepare("UPDATE pending_prompts SET position=?,updated_at=? WHERE id=? AND conversation_id=? AND (status='queued' OR EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state IN ('queued','processing','failed')))");
+      const update = this.sqlite.prepare("UPDATE pending_prompts SET position=?,updated_at=? WHERE id=? AND conversation_id=? AND (status='queued' OR steer_state IS NOT NULL OR EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state IN ('queued','processing','failed')))");
       const now = new Date().toISOString();
       orderedIds.forEach((id, index) => update.run(index + 1, now, id, conversationId));
       this.sqlite.exec("COMMIT");
@@ -5778,6 +5804,7 @@ export class AppDatabase {
   materializePendingPrompt(pendingId: string, messageId: string, jobId: string): JobRow | undefined {
     const prompt = this.getPendingPrompt(pendingId);
     if (!prompt || prompt.status !== "queued" || !this.pendingVoiceReady(pendingId)) return undefined;
+    if (prompt.voiceSubmission?.slot_at) messageId = pendingId;
     const now = new Date().toISOString();
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
@@ -5786,8 +5813,9 @@ export class AppDatabase {
         WHERE pending_prompt_id=? AND state='triggered'
         UNION ALL SELECT 1 AS value FROM recurring_runs WHERE pending_prompt_id=?
       `).get(pendingId, pendingId) as { value: number } | undefined;
-      this.sqlite.prepare("INSERT INTO messages(id,conversation_id,role,content,quote_excerpt,is_scheduled,created_at) VALUES(?,?,'user',?,?,?,?)")
-        .run(messageId, prompt.conversation_id, prompt.content, prompt.quote_excerpt, scheduled ? 1 : 0, now);
+      this.sqlite.prepare("INSERT INTO messages(id,conversation_id,role,content,quote_excerpt,is_scheduled,created_at,voice_delivery) VALUES(?,?,'user',?,?,?,?,?)")
+        .run(messageId, prompt.conversation_id, prompt.content, prompt.quote_excerpt, scheduled ? 1 : 0,
+          prompt.voiceSubmission?.slot_at ?? now, prompt.voiceSubmission?.slot_at ? prompt.voiceSubmission.steer_action ?? "direct" : null);
       if(isVoicePending(this,pendingId))this.sqlite.prepare('UPDATE messages SET is_internal=1 WHERE id=?').run(messageId);
       this.sqlite.prepare("UPDATE files SET message_id=?,pending_prompt_id=NULL WHERE pending_prompt_id=?").run(messageId, pendingId);
       this.sqlite.prepare("UPDATE voice_transcriptions SET message_id=?,pending_prompt_id=NULL WHERE pending_prompt_id=?").run(messageId, pendingId);
@@ -5815,13 +5843,15 @@ export class AppDatabase {
   materializeSteeredPrompt(pendingId: string, messageId: string, delivery?: {jobId:string;turnId:string;claimedUpdatedAt?:string}): MessageRow | undefined {
     const prompt = this.getPendingPrompt(pendingId);
     if (!prompt || !this.pendingVoiceReady(pendingId)) return undefined;
-    if (delivery?.claimedUpdatedAt ? prompt.status !== 'editing' || prompt.updated_at !== delivery.claimedUpdatedAt : prompt.status !== 'queued') return undefined;
+    if (delivery?.claimedUpdatedAt ? prompt.status !== 'editing' || prompt.updated_at !== delivery.claimedUpdatedAt : prompt.status !== 'queued' && prompt.steer_state !== 'sending') return undefined;
+    if (prompt.voiceSubmission?.slot_at || prompt.steer_state) messageId = pendingId;
     const now = new Date().toISOString();
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
       this.workflows.invalidateForSteer(prompt.conversation_id);
-      this.sqlite.prepare("INSERT INTO messages(id,conversation_id,role,content,quote_excerpt,created_at) VALUES(?,?,'user',?,?,?)")
-        .run(messageId, prompt.conversation_id, prompt.content, prompt.quote_excerpt, now);
+      this.sqlite.prepare("INSERT INTO messages(id,conversation_id,role,content,quote_excerpt,created_at,voice_delivery) VALUES(?,?,'user',?,?,?,?)")
+        .run(messageId, prompt.conversation_id, prompt.content, prompt.quote_excerpt,
+          prompt.steer_slot_at ?? prompt.voiceSubmission?.slot_at ?? now, prompt.voiceSubmission?.slot_at || prompt.steer_state ? "steer" : null);
       if(isVoicePending(this,pendingId))this.sqlite.prepare('UPDATE messages SET is_internal=1 WHERE id=?').run(messageId);
       this.sqlite.prepare("UPDATE files SET message_id=?,pending_prompt_id=NULL WHERE pending_prompt_id=?").run(messageId, pendingId);
       this.sqlite.prepare("UPDATE voice_transcriptions SET message_id=?,pending_prompt_id=NULL WHERE pending_prompt_id=?").run(messageId, pendingId);
@@ -5943,10 +5973,12 @@ export class AppDatabase {
     selection: StoredAgentSelection,
     userId?: string,
     maximumStoredBytes = Number.MAX_SAFE_INTEGER,
+    validateSource?: () => void,
   ): JobRow {
     const now = new Date().toISOString();
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
+      validateSource?.();
       const conversation = this.sqlite.prepare("SELECT user_id,deleted_at FROM conversations WHERE id=?")
         .get(message.conversation_id) as { user_id: string; deleted_at: string | null } | undefined;
       if (!conversation || conversation.deleted_at) throw new Error("Conversation is unavailable");

@@ -9,13 +9,18 @@ import {runStorageMaintenance} from './storage-maintenance.js';
 import {readBackupPlan,createStorageBackup,compactLocalRecoveryPoint} from './storage-backup-plan.js';
 import {measureStorage} from './storage-metrics.js';
 import {runStorageProcess} from './storage-process.js';
+import {isSqliteBusy} from './sqlite-contention.js';
+
+let stage='configuration';
 
 async function main(){
  process.env.PPAGENT_STORAGE_MAINTENANCE='1';
  const action=process.argv[2]??'help';
  if(action==='help'||action==='--help'){process.stdout.write('storage-maintenance-cli inventory | tick | backfill | backup | measure | local-recovery | monitor\nExplicit STORAGE_* instance configuration is required. No live database migrations run from this command.\n');return;}
+ stage='host-initialization';
  const host=new StorageHost(storageEnvironment(),{background:true});let monitor:StorageAccessMonitor|undefined;
  try{
+  stage=action;
   if(action==='monitor'){
    const helper=process.env.STORAGE_MONITOR_HELPER||path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../deploy/storage-access-monitor.py');
    if(!fs.existsSync(helper))throw new Error('storage_monitor_helper_missing');
@@ -48,4 +53,4 @@ async function main(){
   process.stdout.write(JSON.stringify(result)+'\n');
  }finally{if(monitor)await monitor.stop();host.close();}
 }
-void runStorageProcess(main).catch(error=>{process.stderr.write(JSON.stringify({ok:false,error:error instanceof Error?error.message:'storage_maintenance_failed'})+'\n');process.exitCode=1;});
+void runStorageProcess(main).catch(error=>{process.stderr.write(JSON.stringify({ok:false,error:isSqliteBusy(error)?'storage_database_busy':error instanceof Error?error.message:'storage_maintenance_failed',stage,retryable:isSqliteBusy(error)})+'\n');process.exitCode=1;});

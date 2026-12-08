@@ -19,9 +19,12 @@ export function choiceMetadata(item: Record<string, unknown>): Record<string, un
   // Native request_user_input_async emits a completed agent message with
   // phase=final_answer and delivery=async while the same turn keeps running.
   // Only that explicit structured async shape overrides the final-answer guard.
+  const finalSource = item.isBlocking === true || item.delivery === 'async' || item.phase === 'commentary'
+    ? { finalChoiceEligible: false }
+    : { finalChoiceEligible: true, ...(questions.length ? { finalQuestions: questions } : {}) };
   if (item.isBlocking === true || (item.phase === 'final_answer'
-    && !(item.delivery === 'async' && questions.length))) return { choiceEligible: false };
-  return questions.length ? { questions } : {};
+    && !(item.delivery === 'async' && questions.length))) return { choiceEligible: false, ...finalSource };
+  return { ...(questions.length ? { questions } : {}), ...finalSource };
 }
 export function choicesForActivity(activity: { kind?: string; label?: string; detail?: string; questions?: unknown; choiceEligible?: boolean }): ChoiceQuestion[] {
   if (activity.kind !== 'update' || activity.label !== '阶段反馈' || activity.choiceEligible === false) return [];

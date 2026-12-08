@@ -100,6 +100,10 @@ export class StorageCatalog {
   due(item: StorageItem, at = this.now()): boolean { return Math.max(item.last_used_at + item.retention_days * STORAGE_DAY,item.usage_not_before??0) <= at; }
   link(userId:string,itemId:string,kind:string,subjectId:string):void {
     this.item(userId,itemId);
+    // INSERT OR IGNORE still asks for SQLite's writer lock. Normal inventory
+    // revisits thousands of unchanged links; read the exact owned mapping first.
+    if(this.db.prepare('SELECT 1 FROM storage_item_links WHERE user_id=? AND kind=? AND subject_id=? AND item_id=?')
+      .get(userId,kind,subjectId,itemId))return;
     this.db.prepare('INSERT OR IGNORE INTO storage_item_links(user_id,kind,subject_id,item_id) VALUES(?,?,?,?)').run(userId,kind,subjectId,itemId);
   }
   linked(userId:string,kind:string,subjectId:string):StorageItem[] {

@@ -202,3 +202,26 @@ surviving renamed trash, or the current ledger's validated removal intent.
 Existing ownership, immutable cloud/portable proof and path checks remain.
 `legacy_release_reconciled` records zero newly released bytes at the actual
 reconciliation time; only actual removal records physical release.
+
+## Tick contention and identity-check diagnostics
+
+Unchanged, exact owned item links are read before requesting SQLite's writer
+lock. A tick does not label SQLite contention as a bad file. Individual safe
+metadata steps (schema precheck, inventory receipt, final audit) use bounded
+retries; whole phases and external operations are never replayed. A remaining
+BUSY produces `outcome: deferred`, `retryable: true`, `failurePhase` and
+`storage_database_busy`, to be resumed by the existing natural timer. Completed
+side effects remain counted. Only completed rounds emit `maintenance_pass`;
+failed/deferred progress and an `auditPending` flag survive in atomic local
+receipts even when SQLite cannot record the final audit. The next lock holder
+records that prior outcome. Foreground checks, phase rotation, object limits,
+real usage times and recovery validation are unchanged.
+
+Identity validation still requires the exact private single-identity file,
+permissions and derived-recipient match. `age-keygen -y` execution errors are
+classified separately as timeout, resource, interrupted, unavailable or failed;
+they do not establish key corruption. Only transient timeout/resource/signal
+failures get one bounded retry with the same ten-second timeout. No child
+output, key/recipient data or raw subprocess exception is logged. Invalid
+format, permissions, recipient mismatch and unresolved process failures remain
+fail-closed. Never rotate keys or weaken checks to resolve these errors.

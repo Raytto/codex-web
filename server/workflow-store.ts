@@ -218,7 +218,7 @@ export class WorkflowStore {
           EXISTS(SELECT 1 FROM jobs j WHERE j.id=p.job_id AND j.status='queued'))))) OR
       EXISTS(SELECT 1 FROM jobs j JOIN workflow_runs r ON r.job_id=j.id
         WHERE r.workflow_id=c.workflow_id AND j.status='queued') OR
-      EXISTS(SELECT 1 FROM voice_submissions v WHERE v.conversation_id=c.conversation_id
+      EXISTS(SELECT 1 FROM pending_delivery_actions v WHERE v.conversation_id=c.conversation_id
         AND v.steer_state IN ('requested','sending'))
     ) LIMIT 1`).get(id));
   }

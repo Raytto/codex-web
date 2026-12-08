@@ -116,3 +116,12 @@ request to the durable pending queue. The editor becomes available for the next
 draft. Refresh, cancellation and explicit retry retain one recording and one
 queue item; late results cannot overwrite the next draft. Attachments and the
 original model selection remain linked. This does not start a second ASR call.
+
+
+## Stable voice slots and ordered guidance
+
+A direct recording occupies one durable user-message slot while recognition runs. The transcript updates that same slot; attached images, links and message identity stay stable. A queued recording stays in the queue until Insert or Guidance is chosen. The action reserves its message slot at click time.
+
+Guidance binds to the original queued/running job until it can accept input. Text and voice actions share click order; a faster later recognition cannot overtake its predecessor. Finishing or replacing the target never silently redirects input to another job. Failed content stays available for explicit editing/retry. Refresh resumes durable state without billing a second recognition. Callbacks remain scoped to their originating conversation.
+
+Draft image chips offer a separate preview dialog, keyboard Escape and touch controls. Closing it does not remove the attachment. Controlled browser checks are `node tests/browser/voice-queue.mjs` and `node tests/browser/voice-promote.mjs` after build with Playwright. See [migration and verification](UPGRADE_20261208.md) for provider/device boundaries.

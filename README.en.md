@@ -10,9 +10,9 @@ Use it from a desktop or mobile browser, with conversations, files and execution
 
 [Quick start](#quick-start) · [Optional capabilities](#optional-capabilities) · [Documentation](#documentation) · [Cloud deployment runbook](AI_CLOUD_DEPLOYMENT_RUNBOOK.md)
 
-[Complete setup guide](docs/SETUP_GUIDE.en.md) · [Upgrade checks](docs/UPGRADE_20261123.md)
+[Complete setup guide](docs/SETUP_GUIDE.en.md) · [Upgrade checks](docs/UPGRADE_20261208.md)
 
-Latest update: prepared voice continuity and exact readbacks, paginated recurring history, native choice buttons, AGY native cold storage and optional host-only Claude Code. Preserve local state/configuration and refresh open tabs after upgrading.
+Latest update: reply choices above the composer, stable transcribing message slots, ordered guidance, draft image previews and storage contention recovery. Preserve local state/configuration and refresh open tabs after upgrading.
 
 ## What you can do
 
@@ -199,7 +199,7 @@ The development URL is `http://127.0.0.1:5173/codex-web/`. The full application 
 | Project and personal tools | [Project boards](docs/features/PERSONAL_KANBAN.md) · [Opportunity cards](docs/OPPORTUNITY_CARDS.md) · [Judgment book](docs/JUDGMENT_BOOK.md) |
 | Reading and sharing | [Reader](docs/READER_PROGRESSIVE_LOADING.md) · [Public sharing](docs/PUBLIC_FILE_SHARING.md) · [Interactive HTML](docs/WEB_PRESENTATIONS.md) |
 | Other executors and models | [Remote Worker](remote-worker/README.md) · [Gemini / Antigravity](docs/MULTI_ENGINE.md) |
-| Most recent public feature update | [November 8–9, 2026 upgrade notes](docs/UPGRADE_20261123.md) |
+| Most recent public feature update | [December 8, 2026 upgrade notes](docs/UPGRADE_20261208.md) |
 
 This page follows the implementation on public `main`. Historical updates and migration details live in the linked guides.
 
@@ -217,4 +217,4 @@ Brand, icon, theme and base path now use shared runtime configuration instead of
 
 Send a recording into the durable queue while recognition continues, keep the next draft available, and preview files without losing call ownership. Durable progress receipts survive contention; external queues notify the original owner. Optional reply badges color unread results, and configured Claude nodes expose their own account usage. The base install remains unchanged; see [upgrade and migration](docs/UPGRADE_20261128.md).
 
-Current update: snapshot-only Gemini usage, live guidance on compatible nodes, explicit project text-tool policies, lighter conversation reads and verified workflow settlement. See [upgrade and rollback](docs/UPGRADE_20261203.md).
+Current update: stable voice messages, ordered guidance and explicit footer replies. See [upgrade and rollback](docs/UPGRADE_20261208.md).

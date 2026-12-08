@@ -30,19 +30,21 @@ export type ConversationMessageProps = {
   beforeContent?: React.ReactNode;
   afterContent?: React.ReactNode;
   hideQuote?: boolean;
+  renderEmptyUser?: boolean;
   renderAssistant?: (message: Message) => React.ReactNode;
   renderUser?: (message: Message) => React.ReactNode;
 };
 
-export function ConversationMessage({ message, variant = "main", className: extraClassName, avatar, avatarClassName, name, timeLabel, timeTitle, statusLabel, beforeContent, afterContent, hideQuote, renderAssistant, renderUser }: ConversationMessageProps) {
+export function ConversationMessage({ message, variant = "main", className: extraClassName, avatar, avatarClassName, name, timeLabel, timeTitle, statusLabel, beforeContent, afterContent, hideQuote, renderEmptyUser, renderAssistant, renderUser }: ConversationMessageProps) {
   const reader = variant === "reader";
   const className = `${reader ? "reader-ask-message " : ""}message ${message.role}`;
   const messageName = name ?? (message.role === "assistant" ? instance.productName : message.role === "user" ? "你" : "系统");
   const time = timeLabel ?? (message.created_at ? new Date(message.created_at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "");
+  const showBody = Boolean(message.content) || (message.role === "user" && renderEmptyUser);
   const content = <>
       {beforeContent}
       {!hideQuote && message.quote_excerpt && <ConversationQuote excerpt={message.quote_excerpt} label="引用" className="message-reference" />}
-      {message.content && (message.role === "assistant" ? renderAssistant?.(message) ?? <ConversationMarkdown content={message.content} className={reader ? "reader-ask-markdown markdown" : "assistant-markdown markdown"} /> : renderUser?.(message) ?? <p data-agent-selectable="true">{message.content}</p>)}
+      {showBody && (message.role === "assistant" ? renderAssistant?.(message) ?? <ConversationMarkdown content={message.content} className={reader ? "reader-ask-markdown markdown" : "assistant-markdown markdown"} /> : renderUser?.(message) ?? <p data-agent-selectable="true">{message.content}</p>)}
       {afterContent}
   </>;
   return <article className={`${className} ${extraClassName ?? ""}`.trim()} data-message-id={message.id}>

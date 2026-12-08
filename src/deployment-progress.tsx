@@ -35,7 +35,6 @@ export function DeploymentDetails({ status }: { status: DeploymentStatus }) {
     {status.runningJobCount !== undefined && <div className="deployment-blockers">
       <strong>{status.phase === "waiting_for_jobs" ? "等待完成" : "切换前需等待"}：{status.runningJobCount} 个任务</strong>
       {(status.blockers ?? []).map((job) => <div key={job.jobId} className="deployment-blocker"><span>{job.title}</span><small>{job.executor} · 已运行 {elapsed(job.startedAt, now)}{job.lastActivityAt && ` · 上次更新于 ${new Date(job.lastActivityAt).toLocaleTimeString()}`}</small></div>)}
-      {status.runningJobCount > 0 && <p>当前任务继续运行。全部退出后，发布器将复核是否可以切换；等待时限由部署协调器配置，超时将延期发布。</p>}
     </div>}
   </div>;
 }

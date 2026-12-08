@@ -16,10 +16,11 @@ import {verifyPortableVersion,verifyPortableLegacy,verifyPortableNative,resetPor
 import {enforceWarmCacheBudget} from './storage-cache.js';
 import {collectNativeRebuildable} from './storage-local-gc.js';
 import {acquireCodexLifecycleLock,assertNoUnmanagedCodexRuntime} from './codex-lifecycle-lock.js';
-import {isSqliteBusy} from './sqlite-contention.js';
+import {isSqliteBusy,retrySqliteBusy,shortSqliteAttempt} from './sqlite-contention.js';
 
 export type MaintenanceReceipt={startedAt:number;finishedAt:number;inventory:unknown;legacyImported:number;filesIsolated:number;nativeUnits:number;blockedCount:number;
-  eventRowsArchived:number;releasedBytes:number;blocked:Array<{scope:string;id:string;reason:string}>;deadlineReached:boolean;operationsAttempted:number;yieldedToUser:boolean;conservative:boolean};
+  eventRowsArchived:number;releasedBytes:number;blocked:Array<{scope:string;id:string;reason:string}>;deadlineReached:boolean;operationsAttempted:number;yieldedToUser:boolean;conservative:boolean;
+  outcome?:'completed'|'deferred'|'failed';retryable?:boolean;error?:string;failurePhase?:string;auditPending?:boolean};
 export function maintenanceLock(root:string,name='maintenance'):()=>void{
   fs.mkdirSync(root,{recursive:true,mode:0o700});const fd=fs.openSync(path.join(root,`.${name}.flock`),fs.constants.O_CREAT|fs.constants.O_RDWR|fs.constants.O_NOFOLLOW,0o600);
   try{execFileSync('flock',['--exclusive','--nonblock','3'],{stdio:['ignore','ignore','pipe',fd]});return()=>fs.closeSync(fd);}
@@ -45,10 +46,15 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
  const result:MaintenanceReceipt={startedAt:started,finishedAt:0,inventory:null,legacyImported:0,filesIsolated:0,nativeUnits:0,eventRowsArchived:0,releasedBytes:0,blocked:[],blockedCount:0,deadlineReached:false,operationsAttempted:0,yieldedToUser:false,conservative:options.conservative===true};
  const statusFile=path.join(host.roots.lifecycleRoot!,'maintenance-progress.json');
  let activePhase='inventory',nextPhase:string|undefined,subject:string|null=null,completed=false;
- const checkpoint=(state:'running'|'finished'|'failed')=>{
-  const value={format:'pp-storage-maintenance-progress-v1',pid:process.pid,startedAt:started,updatedAt:Date.now(),phase:activePhase,subject,state,operationsAttempted:result.operationsAttempted,blockedCount:result.blockedCount};
+ const checkpoint=(state:'running'|'finished'|'failed'|'deferred')=>{
+  const value={format:'pp-storage-maintenance-progress-v1',pid:process.pid,startedAt:started,updatedAt:Date.now(),phase:activePhase,subject,state,operationsAttempted:result.operationsAttempted,blockedCount:result.blockedCount,error:result.error,auditPending:result.auditPending};
   const temporary=statusFile+'.'+crypto.randomUUID()+'.tmp';fs.writeFileSync(temporary,JSON.stringify(value)+'\n',{flag:'wx',mode:0o600});fs.renameSync(temporary,statusFile);
  };
+ // Only individual idempotent metadata steps may be replayed. Never retry an
+ // entire phase/pass: a cloud operation or local release may already have run.
+ const metadata=<T>(label:string,run:()=>T)=>retrySqliteBusy(()=>shortSqliteAttempt(host.db,run),{label:`storage_tick_${label}`,maxMs:10_000,attempts:16});
+ const defer=(phase:string)=>{result.outcome='deferred';result.retryable=true;result.error='storage_database_busy';result.failurePhase=phase;
+  console.warn(JSON.stringify({event:'storage_maintenance_deferred',code:'SQLITE_BUSY',phase,startedAt:started,operationsAttempted:result.operationsAttempted,retry:'next_natural_tick'}));};
  const blocked=(scope:string,id:string,owner:string|null,error:unknown)=>{const reason=error instanceof Error?error.message:'storage_maintenance_failed';host.catalog.issue(scope,id,owner,reason);result.blockedCount++;if(result.blocked.length<256)result.blocked.push({scope,id,reason});};
  const available=()=>{
   if(host.db.prepare("SELECT 1 FROM jobs WHERE status='running' LIMIT 1").get()
@@ -67,14 +73,14 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
   if(fs.existsSync(statusFile)){
    const st=fs.lstatSync(statusFile);if(!st.isFile()||st.isSymbolicLink()||st.size>65536)throw new Error('storage_maintenance_progress_invalid');
    const prior=JSON.parse(fs.readFileSync(statusFile,'utf8'));
-   if(prior.state==='running')host.catalog.audit('__shared__',null,null,'maintenance_interrupted',0,{phase:prior.phase,subject:prior.subject,startedAt:prior.startedAt,lastUpdatedAt:prior.updatedAt});
+   if(['running','deferred','failed'].includes(prior.state))await metadata('prior_receipt',()=>host.catalog.audit('__shared__',null,null,'maintenance_interrupted',0,{phase:prior.phase,subject:prior.subject,startedAt:prior.startedAt,lastUpdatedAt:prior.updatedAt,state:prior.state,error:prior.error,auditPending:prior.auditPending}));
   }
   checkpoint('running');resetPortableRecoveryProof(host);
   if(!within()){completed=true;return result;}
-  const scan=host.db.prepare("SELECT updated_at FROM storage_scan_state WHERE name='inventory'").get();
+  const scan=await metadata('inventory_state',()=>host.db.prepare("SELECT updated_at FROM storage_scan_state WHERE name='inventory'").get());
   if(options.inventory || !scan || Number(scan.updated_at)<Date.now()-STORAGE_DAY){
    result.inventory=host.inventory(true);
-   host.db.prepare("INSERT INTO storage_scan_state VALUES('inventory',?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(JSON.stringify(result.inventory),Date.now());
+   await metadata('inventory_complete',()=>host.db.prepare("INSERT INTO storage_scan_state VALUES('inventory',?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(JSON.stringify(result.inventory),Date.now()));
   }else result.inventory=host.inventory(false);
   const legacy=importLegacyIsolation(host.db);for(const issue of legacy.issues)blocked('legacy-isolation',`${issue.kind}:${issue.id}`,null,new Error(issue.reason));
   const phases=[
@@ -306,10 +312,29 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
     .run(JSON.stringify({next:phases[(index+1)%phases.length].name}),Date.now());
   }
   completed=true;return result;
+ }catch(error){
+  if(isSqliteBusy(error)){defer(activePhase);return result;}
+  result.outcome='failed';result.failurePhase=activePhase;
+  // Do not replace the original error with a failed final audit.
+  throw error;
  }finally{
   try{
-  result.finishedAt=Date.now();host.catalog.audit('__shared__',null,null,'maintenance_pass',result.releasedBytes,{...result,blocked:result.blocked.slice(0,16)});
-  fs.writeFileSync(path.join(host.roots.lifecycleRoot!,'last-maintenance.json'),JSON.stringify(result,null,2)+'\n',{mode:0o600});checkpoint(completed?'finished':'failed');
+   result.finishedAt=Date.now();result.outcome??=completed?'completed':'failed';
+   try{await metadata('receipt',()=>host.catalog.audit('__shared__',null,null,result.outcome==='completed'?'maintenance_pass':`maintenance_${result.outcome}`,result.releasedBytes,{...result,blocked:result.blocked.slice(0,16)}));}
+   catch(error){
+    result.auditPending=true;
+    console.error(JSON.stringify({event:'storage_maintenance_receipt_failed',phase:activePhase,code:isSqliteBusy(error)?'SQLITE_BUSY':'OPERATION_FAILED',startedAt:started}));
+    if(result.outcome==='completed'){
+     if(isSqliteBusy(error))defer('receipt');
+     else{result.outcome='failed';throw error;}
+    }
+   }finally{
+    // SQLite may be unavailable. Persist the honest outcome independently,
+    // including completed side effects, before releasing the process lock.
+    const file=path.join(host.roots.lifecycleRoot!,'last-maintenance.json'),tmp=file+'.'+crypto.randomUUID()+'.tmp';
+    fs.writeFileSync(tmp,JSON.stringify(result,null,2)+'\n',{flag:'wx',mode:0o600});fs.renameSync(tmp,file);
+    checkpoint(result.outcome==='completed'?'finished':result.outcome!);
+   }
   }finally{release();}
  }
 }

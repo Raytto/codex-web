@@ -49,6 +49,9 @@ try {
   };
   const project = (await api('GET', '/projects')).projects.find(p => p.is_default);
   const conversation = (await api('POST', '/conversations', { projectId: project.id, reuseEmpty: false })).conversation;
+  // This scenario exercises promotion into the ordinary busy queue.
+  instance.db.createJob(crypto.randomUUID(), conversation.id, null,
+    { model: conversation.agent_model, reasoningEffort: conversation.reasoning_effort });
   page = await context.newPage(); page.setDefaultTimeout(10000);
   page.on('pageerror', e => report.pageErrors.push(String(e)));
   await page.goto(origin);
@@ -74,20 +77,20 @@ try {
     const ack = page.waitForResponse(r => r.url().endsWith('/voice-messages'));
     await composer().getByRole('button', { name: '发送', exact: true }).click();
     assert.equal((await ack).status(), 202);
-    await queue().getByRole('status', { name: '正在进行语音识别…', exact: true }).waitFor();
+    await queue().getByText('正在转录', { exact: true }).waitFor();
     await composer().locator('textarea').fill('next message stays ' + index);
     const pending = (await api('GET', '/conversations/' + conversation.id)).pendingPrompts.at(-1);
     assert.equal(attempt, index + 1, 'handoff must reuse the original ASR');
     report.checks.push('send_while_recognizing_releases_composer_' + width);
     if (index === 0) {
       await page.reload();
-      await queue().getByRole('status', { name: '正在进行语音识别…', exact: true }).waitFor();
+      await queue().getByText('正在转录', { exact: true }).waitFor();
     }
     gates[index].resolve(); await instance.waitForBackgroundTasks();
     if (index === 1) {
       await queue().getByRole('button', { name: '重试识别', exact: true }).waitFor();
       await queue().getByRole('button', { name: '重试识别', exact: true }).click();
-      await queue().getByRole('status', { name: '正在进行语音识别…', exact: true }).waitFor();
+      await queue().getByText('正在转录', { exact: true }).waitFor();
       gates[2].resolve(); await instance.waitForBackgroundTasks();
       report.checks.push('promoted_failure_retries_in_same_queue_item');
     }
@@ -107,7 +110,7 @@ try {
   const fileAck = page.waitForResponse(r => r.url().endsWith('/voice-messages'));
   await composer().getByRole('button', { name: '发送', exact: true }).click();
   assert.equal((await fileAck).status(), 202);
-  await queue().getByRole('status', { name: '正在进行语音识别…', exact: true }).waitFor();
+  await queue().getByText('正在转录', { exact: true }).waitFor();
   assert.equal((await api('GET', '/conversations/' + conversation.id)).pendingPrompts[0].files.length, 1);
   gates[3].resolve(); await instance.waitForBackgroundTasks();
   await queue().getByText('recognized queue fixture 3', { exact: true }).waitFor();
@@ -118,7 +121,7 @@ try {
   const directAck = page.waitForResponse(r => r.url().endsWith('/voice-messages'));
   await composer().getByRole('button', { name: '发送语音', exact: true }).click();
   assert.equal((await directAck).status(), 202);
-  await queue().getByRole('status', { name: '正在进行语音识别…', exact: true }).waitFor();
+  await queue().getByText('正在转录', { exact: true }).waitFor();
   gates[4].resolve(); await instance.waitForBackgroundTasks();
   await queue().getByText('direct voice\nrecognized queue fixture 4', { exact: true }).waitFor();
   report.checks.push('original_direct_voice_send_still_works');

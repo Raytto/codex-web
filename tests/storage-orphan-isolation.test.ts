@@ -136,7 +136,7 @@ test('missing registered originals consume one legacy conversion attempt and req
  }finally{f.close();}
 });
 
-test('an unexpected phase-local failure advances the durable cursor but a database lock remains a failed pass',async()=>{
+test('an unexpected phase-local failure advances the durable cursor but a database lock remains an explicit deferred pass',async()=>{
  const f=fixture();try{
   f.db.sqlite.prepare("INSERT INTO storage_scan_state VALUES('maintenance-phase',?,?)").run(JSON.stringify({next:'cache'}),Date.now());
   Object.defineProperty(f.host.policy,'hotBytes',{configurable:true,get(){throw new Error('cache_configuration_unavailable');}});
@@ -146,7 +146,11 @@ test('an unexpected phase-local failure advances the durable cursor but a databa
   Object.defineProperty(f.host.policy,'hotBytes',{value:1024**3});f.file();
   f.host.source=()=>{throw Object.assign(new Error('database is locked'),{code:'SQLITE_BUSY'});};
   f.db.sqlite.prepare("UPDATE storage_scan_state SET value_json=? WHERE name='maintenance-phase'").run(JSON.stringify({next:'cache'}));
-  await assert.rejects(runStorageMaintenance(f.host,{maxItems:1}),/database is locked/);
+  const completedBefore=f.db.sqlite.prepare("SELECT count(*) n FROM storage_audit WHERE action='maintenance_pass'").get()!.n;
+  const deferred=await runStorageMaintenance(f.host,{maxItems:1});
+  assert.equal(deferred.outcome,'deferred');assert.equal(deferred.error,'storage_database_busy');assert.equal(deferred.failurePhase,'cache');
+  assert.equal(f.db.sqlite.prepare("SELECT count(*) n FROM storage_audit WHERE action='maintenance_pass'").get()!.n,completedBefore);
+  assert.equal(f.db.sqlite.prepare("SELECT count(*) n FROM storage_audit WHERE action='maintenance_deferred'").get()!.n,1);
  }finally{f.close();}
 });
 

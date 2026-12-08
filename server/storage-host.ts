@@ -23,6 +23,7 @@ import type {ColdStorageRoots} from './conversation-cold-storage.js';
 import {assertStorageIdentity} from './storage-key.js';
 import {importLegacyResource} from './storage-legacy-resources.js';
 import {storageMetadataRows} from './storage-scan.js';
+import {startupSqliteRetry} from './sqlite-contention.js';
 
 export function storageProcessIdentity(pid=process.pid):string {
   const stat=fs.readFileSync(`/proc/${pid}/stat`,'utf8'),fields=stat.slice(stat.lastIndexOf(')')+2).split(' ');
@@ -67,7 +68,10 @@ export class StorageHost {
     const hostUserId=required('STORAGE_HOST_USER_ID');if(!/^[a-f0-9-]{36}$/i.test(hostUserId))throw new Error('storage_host_owner_invalid');
     this.roots={dataRoot:legacyRoots.dataRoot,tenantRoot:legacyRoots.tenantRoot,hostRootCodexHome:legacyRoots.hostRootCodexHome,hostUserId,lifecycleRoot};
     this.db=new DatabaseSync(legacyRoots.databasePath);this.db.exec('PRAGMA busy_timeout=10000; PRAGMA foreign_keys=ON;');
-    if(!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='storage_items'").get()){this.db.close();throw new Error('storage_migration_required');}
+    try{
+      const initialize=startupSqliteRetry(this.db,10_000);
+      if(!initialize('storage_host_schema',()=>this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='storage_items'").get()))throw new Error('storage_migration_required');
+    }catch(error){this.db.close();throw error;}
     this.catalog=new StorageCatalog(this.db);
     const allowedLegacy=(process.env.STORAGE_LEGACY_REMOTE_ROOTS??'').split(',').map(s=>s.trim()).filter(Boolean);
     const interval=options.background?Number(process.env.STORAGE_BACKGROUND_REQUEST_INTERVAL_MS??1000):0;

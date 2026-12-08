@@ -1,4 +1,5 @@
 import { publicInstanceEnvironment } from "./instance-environment.js";
+import { steerNotReady } from "./steer-readiness.js";
 import { ClaudeAccountManager } from './claude-accounts.js';
 import { loadInstancePaths } from "./instance-config.js";
 import { DatabaseSync } from "node:sqlite";
@@ -413,7 +414,7 @@ function handleConnection(socket: Socket): void {
       }
       if (!activeJobId) throw new Error("No host job is attached to this connection");
       const worker = workers.get(activeJobId);
-      if (!worker || !worker.child.stdin?.writable) throw new Error("当前任务已经结束");
+      if (!worker || !worker.child.stdin?.writable) throw new Error(message.type === "steer" ? steerNotReady : "当前任务已经结束");
       if (message.type === "cancel") {
         if (!worker.ready) { worker.child.kill("SIGTERM"); return; }
         writeWorker(worker.child, { type: "cancel" });

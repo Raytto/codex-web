@@ -23,3 +23,23 @@ test('an instance uses one private local identity; a different public recipient 
     assert.throws(()=>assertStorageIdentity(key,pub),/storage_single_identity_required/);
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
+
+test('identity process errors stay classified and bounded without leaking child output',async()=>{
+ const {deriveStorageRecipient}=await import('../server/storage-key.js');
+ let attempts=0;assert.equal(deriveStorageRecipient('unused',()=>{if(++attempts===1)throw Object.assign(new Error('secret child output'),{code:'EAGAIN'});return 'public-fixture\n';}),'public-fixture');assert.equal(attempts,2);
+ for(const [properties,message,count] of [
+  [{code:'ETIMEDOUT'},'storage_identity_check_timeout',2],
+  [{signal:'SIGTERM'},'storage_identity_check_interrupted',2],
+  [{code:'ENOENT'},'storage_identity_check_unavailable',1],
+  [{status:1},'storage_identity_check_failed',1],
+ ] as const){
+  attempts=0;assert.throws(()=>deriveStorageRecipient('unused',()=>{attempts++;throw Object.assign(new Error('private output'),properties);}),e=>e instanceof Error&&e.message===message&&!('cause' in e));assert.equal(attempts,count);
+ }
+});
+
+test('actual keygen execution failure is not reported as a damaged identity',async()=>{
+ const {deriveStorageRecipient}=await import('../server/storage-key.js');let attempts=0;
+ assert.throws(()=>deriveStorageRecipient('unused',()=>{attempts++;return execFileSync('/bin/sh',['-c','kill -TERM $$'],{encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:1000});}),/storage_identity_check_interrupted/);assert.equal(attempts,2);
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'pp-key-invalid-'));
+ try{const key=path.join(root,'identity'),pub=path.join(root,'recipient');fs.writeFileSync(key,'AGE-SECRET-KEY-1INVALIDCHECKSUM\n',{mode:0o600});fs.writeFileSync(pub,'fixture');assert.throws(()=>assertStorageIdentity(key,pub),/storage_identity_check_failed/);}finally{fs.rmSync(root,{recursive:true,force:true});}
+});

@@ -1,3 +1,4 @@
+import { steerNotReady } from "./steer-readiness.js";
 import { choiceMetadata } from "../remote-worker/src/conversation-choices.js";
 import {STORAGE_TOOL_NAME,STORAGE_TOOL_SPEC,callStorageTool} from './storage-tool.js';
 import { DOT_TOOL_NAME, DOT_TOOL_SPEC, callDotTool } from "./dot-tool.js";
@@ -142,7 +143,8 @@ class AppServerTurnClient {
   }
 
   async steer(prompt: string, imagePaths: string[] = []): Promise<string> {
-    if (this.terminal || !this.threadId || !this.activeTurnId) throw new Error("当前任务已结束，无法引导");
+    if (this.terminal) throw new Error("当前任务已结束，无法引导");
+    if (!this.threadId || !this.activeTurnId) throw new Error(steerNotReady);
     const result = await this.request("turn/steer", {
       threadId: this.threadId,
       input: makeUserInput(prompt, imagePaths),

@@ -1,3 +1,4 @@
+import { steerNotReady } from "./steer-readiness.js";
 import type { ClaudeAccountRequest, ClaudeAccountResult } from './claude-account-types.js';
 import { ExecutionUncertainError } from "./execution-ownership.js";
 import type { GeminiAccountRequest, GeminiAccountResult, GeminiAccountsState } from "../remote-worker/src/gemini-account-types.js";
@@ -37,13 +38,14 @@ export class HostRootWorkerClient {
       this.jobs.set(request.jobId, pending);
       const lines = this.readLines(socket);
       lines.on("line", (line) => this.handleLine(request.jobId, line));
-      socket.once("connect", () => this.send(socket, { type: "run", request }));
       socket.once("error", (error) => this.failJob(request.jobId, new ExecutionUncertainError(error.message)));
       socket.once("close", () => {
         lines.close();
         const active = this.jobs.get(request.jobId);
         if (active && !active.terminal) this.failJob(request.jobId, new ExecutionUncertainError("宿主执行服务已断开，执行退出尚未确认"));
       });
+      // Socket buffers pre-connect writes in order, so a steer always follows its run.
+      this.send(socket, { type: "run", request });
     });
   }
 
@@ -74,7 +76,7 @@ export class HostRootWorkerClient {
 
   steer(jobId: string, prompt: string, imageRelativePaths: string[] = []): Promise<string> {
     const pending = this.jobs.get(jobId);
-    if (!pending || pending.socket.destroyed) return Promise.reject(new Error("当前任务已经结束"));
+    if (!pending || pending.socket.destroyed) return Promise.reject(new Error(steerNotReady));
     const requestId = crypto.randomUUID();
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {

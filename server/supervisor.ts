@@ -1,3 +1,4 @@
+import { steerNotReady } from "./steer-readiness.js";
 import { spawnMemoryWorker } from "./memory-worker.js";
 import { taskMemoryEnabled, assertTaskMemoryAvailable, taskMemoryErrorCode, MEMORY_LIMIT_MESSAGE } from "./task-memory.js";
 import { HostRootWorkerClient } from "./host-root-worker-client.js";
@@ -49,7 +50,7 @@ web.on("message", (message: WebToSupervisorMessage) => {
       sendToWeb({
         kind: "tenant_event",
         jobId: message.jobId,
-        event: { type: "steer_failed", requestId: message.requestId, message: "当前任务已经结束" },
+        event: { type: "steer_failed", requestId: message.requestId, message: steerNotReady },
       });
     }
     return;
