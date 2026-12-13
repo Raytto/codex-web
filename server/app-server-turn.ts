@@ -2,7 +2,7 @@ import { steerNotReady } from "./steer-readiness.js";
 import { choiceMetadata } from "../remote-worker/src/conversation-choices.js";
 import {STORAGE_TOOL_NAME,STORAGE_TOOL_SPEC,callStorageTool} from './storage-tool.js';
 import { DOT_TOOL_NAME, DOT_TOOL_SPEC, callDotTool } from "./dot-tool.js";
-import { WORKFLOW_TOOL_NAME, WORKFLOW_TOOL_SPEC, callWorkflowTool } from "../remote-worker/src/workflow-tool.js";
+import { WORKFLOW_TOOL_NAME, WORKFLOW_TOOL_SPEC, callWorkflowTool } from "./workflow-tool.js";
 import { JUDGMENT_TOOL_NAME, JUDGMENT_TOOL_SPEC, callJudgmentTool } from "./judgment-tool.js";
 import { OPPORTUNITY_TOOL_NAME, OPPORTUNITY_TOOL_SPEC, callOpportunityTool } from "./opportunity-tool.js";
 import { shutdownAppServer } from "./app-server-shutdown.js";

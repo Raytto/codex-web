@@ -2,6 +2,7 @@ import type { ClaudeAccount, ClaudeAccountsState, ClaudeLogin as ClaudeAccountLo
 export type { ClaudeAccount, ClaudeAccountsState, ClaudeLogin as ClaudeAccountLogin } from '../server/claude-account-types';
 import { instance } from "./instance";
 import type { RecurringInput, RecurringTask, RecurringRun, Recurrence, RecurrencePreview } from "./recurring-types";
+import type { TranscriptionProvider } from "../server/transcription-config";
 import type { FeatureSelection } from "./feature-selection";
 export const BASE_PATH = instance.basePath;
 
@@ -227,6 +228,7 @@ export type PendingPrompt = {
   updated_at: string;
 };
 export type ComposerDraft = {
+  voice_transcription_ids_json?: string;
   conversation_id: string;
   content: string;
   quote_excerpt: string | null;
@@ -431,7 +433,7 @@ export type ConversationDetail = {
   pendingPrompts: PendingPrompt[];
   editingPrompt: PendingPrompt | null;
   composerDraft: ComposerDraft | null;
-  workflow?: {waitDetails?:{id:string;title:string;phase:string;reason:string;updatedAt:string;external:boolean;continuation:{owner_label:string;conversation_url:string;state:string;attempts:number;updated_at:string;detail:string}|null}|null;waitingFor?:string|null; id:string; state:string; phase:string; reason:string; seq:number; title:string; recovery?:{phase:"terminal"|"executing"|"exit_unverified"|"waiting_capacity"|"pending_acceptance"|"waiting_continuation"|"ready_to_resume"}} | null;
+  workflow?: {waitDetails?:{id:string;title:string;phase:string;reason:string;updatedAt:string;external:boolean;continuation:{owner_label:string;conversation_url:string;state:string;attempts:number;updated_at:string;detail:string}|null}|null;waitingFor?:string|null; id:string; state:string; phase:string; reason:string; seq:number; title:string; recovery?:{validation?:{checkpoint:string;ready:number;condition_state:string}|null;phase:"waiting_validation"|"terminal"|"executing"|"exit_unverified"|"waiting_capacity"|"pending_acceptance"|"waiting_continuation"|"ready_to_resume"}} | null;
   workflowCapacity?: number;
   wakePlan: WakePlan | null;
   wakeEvents: WakeEvent[];
@@ -594,6 +596,17 @@ export async function request<T>(path: string, init: RequestInit = {}, options: 
   }
 }
 
+async function requestConversationPage(path: string): Promise<ConversationPage> {
+  const page = await request<ConversationPage | null>(path, {}, { timeoutMs: 30_000 });
+  if (!Array.isArray(page?.conversations)
+    || !page.conversations.every(item => item && typeof item.id === "string" && typeof item.title === "string")
+    || !Number.isInteger(page.total) || page.total < 0 || typeof page.hasMore !== "boolean"
+    || !(page.nextOffset === null || (Number.isInteger(page.nextOffset) && page.nextOffset >= 0))) {
+    throw new Error("任务列表数据不完整，请重试。");
+  }
+  return page;
+}
+
 export const api = {
   setRecurringState: (id: string, revision: number, state: "active" | "paused") => request<{ task: RecurringTask }>(`/recurring-tasks/${encodeURIComponent(id)}/state`, { method: "POST", body: JSON.stringify({ revision, state }) }),
   projectScheduledWaits: (id: string) => request<{ waits: Array<{ id: string; label: string; deadline_at: string; conversation_id: string }> }>(`/projects/${encodeURIComponent(id)}/scheduled-waits`),
@@ -680,14 +693,14 @@ export const api = {
     if (options.query) params.set("query", options.query);
     params.set("limit", String(options.limit ?? 20));
     params.set("offset", String(options.offset ?? 0));
-    return request<ConversationPage>(`/conversations?${params}`);
+    return requestConversationPage(`/conversations?${params}`);
   },
   conversationBodyMatches: (options: { projectId?: string; query: string; limit?: number; offset?: number }) => {
     const params = new URLSearchParams({ query: options.query });
     if (options.projectId) params.set("projectId", options.projectId);
     params.set("limit", String(options.limit ?? 1));
     params.set("offset", String(options.offset ?? 0));
-    return request<ConversationPage>(`/conversations/search-body?${params}`);
+    return requestConversationPage(`/conversations/search-body?${params}`);
   },
   activateConversation: (id: string) => request<ConversationActivation>(`/conversations/${encodeURIComponent(id)}/activate`, { method: "POST" }),
   conversationNavigation: (id: string) => request<{ conversation: Conversation }>(`/conversations/${encodeURIComponent(id)}/navigation`),
@@ -700,7 +713,7 @@ export const api = {
     if (options.query) params.set("query", options.query);
     params.set("limit", String(options.limit ?? 100));
     params.set("offset", String(options.offset ?? 0));
-    return request<ConversationPage>(`/conversations/archived?${params}`);
+    return requestConversationPage(`/conversations/archived?${params}`);
   },
   agentOptions: (options: { projectId?: string; executorId?: string; conversationId?: string } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
@@ -728,10 +741,12 @@ export const api = {
   createRemoteWorkerBootstrap: () => request<RemoteWorkerBootstrap>("/remote-worker-bootstrap", { method: "POST" }),
   featureSelection: (signal?: AbortSignal) => request<FeatureSelection>("/user-settings/features", { signal, cache: "no-store" }),
   updateFeatureSelection: (selection: FeatureSelection, signal?: AbortSignal) => request<FeatureSelection>("/user-settings/features", { method: "PUT", body: JSON.stringify(selection), signal }),
+  transcriptionProvider: (signal?: AbortSignal) => request<{ provider: TranscriptionProvider }>("/user-settings/transcription-provider", { cache: "no-store", signal }),
+  updateTranscriptionProvider: (provider: TranscriptionProvider) => request<{ provider: TranscriptionProvider }>("/user-settings/transcription-provider", { method: "PUT", body: JSON.stringify({ provider }) }),
   updateChatFontSize: (chatFontSize: number) => request<{ chatFontSize: number }>("/user-settings/chat-font-size", {
     method: "PUT", body: JSON.stringify({ chatFontSize }),
   }),
-  createConversation: (projectId?: string, reuseEmpty = true) => request<{ conversation: Conversation; agentSelection: AgentSelection; reused: boolean }>("/conversations", { method: "POST", body: JSON.stringify({ projectId, reuseEmpty }) }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS }),
+  createConversation: (projectId?: string, reuseEmpty = true, requestId?: string) => request<{ conversation: Conversation; agentSelection: AgentSelection; reused: boolean }>("/conversations", { method: "POST", body: JSON.stringify({ projectId, reuseEmpty, requestId }) }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS }),
   conversationRolloutSize: (id: string) => request<{ rolloutBytes: number | null }>(`/conversations/${id}/rollout-size`),
   conversation: (id: string, limit?: number) => request<ConversationDetail | ConversationRestorePending>(`/conversations/${id}${limit ? `?limit=${encodeURIComponent(String(limit))}` : ""}`),
   conversationActivity: (id: string) => request<ConversationActivity>(`/conversations/${id}/activity`),

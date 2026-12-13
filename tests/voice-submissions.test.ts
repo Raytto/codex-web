@@ -172,16 +172,26 @@ test("server restart resumes a persisted processing receipt and recognized conte
 });
 
 test("recognition failure retains audio, retry is explicit and tenant ownership is enforced", async t => {
-  const f = fixture(t); let fail = true;
-  const service = new VoiceSubmissionService(f.config, f.db, { audioRoot: f.audioRoot, transcribe: async () => { if (fail) throw new Error("provider unavailable"); return "retry success"; } }, () => {}, () => {});
+  const f = fixture(t);
+  f.config.transcriptionProvider = "openai";
+  const attempts: string[] = [];
+  const service = new VoiceSubmissionService(f.config, f.db, { audioRoot: f.audioRoot, transcribe: async (_file, _context, options) => {
+    attempts.push(options!.provider!);
+    if (options?.provider === "openai") throw new Error("provider unavailable");
+    return "retry success";
+  } }, () => {}, () => {});
   const accepted = service.accept(f.input)!;
   await service.pump();
   assert.equal(f.db.getPendingPrompt(accepted.id)?.voiceSubmission?.state, "failed");
   const row = service.get(LEGACY_USER_ID, f.input.recordingId)!;
   assert.equal(fs.existsSync(resolveVoiceRecordingPath(f.config.dataRoot, JSON.parse(row.audio_json).relativePath)), true);
   assert.equal(service.retry(crypto.randomUUID(), accepted.id), false);
-  fail = false; assert.equal(service.retry(LEGACY_USER_ID, accepted.id), true);
+  f.db.setTranscriptionProvider(LEGACY_USER_ID, "dashscope");
+  assert.equal(f.db.getTranscriptionProvider(crypto.randomUUID(), "openai"), "openai");
+  assert.equal(service.retry(LEGACY_USER_ID, accepted.id), true);
   await service.pump(); assert.equal(f.db.getPendingPrompt(accepted.id)?.voiceSubmission?.state, "completed");
+  assert.deepEqual(attempts, ["openai", "dashscope"]);
+  assert.equal(f.db.getVoiceTranscriptionByClientRecordingId(LEGACY_USER_ID, f.input.recordingId)?.provider, "dashscope");
 });
 
 test("deleting a pending voice while recognition is running prevents resurrection and removes owned audio", async t => {

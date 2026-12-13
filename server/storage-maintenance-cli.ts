@@ -5,7 +5,8 @@ import {fileURLToPath} from 'node:url';
 import {StorageHost} from './storage-host.js';
 import {storageEnvironment} from './storage-environment.js';
 import {StorageAccessMonitor} from './storage-access-monitor.js';
-import {runStorageMaintenance} from './storage-maintenance.js';
+import {activateStorage24h,migrateObservationWindows} from './storage-protection-policy.js';
+import {runStorageMaintenance,maintenanceLock} from './storage-maintenance.js';
 import {readBackupPlan,createStorageBackup,compactLocalRecoveryPoint} from './storage-backup-plan.js';
 import {measureStorage} from './storage-metrics.js';
 import {runStorageProcess} from './storage-process.js';
@@ -16,7 +17,7 @@ let stage='configuration';
 async function main(){
  process.env.PPAGENT_STORAGE_MAINTENANCE='1';
  const action=process.argv[2]??'help';
- if(action==='help'||action==='--help'){process.stdout.write('storage-maintenance-cli inventory | tick | backfill | backup | measure | local-recovery | monitor\nExplicit STORAGE_* instance configuration is required. No live database migrations run from this command.\n');return;}
+ if(action==='help'||action==='--help'){process.stdout.write('storage-maintenance-cli inventory | tick | backfill | backup | measure | local-recovery | monitor | activate-local-24h <instance> <authorization> | migrate-local-24h\nExplicit STORAGE_* instance configuration is required. No live database migrations run from this command.\n');return;}
  stage='host-initialization';
  const host=new StorageHost(storageEnvironment(),{background:true});let monitor:StorageAccessMonitor|undefined;
  try{
@@ -31,7 +32,14 @@ async function main(){
    return;
   }
   let result:unknown;
-  if(action==='inventory')result={inventory:host.inventory(true)};
+  if(action==='activate-local-24h'){
+   if(process.argv[3]!==host.policy.instanceId||!process.argv[4])throw new Error('storage_policy_explicit_activation_required');
+   const release=maintenanceLock(host.roots.lifecycleRoot!);
+   try{activateStorage24h(host.catalog,host.policy.instanceId,process.argv[4]);result=migrateObservationWindows(host.catalog,1024);}finally{release();}
+  }else if(action==='migrate-local-24h'){
+   const release=maintenanceLock(host.roots.lifecycleRoot!);try{result=migrateObservationWindows(host.catalog,1024);}finally{release();}
+  }
+  else if(action==='inventory')result={inventory:host.inventory(true)};
   else if(action==='tick'||action==='backfill'){
    const maxItems=Number(process.env.STORAGE_BACKGROUND_MAX_ITEMS??1),budgetMs=Number(process.env.STORAGE_BACKGROUND_BUDGET_MS??120_000);
    if(!Number.isSafeInteger(maxItems)||maxItems<1||maxItems>32||!Number.isSafeInteger(budgetMs)||budgetMs<1000||budgetMs>600_000)throw new Error('storage_background_batch_invalid');

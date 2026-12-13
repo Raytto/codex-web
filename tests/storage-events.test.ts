@@ -10,7 +10,7 @@ import {StorageCatalog} from '../server/storage-catalog.js';
 import {StorageChunkStore} from '../server/storage-chunks.js';
 import {StorageFileLifecycle} from '../server/storage-file-lifecycle.js';
 import {storagePolicy,STORAGE_DAY} from '../server/storage-lifecycle-policy.js';
-import {prepareEventBatch,archiveEventBatch,reconcileEventReferences} from '../server/storage-events.js';
+import {eventArchiveCandidates,prepareEventBatch,archiveEventBatch,reconcileEventReferences} from '../server/storage-events.js';
 import {readEventHistory} from '../server/storage-event-reader.js';
 import {DatabaseSync} from 'node:sqlite';
 
@@ -106,5 +106,65 @@ test('hidden recovery staging is neither exposed to the owner nor eligible for d
   assert.equal(db.getConversationForUser(c.id,c.user_id),undefined);
   assert.ok(!db.listConversationCleanupCandidates().some(row=>row.id===c.id));
   assert.throws(()=>prepareEventBatch(new StorageCatalog(db.sqlite),j.id,path.join(root,'events')),/not_terminal/);
+ }finally{db.close();fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('pending event batches survive missing source rows and old failures get one retry without starving fresh work',()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'event-retry-')),db=new AppDatabase(root,undefined,false);
+ try{
+  const catalog=new StorageCatalog(db.sqlite),jobs:string[]=[],batches:ReturnType<typeof prepareEventBatch>[]=[];
+  for(let n=0;n<4;n++){
+   const cid=crypto.randomUUID(),jid=crypto.randomUUID();db.createConversation(cid,'retry');db.createJob(jid,cid);
+   db.appendEvent(jid,'progress',{fixture:n});db.sqlite.prepare("UPDATE jobs SET status='completed' WHERE id=?").run(jid);
+   db.sqlite.prepare('UPDATE job_events SET created_at=? WHERE job_id=?').run(new Date(Date.now()-40*STORAGE_DAY).toISOString(),jid);
+   jobs.push(jid);batches.push(prepareEventBatch(catalog,jid,path.join(root,'events')));
+  }
+  catalog.issue('events',jobs[0],LEGACY_USER_ID,'storage_cloud_api_network');
+  db.sqlite.prepare('UPDATE storage_issues SET last_seen_at=?').run(Date.now()-2*STORAGE_DAY);
+  // An interrupted prior deletion must not make an unfinished batch invisible.
+  db.sqlite.prepare('DELETE FROM job_events WHERE job_id=?').run(jobs[0]);
+  db.sqlite.prepare("UPDATE conversations SET deleted_at=? WHERE id=(SELECT conversation_id FROM jobs WHERE id=?)").run(new Date().toISOString(),jobs[2]);
+  db.sqlite.prepare("UPDATE jobs SET status='running' WHERE id=?").run(jobs[3]);
+  assert.deepEqual(eventArchiveCandidates(catalog,1).map(j=>j.id),[jobs[0]]);
+  // Record the attempt before any cloud work; even an interrupted attempt loses priority.
+  db.sqlite.prepare("INSERT INTO storage_scan_state VALUES(?,'{}',?)").run(`events-attempt:${jobs[0]}`,Date.now());
+  assert.deepEqual(eventArchiveCandidates(catalog,10).map(j=>j.id),[jobs[1],jobs[0]]);
+  assert.throws(()=>prepareEventBatch(catalog,jobs[2],path.join(root,'events')),/not_terminal/);
+  assert.throws(()=>prepareEventBatch(catalog,jobs[3],path.join(root,'events')),/not_terminal/);
+  assert.equal(batches.filter(Boolean).length,4);
+ }finally{db.close();fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('released verified event material is reconciled only with current cloud proof, guards, ownership and unchanged rows',async()=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'event-verified-retry-')),db=new AppDatabase(path.join(root,'data'),undefined,false);
+ try{
+  let now=Date.now(),guardBlocked=false,io=0;const cid=crypto.randomUUID(),jid=crypto.randomUUID(),key=path.join(root,'key'),recipient=path.join(root,'recipient'),events=path.join(root,'events');
+  execFileSync('age-keygen',['-o',key],{stdio:'ignore'});fs.writeFileSync(recipient,execFileSync('age-keygen',['-y',key]));
+  db.createConversation(cid,'retry');db.createJob(jid,cid);db.appendEvent(jid,'progress',{fixture:true});
+  db.sqlite.prepare("UPDATE jobs SET status='completed' WHERE id=?").run(jid);
+  db.sqlite.prepare('UPDATE job_events SET created_at=? WHERE job_id=?').run(new Date(now-40*STORAGE_DAY).toISOString(),jid);
+  const catalog=new StorageCatalog(db.sqlite,()=>now),cloud=new Map<string,Buffer>(),policy={...storagePolicy({STORAGE_LIFECYCLE_ENABLED:'1',STORAGE_INSTANCE_ID:'test',STORAGE_REMOTE_ROOT:'/test',STORAGE_DRIVE_ID:'drive',STORAGE_AGE_RECIPIENT:recipient,STORAGE_AGE_IDENTITY:key}),chunkBytes:65536,scratchBytes:4*1024**2};
+  const chunks=new StorageChunkStore(catalog,policy,path.join(root,'scratch'),{put:async(file,remote)=>{io++;cloud.set(remote,fs.readFileSync(file));},get:async(remote,file)=>{io++;fs.writeFileSync(file,cloud.get(remote)!);}});
+  const lifecycle=new StorageFileLifecycle(catalog,chunks,path.join(root,'isolated'),()=>events,()=>{if(guardBlocked)throw new Error('storage_active_object_lease');});
+  const batch=prepareEventBatch(catalog,jid,events)!,replica=await lifecycle.archive(LEGACY_USER_ID,batch.item_id);
+  now+=4*STORAGE_DAY;lifecycle.purge(replica);const completedIO=io;
+  const count=()=>Number(db.sqlite.prepare('SELECT count(*) n FROM job_events WHERE job_id=?').get(jid)!.n);
+  await assert.rejects(archiveEventBatch(lifecycle,batch,{verifyExisting:async()=>{throw new Error('storage_remote_missing');}}),/remote_missing/);assert.equal(count(),1);
+  const proof=async(user:string,id:string)=>{assert.equal(user,LEGACY_USER_ID);assert.equal(id,replica.version_id);assert.equal(cloud.size,1);};
+  guardBlocked=true;await assert.rejects(archiveEventBatch(lifecycle,batch,{verifyExisting:proof}),/active_object_lease/);guardBlocked=false;
+  await assert.rejects(archiveEventBatch(lifecycle,batch,{verifyExisting:proof,beforePrune:()=>{throw new Error('foreground');}}),/foreground/);assert.equal(count(),1);
+  db.sqlite.prepare('UPDATE storage_items SET usage_not_before=? WHERE id=?').run(now+STORAGE_DAY,batch.item_id);
+  await assert.rejects(archiveEventBatch(lifecycle,batch,{verifyExisting:proof}),/not_due/);
+  db.sqlite.prepare('UPDATE storage_items SET usage_not_before=0 WHERE id=?').run(batch.item_id);
+  await assert.rejects(archiveEventBatch(lifecycle,batch,{verifyExisting:async()=>{db.sqlite.prepare("UPDATE jobs SET status='running' WHERE id=?").run(jid);}}),/became_active/);
+  db.sqlite.prepare("UPDATE jobs SET status='completed' WHERE id=?").run(jid);
+  await assert.rejects(archiveEventBatch(lifecycle,{...batch,user_id:'wrong-owner'},{verifyExisting:proof}));assert.equal(count(),1);
+  const event=db.sqlite.prepare('SELECT payload FROM job_events WHERE job_id=?').get(jid)!;
+  db.sqlite.prepare("UPDATE job_events SET payload='changed' WHERE job_id=?").run(jid);
+  await assert.rejects(archiveEventBatch(lifecycle,batch,{verifyExisting:proof}),/rows_changed/);
+  db.sqlite.prepare('UPDATE job_events SET payload=? WHERE job_id=?').run(event.payload,jid);
+  assert.equal(await archiveEventBatch(lifecycle,batch,{verifyExisting:proof}),1);assert.equal(count(),0);assert.equal(io,completedIO);
+  assert.equal(db.sqlite.prepare('SELECT released_bytes FROM storage_replicas WHERE id=?').get(replica.id)!.released_bytes,replica.allocated_bytes);
+  assert.equal(db.sqlite.prepare("SELECT bytes FROM storage_audit WHERE action='event_rows_pruned'").get()!.bytes,0);
  }finally{db.close();fs.rmSync(root,{recursive:true,force:true});}
 });

@@ -1,3 +1,4 @@
+import {assertFinalProof} from './storage-final-proof.js';
 import { LEGACY_CHUNK_BYTES } from './storage-chunk-layout.js';
 import {nativeOwnership} from './storage-native-ownership.js';
 import crypto from 'node:crypto';
@@ -153,20 +154,37 @@ export class StorageNativeLifecycle {
     const m:FileManifest={format:'pp-storage-file-v1',userId:unit.user_id,itemId:item.id,versionId:v.id,name,locator,
       sha256:data.sha256,bytes:data.bytes,mode:stat.mode&0o777,uid:stat.uid,gid:stat.gid,chunks:data.chunks.map(c=>c.id)};
     this.catalog.verifyVersion(unit.user_id,v.id,m,data.chunks);this.catalog.reference(unit.user_id,v.id,'native-unit',unit.id);
-    if(prior?.restored_at && prior.sha256===v.sha256 && prior.logical_bytes===v.logical_bytes)
+    if(prior?.restored_at && (this.catalog.local24h || prior.sha256===v.sha256 && prior.logical_bytes===v.logical_bytes))
       this.catalog.db.prepare('UPDATE storage_versions SET restored_at=? WHERE id=?').run(prior.restored_at,v.id);
     return {itemId:item.id,versionId:v.id};
   }
-  async archive(conversationId:string,engineVersion:string,threadId?:string,orphan?:{userId:string;executor:string},inventoryOverride?:LineageInventory,options:{cachePressure?:boolean}={}):Promise<string|null>{
+  async archive(conversationId:string,engineVersion:string,threadId?:string,orphan?:{userId:string;executor:string},inventoryOverride?:LineageInventory,options:{cachePressure?:boolean;prepareOnly?:boolean}={}):Promise<string|null>{
     const c=orphan?{user_id:orphan.userId,executor_id:orphan.executor,codex_thread_id:threadId,last_active_at:null}:this.catalog.db.prepare(`SELECT c.*,p.executor_id FROM conversations c JOIN projects p ON p.id=c.project_id
       WHERE c.id=? AND c.deleted_at IS NULL`).get(conversationId);
     if(!c || !['local-host','tenant-local'].includes(String(c.executor_id)))return null;
     if(orphan && conversationId!==`orphan:${orphan.userId}:${threadId}`)throw new Error('native_orphan_scope_invalid');
     const requested=threadId??String(c.codex_thread_id??'');if(!requested)return null;
     const userId=String(c.user_id),home=this.home(userId);
-    let unit=this.catalog.db.prepare(`SELECT * FROM storage_native_units WHERE conversation_id=? AND state IN ('preparing','verified','isolating','isolated','evicting','cold')
-      AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.lineage.threads') t WHERE json_extract(t.value,'$.id')=?) ORDER BY created_at DESC LIMIT 1`).get(conversationId,requested) as NativeUnit|undefined;
+    let unit=this.catalog.db.prepare(`SELECT * FROM storage_native_units WHERE conversation_id=? AND (state IN ('preparing','verified','isolating','isolated','evicting','cold') OR (? AND state='restored'))
+      AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.lineage.threads') t WHERE json_extract(t.value,'$.id')=?) ORDER BY created_at DESC LIMIT 1`).get(conversationId,this.catalog.local24h?1:0,requested) as NativeUnit|undefined;
+    if(unit?.state==='restored')unit=undefined;
     if(unit && ['isolated','evicting','cold'].includes(unit.state))return unit.id;
+    if(unit?.state==='verified' && this.catalog.local24h){
+      const prepared=this.manifest(unit),unlock=this.locked(home);
+      try{
+        const present=prepared.rollouts.every(p=>fs.existsSync(safeStorageMember(home,JSON.parse(this.catalog.item(userId,p.itemId).locator_json).path)));
+        let indexChanged=false;
+        if(present)try{mutateThreadIndex(home,prepared.lineage.index,'check');}catch(e){
+          if((e as Error).message!=='codex_index_changed')throw e;indexChanged=true;
+        }
+        const changed=present && (indexChanged || prepared.history && JSON.stringify(nativeHistoryDigests(home,prepared.history))!==JSON.stringify(prepared.digests)
+          || prepared.rollouts.some(p=>{const i=this.catalog.item(userId,p.itemId);return sha256Path(safeStorageMember(home,JSON.parse(i.locator_json).path))!==this.catalog.version(userId,p.versionId).sha256;}));
+        if(changed){
+          this.catalog.db.prepare("UPDATE storage_native_units SET state='stale',blocked_reason='native_preparation_changed' WHERE id=?").run(unit.id);
+          this.catalog.audit(userId,null,null,'native_preparation_superseded',0,{unit:unit.id,originalsRetained:true});unit=undefined;
+        }
+      }finally{unlock();}
+    }
     let m:UnitManifest;
     if(unit)m=this.manifest(unit,false);
     else{
@@ -211,10 +229,13 @@ export class StorageNativeLifecycle {
           known=prior?Number(prior.updated_at):this.catalog.now();
           this.catalog.db.prepare('INSERT OR IGNORE INTO storage_scan_state VALUES(?,?,?)').run(key,JSON.stringify({timeBasis:'migration-t0-unknown-access'}),known);
         }
-        if(known+(options.cachePressure?15*60_000:retention*STORAGE_DAY)>this.catalog.now())return null;
+        const previous=this.catalog.local24h?this.catalog.db.prepare(`SELECT * FROM storage_native_units WHERE user_id=? AND state='restored'
+          AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.lineage.threads') t WHERE json_extract(t.value,'$.id')=?) ORDER BY created_at DESC LIMIT 1`).get(userId,requested) as NativeUnit|undefined:undefined;
+        if(previous)known=Math.max(known,previous.restored_at??0);
+        if(!(options.prepareOnly&&previous) && known+(previous?STORAGE_DAY:options.cachePressure?15*60_000:retention*STORAGE_DAY)>this.catalog.now())return null;
         const id=crypto.randomUUID(),history=nativeHistoryDefinition(home,{userId,threadIds:result.lineage.threads.map(t=>t.id),engineVersion});
         const digests=history?nativeHistoryDigests(home,history):{};
-        if(options.cachePressure){
+        if(options.cachePressure && !this.catalog.local24h){
           const previous=this.catalog.db.prepare(`SELECT * FROM storage_native_units WHERE user_id=? AND state='restored'
             AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.lineage.threads') t WHERE json_extract(t.value,'$.id')=?) ORDER BY created_at DESC LIMIT 1`).get(userId,requested) as NativeUnit|undefined;
           if(!previous)throw new Error('storage_native_cache_provenance_missing');
@@ -226,11 +247,26 @@ export class StorageNativeLifecycle {
               || sha256Path(safeStorageMember(home,JSON.parse(item.locator_json).path))!==version.sha256)throw new Error('storage_native_cache_changed');
           }
         }
+        const old=previous?this.manifest(previous):null;
+        const unchanged=old && JSON.stringify(old.digests)===JSON.stringify(digests)
+          && JSON.stringify(old.lineage.index.tables)===JSON.stringify(result.lineage.index.tables)
+          && JSON.stringify(old.lineage.threads)===JSON.stringify(result.lineage.threads)
+          && old.rollouts.every(member=>{const item=this.catalog.item(userId,member.itemId),v=this.catalog.version(userId,member.versionId);
+            return item.current_version===v.id && fs.existsSync(safeStorageMember(home,JSON.parse(item.locator_json).path))
+              && sha256Path(safeStorageMember(home,JSON.parse(item.locator_json).path))===v.sha256;});
+        if(unchanged && previous){
+          if(options.prepareOnly)return previous.id;
+          unit=previous;m=old;
+          this.catalog.db.prepare("UPDATE storage_native_units SET state='verified',last_used_at=?,blocked_reason=NULL WHERE id=?").run(known,unit.id);
+          unit={...unit,state:'verified',last_used_at:known};
+          this.catalog.audit(userId,null,null,'native_rewarm_version_reused',0,{unit:unit.id,lastUsedAt:known});
+        }else{
         m={format:'pp-native-unit-v1',userId,conversationId,unitId:id,lineage:result.lineage,history,
           digests,parts:[],rollouts:[],complete:false,...(options.cachePressure?{cachePressure:true}:{})};
         this.catalog.db.prepare(`INSERT INTO storage_native_units(id,user_id,conversation_id,created_at,last_used_at,retention_days,state)
           VALUES(?,?,?,?,?,?,'preparing')`).run(id,userId,conversationId,this.catalog.now(),known,retention);
         unit=this.catalog.db.prepare('SELECT * FROM storage_native_units WHERE id=?').get(id) as NativeUnit;this.save(unit,m);
+        }
       }finally{release();}
     }
     try{
@@ -278,13 +314,18 @@ export class StorageNativeLifecycle {
           this.catalog.db.prepare("UPDATE storage_native_units SET state='verified',verified_at=? WHERE id=?").run(this.catalog.now(),unit.id);
         }finally{release();}
       }
+      if(options.prepareOnly)return unit.id;
+      if(this.catalog.local24h){
+        const lastUsed=Math.max(unit.last_used_at,...m.rollouts.map(p=>this.catalog.item(userId,p.itemId).last_used_at));
+        if(lastUsed!==unit.last_used_at){this.catalog.db.prepare('UPDATE storage_native_units SET last_used_at=? WHERE id=?').run(lastUsed,unit.id);unit={...unit,last_used_at:lastUsed};}
+      }
       // All bytes and the history/index unit are verified before the first
       // rollout is moved. Reused chunks make this phase local and bounded.
       const release=this.locked(home);
       try{
         this.catalog.db.prepare("UPDATE storage_native_units SET state='isolating' WHERE id=?").run(unit.id);
         for(const member of m.rollouts){const item=this.catalog.item(userId,member.itemId);
-          if(fs.existsSync(safeStorageMember(home,JSON.parse(item.locator_json).path)))await this.files.archive(userId,member.itemId,{cachePressure:m.cachePressure});}
+          if(fs.existsSync(safeStorageMember(home,JSON.parse(item.locator_json).path)))await this.files.archive(userId,member.itemId,{cachePressure:m.cachePressure,expectedVersion:member.versionId});}
         this.catalog.db.prepare("UPDATE storage_native_units SET state='isolated',isolated_at=COALESCE(isolated_at,?),blocked_reason=NULL WHERE id=?").run(this.catalog.now(),unit.id);
       }finally{release();}
       this.catalog.audit(userId,null,null,'native_unit_isolated',0,{unit:unit.id,threads:m.lineage.threads.length});return unit.id;
@@ -294,19 +335,23 @@ export class StorageNativeLifecycle {
       throw e;
     }
   }
-  purgeHistory(unit:NativeUnit):void{
-    if(!['isolated','evicting'].includes(unit.state) || !unit.isolated_at || unit.isolated_at+this.chunks.policy.graceMs>this.catalog.now())return;
+  purgeHistory(unit:NativeUnit,releaseReplicas?:()=>number):number{
+    if(!(this.catalog.local24h?['isolated','evicting','cold']:['isolated','evicting']).includes(unit.state) || !unit.isolated_at || (this.catalog.local24h?Math.max(unit.verified_at??0,unit.last_used_at,unit.restored_at??0)+STORAGE_DAY:unit.isolated_at+this.chunks.policy.graceMs)>this.catalog.now())return 0;
     const m=this.manifest(unit),home=this.home(unit.user_id),release=this.locked(home);
     try{
       for(const member of m.rollouts){const item=this.catalog.item(unit.user_id,member.itemId);
         this.guardItem(item,safeStorageMember(home,JSON.parse(item.locator_json).path));
-        if(item.last_used_at>unit.last_used_at)throw new Error('native_unit_used_since_isolation');}
+        if(unit.state!=='cold' && item.last_used_at>unit.last_used_at)throw new Error('native_unit_used_since_isolation');}
+      for(const member of [...m.rollouts,...m.parts])assertFinalProof(this.catalog,unit.user_id,member.versionId);
       this.catalog.db.prepare("UPDATE storage_native_units SET state='evicting' WHERE id=?").run(unit.id);
-      mutateThreadIndex(home,m.lineage.index,'check');
-      if(m.history)removeNativeHistoryParts(home,m.history,m.digests);
-      mutateThreadIndex(home,m.lineage.index,'remove');
+      if(unit.state!=='cold'){
+        mutateThreadIndex(home,m.lineage.index,'check');
+        if(m.history)removeNativeHistoryParts(home,m.history,m.digests);
+        mutateThreadIndex(home,m.lineage.index,'remove');
+      }
+      const bytes=releaseReplicas?.()??0;
       this.catalog.db.prepare("UPDATE storage_native_units SET state='cold',removed_at=?,blocked_reason=NULL WHERE id=?").run(this.catalog.now(),unit.id);
-      this.catalog.audit(unit.user_id,null,null,'native_rows_removed',0,{unit:unit.id});
+      this.catalog.audit(unit.user_id,null,null,'native_rows_removed',0,{unit:unit.id});return bytes;
     }catch(e){this.catalog.db.prepare('UPDATE storage_native_units SET blocked_reason=? WHERE id=?').run(e instanceof Error?e.message:'native_purge_failed',unit.id);throw e;}
     finally{release();}
   }

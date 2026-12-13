@@ -79,24 +79,19 @@ export function legacyIsolationDue(db:DatabaseSync,now=Date.now(),graceDays=3):L
      WHERE scope='legacy-purge' AND source_key=kind||':'||subject_id||':'||generation AND resolved_at IS NULL),0),isolated_at`).all(now-STORAGE_DAY,now-graceDays*STORAGE_DAY) as LegacyGeneration[];
 }
 
-/** Existing subject lock is required. Caller reconciles live activity and
- * validates the exact remote immutable object before passing remoteVerified. */
-export function purgeLegacyGeneration(db:DatabaseSync,row:LegacyGeneration,options:{isolationRoot:string;remoteVerified:boolean;
-  now?:number;graceDays?:number;guard?:(paths:string[])=>void}):{releasedBytes:number;alreadyMissing:boolean} {
-  const now=options.now??Date.now(),grace=options.graceDays??3;
-  try{
-    const current=db.prepare('SELECT * FROM storage_legacy_generations WHERE kind=? AND subject_id=? AND generation=?').get(row.kind,row.subject_id,row.generation) as LegacyGeneration;
-    for(const key of ['user_id','manifest_sha256','remote_drive','remote_path','archive_sha256','archive_bytes','isolated_path','isolated_at'] as const)
-      if(current[key]!==row[key])throw new Error('legacy_generation_changed_before_purge');
-    if(current.released_at)return {releasedBytes:0,alreadyMissing:true};
-    if(!options.remoteVerified || !current.verified_at || !current.isolated_at || grace<3 || current.isolated_at+grace*STORAGE_DAY>now)throw new Error('legacy_purge_not_verified_or_due');
-    if(hash(current.manifest_json)!==current.manifest_sha256)throw new Error('legacy_manifest_hash');
-    const m=JSON.parse(current.manifest_json),root=path.resolve(options.isolationRoot);
+/** Read-only preflight: missing bytes alone never prove a historical release. */
+export function legacyIsolationState(db:DatabaseSync,row:LegacyGeneration,isolationRoot:string,now=Date.now()):{expected:string;missing:boolean;priorAt:number|null}{
+ const current=db.prepare('SELECT * FROM storage_legacy_generations WHERE kind=? AND subject_id=? AND generation=?').get(row.kind,row.subject_id,row.generation) as LegacyGeneration;
+ if(!current)throw new Error('legacy_generation_missing');
+ for(const key of ['user_id','manifest_sha256','remote_drive','remote_path','archive_sha256','archive_bytes','isolated_path','isolated_at'] as const)
+  if(current[key]!==row[key])throw new Error('legacy_generation_changed_before_purge');
+ if(hash(current.manifest_json)!==current.manifest_sha256)throw new Error('legacy_manifest_hash');
+    const m=JSON.parse(current.manifest_json),root=path.resolve(isolationRoot);
     let expected:string;
     if(row.kind==='voice')expected=path.join(root,row.user_id,row.subject_id,String(row.generation),path.basename(m.path));
     else expected=path.join(root,row.subject_id,String(row.generation));
     if(expected!==current.isolated_path || safeStorageMember(root,path.relative(root,expected))!==expected)throw new Error('legacy_isolation_path_mismatch');
-    if(!fs.existsSync(expected)){
+ if(fs.existsSync(expected))return {expected,missing:false,priorAt:null};
       // Absence is not release evidence. Old purgers recorded their exact
       // subject/generation before removing a renamed trash path; require that
       // audit and no surviving trash, or our own durable removal intent.
@@ -106,9 +101,29 @@ export function purgeLegacyGeneration(db:DatabaseSync,row:LegacyGeneration,optio
       const priorAt=time(prior?.created_at),parent=path.dirname(expected),base=path.basename(expected);
       const trash=fs.existsSync(parent)&&fs.readdirSync(parent).some(name=>name.startsWith(`.purged-${base}-`)||name.startsWith(`${base}.purged-`));
       if(trash)throw new Error('legacy_isolation_trash_pending');
-      if(!current.purge_started_at&&(!priorAt||priorAt<current.isolated_at+3*STORAGE_DAY||priorAt>now))throw new Error('legacy_isolation_missing_unexplained');
+      if(!current.purge_started_at&&(!priorAt||priorAt<(current.isolated_at??now)+3*STORAGE_DAY||priorAt>now))throw new Error('legacy_isolation_missing_unexplained');
+ return {expected,missing:true,priorAt};
+}
+
+/** Existing subject lock is required. Caller reconciles live activity and
+ * validates the exact remote immutable object before passing remoteVerified. */
+export function purgeLegacyGeneration(db:DatabaseSync,row:LegacyGeneration,options:{isolationRoot:string;remoteVerified:boolean;
+  now?:number;graceDays?:number;finalReadback?:boolean;reconcileMissingOnly?:boolean;guard?:(paths:string[])=>void}):{releasedBytes:number;alreadyMissing:boolean} {
+  const now=options.now??Date.now(),grace=options.graceDays??3;
+  try{
+    const current=db.prepare('SELECT * FROM storage_legacy_generations WHERE kind=? AND subject_id=? AND generation=?').get(row.kind,row.subject_id,row.generation) as LegacyGeneration;
+    for(const key of ['user_id','manifest_sha256','remote_drive','remote_path','archive_sha256','archive_bytes','isolated_path','isolated_at'] as const)
+      if(current[key]!==row[key])throw new Error('legacy_generation_changed_before_purge');
+    if(current.released_at)return {releasedBytes:0,alreadyMissing:true};
+    if(!options.remoteVerified || !current.verified_at || !current.isolated_at || grace<(options.finalReadback?1:3) || current.isolated_at+grace*STORAGE_DAY>now)throw new Error('legacy_purge_not_verified_or_due');
+    if(hash(current.manifest_json)!==current.manifest_sha256)throw new Error('legacy_manifest_hash');
+    const m=JSON.parse(current.manifest_json);
+    const {expected,missing,priorAt}=legacyIsolationState(db,row,options.isolationRoot,now);
+    if(options.reconcileMissingOnly&&!missing)throw new Error('legacy_isolation_reappeared');
+    if(missing){
       db.exec('SAVEPOINT legacy_release_reconcile');
       try{
+        if(fs.existsSync(expected))throw new Error('legacy_isolation_reappeared');
         db.prepare('UPDATE storage_legacy_generations SET released_at=?,blocked_reason=NULL WHERE kind=? AND subject_id=? AND generation=?').run(now,row.kind,row.subject_id,row.generation);
         db.prepare('INSERT INTO storage_audit(user_id,item_id,version_id,action,at,bytes,details_json) VALUES(?,NULL,NULL,?,?,0,?)')
           .run(row.user_id,'legacy_release_reconciled',now,JSON.stringify({kind:row.kind,id:row.subject_id,generation:row.generation,historicalPurgeAt:priorAt,purgeStartedAt:current.purge_started_at,alreadyMissing:true}));

@@ -354,3 +354,115 @@ test('real queue pump admits external FIFO head with no local runnable job',asyn
  const ext=app.db.workflows.external('pump-external',c.user_id,'external');finish(app.db,j.id);
  await app.pumpQueue();assert.equal(app.db.workflows.get(ext.id)!.state,'active');
 });
+
+for (const early of [true,false]) test(`verification wait yields after exit and resumes in FIFO order (early=${early})`,t=>{
+  const {db,root,job}=fixture(t);
+  const a=job(), b=job();
+  db.updateJob(a.j.id,'running');
+  const plan=db.createWakePlan({id:id(),conversationId:a.c.id,createdByJobId:a.j.id,mode:'event_or_deadline',
+    label:'check after receipt',deadlineAt:new Date(Date.now()+60000).toISOString(),successPrompt:'validate original version',
+    failurePrompt:'diagnose',timeoutPrompt:'check receipt',selection});
+  const original=db.workflows.assertJob(a.j.id);
+  db.workflows.suspendValidation(a.j.id,plan.id,'original test object and acceptance steps',original.revision);
+  const signal=()=>db.recordWakeEvent(plan.id,'receipt','success',null,id());
+  const earlyPrompt=early?signal().pendingPrompt:null;
+  assert.throws(()=>db.updateJob(b.j.id,'running'),/WORKFLOW_LIMIT/);
+  db.finishJob(a.j.id,a.c.id,'completed');db.workflows.settled(a.j.id);
+  db.updateJob(b.j.id,'running');
+  const prompt=earlyPrompt??signal().pendingPrompt!;
+  assert.equal(signal().status,'duplicate');
+  const resumed=db.materializePendingPrompt(prompt.id,id(),id())!;
+  const late=job();
+  assert.throws(()=>db.updateJob(resumed.id,'running'),/WORKFLOW_LIMIT/);
+  finish(db,b.j.id);
+  const reopened=new AppDatabase(root,undefined,false);
+  try {
+    assert.throws(()=>reopened.updateJob(late.j.id,'running'),/WORKFLOW_LIMIT/);
+    reopened.updateJob(resumed.id,'running');
+    assert.equal(reopened.workflows.assertJob(resumed.id).id,original.id);
+    assert.match(reopened.workflows.instructions(resumed.id),/original test object/);
+    finish(reopened,resumed.id);
+    assert.equal(reopened.workflows.get(original.id)?.state,'completed');
+    reopened.updateJob(late.j.id,'running');finish(reopened,late.j.id);
+  } finally { reopened.close(); }
+});
+test('waiting validation never reserves an idle slot and cancellation cannot revive its wake',t=>{
+  const {db,job}=fixture(t);const a=job(),b=job();
+  db.updateJob(a.j.id,'running');
+  const plan=db.createWakePlan({id:id(),conversationId:a.c.id,createdByJobId:a.j.id,mode:'time',
+    label:'verify',deadlineAt:new Date(Date.now()+60000).toISOString(),successPrompt:'verify',failurePrompt:'verify',timeoutPrompt:'verify',selection});
+  const w=db.workflows.assertJob(a.j.id);
+  db.workflows.suspendValidation(a.j.id,plan.id,'test checkpoint',w.revision);
+  db.finishJob(a.j.id,a.c.id,'completed');db.workflows.settled(a.j.id);
+  db.updateJob(b.j.id,'running');finish(db,b.j.id);
+  assert.equal(db.workflows.recoveryStatus(w.id).phase,'waiting_validation');
+  assert.throws(()=>db.workflows.cancelQueued(w.id,a.c.user_id),/已开工/);
+  db.cancelWakePlan(plan.id);
+  assert.notEqual(db.recordWakeEvent(plan.id,'late','deadline',null,id()).status,'triggered');
+  const c=job();db.updateJob(c.j.id,'running');finish(db,c.j.id);
+});
+
+test('a legacy verification reply needs its own settled execution and durable wake to yield',t=>{
+  const {db,job}=fixture(t);const a=job(),b=job();
+  db.updateJob(a.j.id,'running');
+  const w=db.workflows.assertJob(a.j.id),finalId=id();
+  const plan=db.createWakePlan({id:id(),conversationId:a.c.id,createdByJobId:a.j.id,mode:'time',label:'timer',
+    deadlineAt:new Date(Date.now()+60000).toISOString(),successPrompt:'check original artifact',failurePrompt:'check',timeoutPrompt:'check',selection});
+  db.addMessage({id:finalId,conversation_id:a.c.id,role:'assistant',content:'[待验证](#pp-status-pending) 验证条件已登记。',created_at:new Date().toISOString()});
+  db.sqlite.prepare('UPDATE conversations SET latest_reply_message_id=? WHERE id=?').run(finalId,a.c.id);
+  db.finishJob(a.j.id,a.c.id,'completed');
+  assert.equal(db.workflows.legacyValidationCandidates().length,0);
+  db.workflows.settled(a.j.id);
+  const candidate=db.workflows.legacyValidationCandidates()[0]!;
+  assert.equal(candidate.id,w.id);assert.equal(candidate.wake_id,plan.id);
+  db.workflows.adoptValidationWait(w.id,candidate.revision);
+  assert.equal(db.workflows.recoveryStatus(w.id).phase,'waiting_validation');
+  db.updateJob(b.j.id,'running');finish(db,b.j.id);
+  const prompt=db.recordWakeEvent(plan.id,'due','deadline',null,id()).pendingPrompt!;
+  const resumed=db.materializePendingPrompt(prompt.id,id(),id())!;
+  db.updateJob(resumed.id,'running');finish(db,resumed.id);
+  assert.equal(db.workflows.get(w.id)?.state,'completed');
+});
+
+test('automation wake releases the single slot and only its original verification resumes through the queue pump',async t=>{
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'workflow-validation-pump-'));
+ const secret='workflow-validation-acceptance-with-32-characters';
+ const app=createApp({projectRoot:process.cwd(),dataRoot:path.join(root,'data'),tenantRoot:path.join(root,'tenants'),
+   sessionSecret:secret,queueAutoStart:false,maxActiveWorkflows:1,minimumFreeDiskBytes:1});
+ t.after(()=>{app.beginShutdown();app.db.close();fs.rmSync(root,{recursive:true,force:true});});
+ const jobs=['verification','second owner'].map(title=>{
+   const c=app.db.createConversation(id(),title),m=id();
+   app.db.addMessage({id:m,conversation_id:c.id,role:'user',content:title,created_at:new Date().toISOString()});
+   return app.db.createJob(id(),c.id,m,selection);
+ });
+ const started:string[]=[],exits=new Map<string,()=>void>();
+ app.runner.run=async(jobId,conversationId)=>{
+   started.push(jobId);
+   await new Promise<void>(done=>exits.set(jobId,done));
+   if(jobId!==jobs[0].id) app.db.workflows.requestClose(jobId,app.db.workflows.assertJob(jobId).revision,evidence);
+   app.db.finishJob(jobId,conversationId,'completed');
+ };
+ const waitForStart=async(n:number)=>{
+   for(let i=0;i<100 && started.length<n;i++) await new Promise(r=>setTimeout(r,5));
+   assert.equal(started.length,n);
+ };
+ await app.pumpQueue();
+ const first=jobs[0], owner=app.db.workflows.assertJob(first.id),base='/api/automation/jobs/'+first.id;
+ const auth='Bearer '+createJobAutomationToken(secret,first.id,first.conversation_id,Date.now(),86400000,owner.epoch);
+ const plan=(await request(app.app).post(base+'/wake-plans').set('Authorization',auth).send({mode:'event_or_deadline',delaySeconds:600,
+   successPrompt:'check original release',failurePrompt:'diagnose original release',timeoutPrompt:'read its receipt'}).expect(201)).body;
+ await request(app.app).post(base+'/workflow').set('Authorization',auth).send({action:'suspend',wakePlanId:plan.wakePlan.id,
+   checkpoint:'original release reference',exclusiveWorkFinished:true,revision:app.db.workflows.assertJob(first.id).revision}).expect(200);
+ await app.pumpQueue();assert.deepEqual(started,[first.id]);
+ exits.get(first.id)!();await waitForStart(2);assert.equal(started[1],jobs[1].id);
+ const signal=()=>request(app.app).post(new URL(plan.signal.url).pathname).set('Authorization','Bearer '+plan.signal.token)
+   .send({eventId:'validation-ready',kind:'success'}).expect(200);
+ assert.equal((await signal()).body.status,'triggered');assert.equal((await signal()).body.status,'duplicate');
+ await app.pumpQueue();assert.equal(started.length,2);
+ exits.get(jobs[1].id)!();await waitForStart(3);
+ assert.equal(app.db.workflows.assertJob(started[2]).id,owner.id);
+ assert.match(app.db.workflows.instructions(started[2]),/original release reference/);
+ exits.get(started[2])!();await app.waitForBackgroundTasks();
+ assert.equal(started.length,3);assert.equal(app.db.workflows.get(owner.id)?.state,'completed');
+ assert.equal(app.db.workflows.forEntity('job',jobs[1].id)?.state,'completed');
+});

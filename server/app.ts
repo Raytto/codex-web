@@ -446,8 +446,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     }
     return { conversation, state: "error" };
   }
-  const transcription = new TranscriptionService(config, undefined, undefined, undefined, undefined, () => {
-    const identity = transcriptionIdentity(config);
+  const transcription = new TranscriptionService(config, undefined, undefined, undefined, undefined, (identity) => {
     return db.sqlite.prepare(`SELECT t.usage_seconds AS audioSeconds,
       (julianday(v.updated_at)-julianday(v.created_at))*86400000 AS elapsedMs
       FROM voice_submissions v JOIN voice_transcriptions t ON t.id=v.id
@@ -899,11 +898,24 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     return result;
   }
 
+  let reconcileLegacyValidation = true;
   async function processDueWakePlans(): Promise<void> {
     if (wakeSchedulerBusy || shuttingDown) return;
     wakeSchedulerBusy = true;
     try {
       if (!codexUpdateMaintenanceActive()) {
+        if (reconcileLegacyValidation && config.maxActiveWorkflows>0) {
+          reconcileLegacyValidation=false;
+          for (const item of db.workflows.legacyValidationCandidates()) {
+            const releases=db.sqlite.prepare("SELECT instance,request_id AS requestId,sha FROM workflow_releases WHERE workflow_id=?").all(item.id);
+            if (releases.length) {
+              if (!isHostRootUser(item.user_id)) continue;
+              try { await transferHost.verifyWorkflow(item.user_id,{kind:"validation_wait",releases}); }
+              catch { continue; } // An unknown deployment keeps its existing ownership and wake.
+            }
+            db.workflows.adoptValidationWait(item.id,item.revision);
+          }
+        }
         db.workflows.admitExternal();
         await new WorkflowContinuations(db.sqlite).dispatch();
       }
@@ -1893,6 +1905,16 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       let workflow=db.workflows.assertJob(job.id);
       const action=req.body?.action;
       if(action==="phase" || action==="block")workflow=db.workflows.phase(job.id,String(req.body?.phase||""),action==="block");
+      else if(action==="suspend") {
+        if (req.body?.exclusiveWorkFinished!==true) throw new Error("先确认所有独占写入均已结束");
+        const releases=db.sqlite.prepare("SELECT instance,request_id AS requestId,sha FROM workflow_releases WHERE workflow_id=?").all(workflow.id);
+        if (releases.length) {
+          const user=db.getConversation(job.conversation_id)!.user_id;
+          if (!isHostRootUser(user)) throw new Error("需要宿主核对发布状态");
+          await transferHost.verifyWorkflow(user,{kind:"validation_wait",releases});
+        }
+        workflow=db.workflows.suspendValidation(job.id,String(req.body?.wakePlanId??""),String(req.body?.checkpoint??""),Number(req.body?.revision));
+      }
       else if(action==="track_release") {
         db.workflows.trackRelease(job.id,String(req.body?.instance||""),Number(req.body?.requestId),String(req.body?.sha||""));
         workflow=db.workflows.assertJob(job.id);
@@ -1905,7 +1927,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
           await transferHost.verifyWorkflow(owner,req.body.evidence);
         }
         workflow=db.workflows.requestClose(job.id,Number(req.body?.revision),req.body?.evidence);
-      } else if(action!=="status")throw new Error("action 必须是 status、phase、block 或 complete");
+      } else if(action!=="status")throw new Error("action 必须是 status、phase、block、suspend 或 complete");
       return res.json(workflowReceipt(workflow, action, config.maxActiveWorkflows));
     }catch(error){return res.status(409).json({error:error instanceof Error?error.message:"工作流操作失败"});}
   });
@@ -3275,6 +3297,18 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     return res.json(features);
   });
 
+  api.get("/user-settings/transcription-provider", (_req, res) => {
+    const user = (res.locals.session as SessionRow).user_id;
+    return res.json({ provider: db.getTranscriptionProvider(user, config.transcriptionProvider) });
+  });
+
+  api.put("/user-settings/transcription-provider", (req, res) => {
+    const provider = req.body?.provider;
+    if (provider !== "openai" && provider !== "dashscope") return res.status(400).json({ error: "请选择有效的语音识别服务。" });
+    db.setTranscriptionProvider((res.locals.session as SessionRow).user_id, provider);
+    return res.json({ provider });
+  });
+
   api.put("/user-settings/chat-font-size", (req, res) => {
     const session = res.locals.session as SessionRow;
     const rawValue = req.body?.chatFontSize;
@@ -3290,6 +3324,10 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     if (req.body?.reuseEmpty !== undefined && typeof req.body.reuseEmpty !== "boolean") {
       return res.status(400).json({ error: "新任务复用选项无效。" });
     }
+    const requestId = req.body?.requestId;
+    if (requestId !== undefined && (typeof requestId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId))) {
+      return res.status(400).json({error:"新会话请求标识无效"});
+    }
     const requestedProjectId = typeof req.body?.projectId === "string" ? req.body.projectId : "";
     const project = requestedProjectId
       ? db.getActiveProjectForUser(requestedProjectId, session.user_id)
@@ -3301,7 +3339,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     const reuseSelection = db.getNewConversationAgentSelection(session.user_id)
       ? newConversationAgentSelection(session.user_id, optionsForExecutor(session.user_id, project.executor_id))
       : undefined;
-    if (reuseEmpty) {
+    if (reuseEmpty && !requestId) {
       const reusable = db.reuseEmptyConversationForNewTask(session.user_id, project.id, reuseSelection);
       if (reusable) {
         return res.json({ conversation: reusable, agentSelection: conversationAgentSelection(reusable), reused: true });
@@ -3311,8 +3349,8 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     const agentSelection = reuseSelection ?? userAgentSelection(session.user_id, optionsForExecutor(session.user_id, project.executor_id));
     const workspace = ensureTenantWorkspace(config.tenantRoot, session.user_id, id);
     try {
-      const result = reuseEmpty
-        ? db.createOrReuseEmptyConversation(id, agentSelection, session.user_id, project.id, reuseSelection)
+      const result = reuseEmpty || requestId
+        ? db.createOrReuseEmptyConversation(id, agentSelection, session.user_id, project.id, reuseSelection, requestId, reuseEmpty)
         : { conversation: db.createConversation(id, "新任务", agentSelection, session.user_id, project.id), reused: false };
       if (result.reused) fs.rmSync(workspace, { recursive: true, force: true });
       return res.status(result.reused ? 200 : 201).json({
@@ -4044,6 +4082,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       const runTranscription = async (): Promise<{ text: string; transcriptionId: string }> => {
         try {
           let usageSeconds: number | undefined;
+          const provider = db.getTranscriptionProvider(session.user_id, config.transcriptionProvider);
           const text = await transcription.transcribe(file.filename, {
             purpose: req.body?.purpose === "search" ? "search" : "composer",
             draftText: typeof req.body?.draftText === "string" ? req.body.draftText : "",
@@ -4054,7 +4093,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
             keywordSelection: lexiconSelection.diagnostics,
             excludedTerms: db.suppressedVoiceLexiconTerms(session.user_id, lexiconProjectId),
             personalizedTerms: ["Codex Web", ...selectedLexicon.lines],
-          }, { onUsage: seconds => { usageSeconds = seconds; } });
+          }, { provider, onUsage: seconds => { usageSeconds = seconds; } });
           const transcriptionId = newId();
           persistedAudio = persistVoiceRecording({
             dataRoot: config.dataRoot,
@@ -4066,7 +4105,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
           db.createVoiceTranscription({
             id: transcriptionId, userId: session.user_id, clientRecordingId: clientRecordingId || null,
             conversationId: conversation?.id ?? null, projectId: conversation?.project_id ?? null, rawText: text,
-            ...transcriptionIdentity(config), usageSeconds, selectedTermIds: selectedLexicon.ids, audio: persistedAudio,
+            ...transcriptionIdentity(config, provider), usageSeconds, selectedTermIds: selectedLexicon.ids, audio: persistedAudio,
           });
           if (clientRecordingId) db.updateVoiceTranscriptionReceipt({ userId: session.user_id, clientRecordingId, state: "succeeded", transcriptionId });
           return { text, transcriptionId };

@@ -8,7 +8,7 @@ export function storageRetentionDays(kind: StorageKind, recoveryDependency = fal
 }
 export type StoragePolicy = {
   enabled: boolean; instanceId: string; remoteRoot: string; driveId: string; recipient: string; identity: string;
-  graceMs: number; chunkBytes: number; scratchBytes: number; hotBytes: number; softBytes: number; highBytes: number;
+  finalReadback?: boolean; graceMs: number; chunkBytes: number; scratchBytes: number; hotBytes: number; softBytes: number; highBytes: number;
 };
 /** No instance A path, drive or key is an implicit default for another install. */
 export function storagePolicy(env: NodeJS.ProcessEnv = process.env): StoragePolicy {

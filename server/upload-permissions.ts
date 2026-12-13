@@ -42,3 +42,27 @@ export function grantCompletedUploadAccess(file: fs.promises.FileHandle, userId:
   });
   if (result.error || result.status !== 0) throw new Error("Completed upload permission setup failed");
 }
+
+/** Restore the conversation writer's named ACL after a restrictive directory
+ * mode masked inherited rights. Codex itself protects its metadata mounts.
+ * Do not recurse into inputs or config, or grant the Unix group access.
+ */
+export async function prepareTenantSandbox(tenantRoot: string, userId: string, conversationId: string): Promise<void> {
+  const identity = tenantIdentityForUser(userId);
+  if (!identity || process.platform !== "linux") return;
+  const conversation = await openUploadDirectory(tenantRoot, [userId, "conversations", conversationId]);
+  try {
+    const output = await fs.promises.open(`/proc/self/fd/${conversation.fd}/outputs`, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try {
+      for (const directory of [conversation, output]) {
+        const stat = await directory.stat();
+        if (stat.uid !== process.getuid?.()) continue; // Existing tenant-owned directories already grant owner access.
+        const acl = `u::rwx,u:${identity.uid}:rwx,g::---,m::rwx,o::---`;
+        const result = spawnSync("setfacl", ["--set", acl, "/proc/self/fd/3"], {
+          stdio: ["ignore", "ignore", "pipe", directory.fd], timeout: 10_000,
+        });
+        if (result.error || result.status !== 0) throw new Error("无法准备当前租户的会话工作目录");
+      }
+    } finally { await output.close(); }
+  } finally { await conversation.close(); }
+}

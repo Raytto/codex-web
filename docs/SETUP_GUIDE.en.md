@@ -104,3 +104,5 @@ The minimum installation commands remain unchanged. Before an existing-site
 upgrade, follow [the November 28 checklist](UPGRADE_20261128.md) for additive
 continuation/callback/reply migrations, bounded transcription, recovery files and
 rollback. Optional integrations retain empty credentials and explicit setup.
+
+2026-12-13: Base installation commands and environment templates are unchanged. Transcription selection is per account; the optional 24-hour storage policy requires separate operator activation. See [upgrade and verification](UPGRADE_20261213.md).

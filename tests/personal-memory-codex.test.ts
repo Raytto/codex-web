@@ -16,6 +16,8 @@ const envelope = (output: string) => JSON.stringify({ provider: "codex-cli", mod
 
 test("memory CLI pins model/effort and the shared no-tools profile", () => {
   const args = personalMemoryArguments("schema", "output");
+  assert.ok(args.includes("features.view_image=false"));
+  assert.ok(!args.includes("tools.view_image=false"));
   assert.equal(args[args.indexOf("--model") + 1], "test-memory-model");
   assert.ok(args.includes('model_reasoning_effort="medium"'));
   for (const value of ["--ignore-user-config", "--ignore-rules", "--ephemeral", "read-only", 'approval_policy="never"', 'history.persistence="none"', "features.shell_tool=false", "features.unified_exec=false", "agents.enabled=false", "features.apps=false", "features.multi_agent=false", "features.memories=false", "project_doc_max_bytes=0"]) assert.ok(args.includes(value));

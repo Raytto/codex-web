@@ -2274,6 +2274,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 .display-settings-dialog .font-size-stepper output { color:var(--ink); font-size:13px; font-weight:700; }
 .display-settings-theme-options { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:7px; }
 .display-settings-theme-options button { min-width:0; min-height:66px; display:grid; place-items:center; align-content:center; gap:5px; padding:7px 4px; border:1px solid var(--line); border-radius:10px; color:var(--muted); background:var(--paper); cursor:pointer; font-size:11px; transition:border-color .16s ease,color .16s ease,background .16s ease,transform .14s ease; }
+.transcription-backdrop { width:100%; height:100%; max-width:none; max-height:none; margin:0; border:0; box-sizing:border-box; }
+.transcription-backdrop::backdrop { background:transparent; }
+.transcription-dialog h2 { font-size:var(--dialog-font-title); }
+.transcription-dialog > header > button { min-width:var(--dialog-control-height); flex-basis:var(--dialog-control-height); }
+.transcription-options { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.transcription-options button { display:flex; justify-content:center; align-items:center; gap:6px; font-size:var(--dialog-font-control); }
 .display-settings-theme-options button:hover { border-color:var(--indigo-bright); color:var(--indigo); background:var(--indigo-pale); }
 .display-settings-theme-options button[aria-pressed="true"] { border-color:var(--amber); color:#5b4216; background:var(--amber-pale); box-shadow:0 5px 12px rgba(240,170,60,.16); }
 :root[data-theme="dark"] .display-settings-dialog { border-color:#3d404a; background:#24262b; }

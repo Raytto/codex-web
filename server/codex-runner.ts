@@ -1,3 +1,5 @@
+import { prepareTenantSandbox } from "./upload-permissions.js";
+import { finalChoiceInstructions, readFinalChoiceBinding } from "./final-choice-binding.js";
 import { streamTrialForTurn, type StreamTrial } from "./job-event-stream.js";
 import { GeminiUsageMirror } from "./gemini-usage-mirror.js";
 import { garbageCollectConversationRecords } from "./conversation-cold-storage.js";
@@ -688,6 +690,7 @@ export class CodexRunner {
       attemptState.nextAttemptAt = null;
       delete attemptState.resourceWait;
       this.db.saveJobAttemptState(jobId, attemptState);
+      if (!hostRoot && !remoteWorkerId) await prepareTenantSandbox(this.config.tenantRoot, conversation.user_id, conversationId);
       runtimeRoot = prepareJobRuntime(workspace, jobId);
       const pythonRuntime = resolvePythonRuntime(this.config);
       const taskPolicy = assessTaskPolicy(prompt, uploads);
@@ -714,10 +717,11 @@ export class CodexRunner {
 
       const attachments = this.attachmentContext(uploads, workspace, agentWorkspace, hostRoot);
       const imageInputDecision = engine !== "codex" ? { ...decideImageInput(attachments), preload: false } : decideImageInput(attachments);
+      const choiceInstructions = engine === "codex" ? finalChoiceInstructions(jobId) : "";
       const baseEffectivePrompt = buildAgentTurnPrompt({
         managedWebDelivery: Boolean(remoteWorkerId),
         storageLifecycleEnabled: Boolean(this.config.storageLifecycleEnabled && !remoteWorkerId),
-        userPrompt: recoveredPrompt + paraJobPrompt(this.db.sqlite, jobId),
+        userPrompt: recoveredPrompt + paraJobPrompt(this.db.sqlite, jobId) + choiceInstructions,
         attachments,
         personalContext,
         runtimeWarning: !hostRoot && !pythonRuntime.ready
@@ -734,7 +738,7 @@ export class CodexRunner {
       const continuationEffectivePrompt = buildAgentTurnPrompt({
         managedWebDelivery: Boolean(remoteWorkerId),
         storageLifecycleEnabled: Boolean(this.config.storageLifecycleEnabled && !remoteWorkerId),
-        userPrompt: withTaskRecoveryPrompt(capacityRetryPrompt(prompt, true, attemptState.retryKind), recoveryCheckpoint, true) + this.db.workflows.instructions(jobId),
+        userPrompt: withTaskRecoveryPrompt(capacityRetryPrompt(prompt, true, attemptState.retryKind), recoveryCheckpoint, true) + this.db.workflows.instructions(jobId) + choiceInstructions,
         attachments: [],
         personalContext,
         runtimeWarning: !hostRoot && !pythonRuntime.ready
@@ -895,7 +899,7 @@ export class CodexRunner {
         const continuationAttempt = capacityContinuationRequired;
         const attemptUserPrompt = withTaskRecoveryPrompt(capacityRetryPrompt(prompt, continuationAttempt, attemptState?.retryKind), recoveryCheckpoint, continuationAttempt);
         const attemptEffectivePrompt = continuationAttempt ? continuationEffectivePrompt : effectivePrompt;
-        const attemptRemotePrompt = appendPersonalContextToUserPrompt((continuationAttempt ? "" : handoff) + attemptUserPrompt + (continuationAttempt ? "" : paraJobPrompt(this.db.sqlite, jobId)) + this.db.workflows.instructions(jobId), personalContext);
+        const attemptRemotePrompt = appendPersonalContextToUserPrompt((continuationAttempt ? "" : handoff) + attemptUserPrompt + (continuationAttempt ? "" : paraJobPrompt(this.db.sqlite, jobId)) + this.db.workflows.instructions(jobId), personalContext) + choiceInstructions;
         const attemptUploads = continuationAttempt ? [] : uploads;
         request.effectivePrompt = attemptEffectivePrompt;
         request.imagePaths = continuationAttempt ? [] : selectedImagePaths
@@ -966,6 +970,7 @@ export class CodexRunner {
         (conversation.title_source === "ai" ? extractLeakedAutoTitleAnswer(rawFinalResponse, true) : null)
           ?? rawFinalResponse,
       );
+      const finalChoice = engine === "codex" ? readFinalChoiceBinding(this.db, jobId, conversationId, finalResponse) : { content: finalResponse };
       const remoteArtifactCandidates = remoteArtifacts.map((artifact) => ({
         artifact,
         deliveryName: remoteArtifactDeliveryName(artifact.name),
@@ -978,7 +983,7 @@ export class CodexRunner {
       const omissionNotice = omissionItems.length > 0
         ? `\n\n> Remote Worker 结果文件提示：${omissionItems.join("；")}`
         : "";
-      const safeFinalResponse = sanitizeAgentMarkdown(`${finalResponse}${omissionNotice}`, this.db.listFiles(conversationId));
+      const safeFinalResponse = sanitizeAgentMarkdown(`${finalChoice.content}${omissionNotice}`, this.db.listFiles(conversationId));
       const message = {
         id: messageId,
         conversation_id: conversationId,
@@ -1047,10 +1052,10 @@ export class CodexRunner {
           }
         }
       }
-      const stagedPayload: JobFinalizationPayload = { message, files: fileSources.map(({ row }) => row),
+      const stagedPayload: JobFinalizationPayload = { message, finalChoice: finalChoice.binding, files: fileSources.map(({ row }) => row),
         ...(personalContextSnapshot ? { personalContextRevision: personalContextSnapshot.revision, personalContextFingerprint: personalContextSnapshot.fingerprint } : {}) };
       await retrySqliteWrite(this.db.sqlite, () => this.db.stageJobFinalization(jobId, stagedPayload));
-      const readyPayload = { ...await prepareJobFinalization(this.config.dataRoot, jobId, message, fileSources),
+      const readyPayload = { ...await prepareJobFinalization(this.config.dataRoot, jobId, message, fileSources), finalChoice: finalChoice.binding,
         ...(personalContextSnapshot ? { personalContextRevision: personalContextSnapshot.revision, personalContextFingerprint: personalContextSnapshot.fingerprint } : {}) };
       await retrySqliteWrite(this.db.sqlite, () => this.db.markJobFilesReady(jobId, readyPayload));
       await retrySqliteWrite(this.db.sqlite, () => this.db.finalizeJob(jobId, conversationId, readyPayload));

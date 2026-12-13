@@ -213,8 +213,6 @@ Complete tasks retain ownership across Jobs, durable waits and repairs. `MAX_ACT
 
 Brand, icon, theme and base path now use shared runtime configuration instead of scattered frontend strings. The browser receives only a public allowlist. Recreate the app after changing runtime settings; no asset rebuild is needed for branding. See [configuration ownership and precedence](docs/INSTANCE_CONFIGURATION.md).
 
-## Current update
+## Conversations, voice and storage
 
-Send a recording into the durable queue while recognition continues, keep the next draft available, and preview files without losing call ownership. Durable progress receipts survive contention; external queues notify the original owner. Optional reply badges color unread results, and configured Claude nodes expose their own account usage. The base install remains unchanged; see [upgrade and migration](docs/UPGRADE_20261128.md).
-
-Current update: stable voice messages, ordered guidance and explicit footer replies. See [upgrade and rollback](docs/UPGRADE_20261208.md).
+Send recordings while recognition continues, keep transcripts in their original messages and deliver guidance in click order. Account settings select an already configured transcription provider. Conversation creation retries preserve drafts and recordings; footer choices bind to their reply. External queues notify the original owner, and workflows can wait for future verification using an existing conversation wake. Optional cold storage supports an explicitly activated 24-hour cloud-readback policy with fair verification scheduling; it remains disabled by default. Username/password login and the least-privilege base install stay unchanged. See [upgrade, migration and acceptance](docs/UPGRADE_20261213.md), [transcription](docs/VOICE_TRANSCRIPTION_PROVIDERS.md) and [cold storage](docs/STORAGE_LIFECYCLE.md).

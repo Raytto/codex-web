@@ -161,6 +161,35 @@ export class StorageChunkStore {
     if(fileFingerprint(fs.lstatSync(source))!==fingerprint || sha256Path(source)!==fullHash)throw new Error('storage_source_changed');
     return {sha256:fullHash,bytes:original.size,fingerprint,chunks};
   }
+  /** Final readback is a fresh cloud GET of every exact chunk. Plaintext is
+   * hashed as a stream, never materialized as another full-size local copy. */
+  async verifyFile(userId:string,chunks:StorageChunk[],expected:{sha256:string;bytes:number}):Promise<void> {
+    if(chunks.some(c=>c.user_id!==userId || c.remote_drive!==this.policy.driveId || c.codec!=='gzip-age-v1'
+      || !c.remote_path.startsWith(`${this.policy.remoteRoot}/${userId}/chunks/`))
+      || chunks.reduce((n,c)=>n+c.plaintext_bytes,0)!==expected.bytes)throw new Error('storage_final_scope_mismatch');
+    const full=crypto.createHash('sha256');let bytes=0;
+    for(const chunk of chunks){
+      if(!/^[a-f0-9-]{36}$/.test(chunk.id))throw new Error('storage_final_chunk_identity');
+      const release=await this.ioLock();
+      const download=path.join(this.scratch,`${chunk.id}.final-verify`);
+      let owned=false;
+      try{
+        // Deterministic owned scratch path, protected by the common I/O lock.
+        // A killed download is discarded before retry, never taken as proof.
+        if(fs.existsSync(download)){
+          const st=fs.lstatSync(download);if(!st.isFile()||st.isSymbolicLink()||st.nlink!==1)throw new Error('storage_final_scratch_identity');
+          fs.unlinkSync(download);
+        }
+        owned=true;
+        this.checkBudget(chunk.plaintext_bytes,chunk.ciphertext_bytes);
+        await this.transport.get(chunk.remote_path,download,{fileId:chunk.remote_file_id,bytes:chunk.ciphertext_bytes});
+        if(!ciphertextMatches(download,chunk))throw new Error('storage_ciphertext_hash_mismatch');
+        await decodeVerified(download,this.policy.identity,this.age,{sha256:chunk.plaintext_sha256,bytes:chunk.plaintext_bytes},
+          new Writable({write(data:Buffer,_encoding,done){full.update(data);bytes+=data.length;done();}}));
+      }finally{try{if(owned)fs.unlinkSync(download);}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}finally{release();}}
+    }
+    if(bytes!==expected.bytes||full.digest('hex')!==expected.sha256)throw new Error('storage_final_hash_mismatch');
+  }
   async restoreFile(userId:string,chunks:StorageChunk[],target:string,expected:{sha256:string;bytes:number}):Promise<void> {
     if(chunks.some(c=>c.user_id!==userId || c.remote_drive!==this.policy.driveId || c.codec!=='gzip-age-v1'
       || !c.remote_path.startsWith(`${this.policy.remoteRoot}/${userId}/chunks/`)))throw new Error('storage_restore_scope_mismatch');

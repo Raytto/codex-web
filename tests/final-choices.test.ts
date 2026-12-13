@@ -143,3 +143,35 @@ test('only an unanswered native decision can be carried into a matching reformul
     assert.equal(currentFinalChoices(db,db.getConversation(c.id)!),null);
   } finally { db.close(); fs.rmSync(root,{recursive:true,force:true}); }
 });
+
+test('explicit native question binding survives progress and final paraphrases with an immutable message receipt', async () => {
+  const { readFinalChoiceBinding } = await import('../server/final-choice-binding.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bound-choice-'));
+  const db = new AppDatabase(root, undefined, false);
+  try {
+    const c = db.createConversation(randomUUID(), 'choice');
+    const job = db.createJob(randomUUID(), c.id);
+    const body = '[待你确认](#pp-status-pending) 确认是交给她吗？\n\n草稿已经准备好了。';
+    const read = (directive: object) => readFinalChoiceBinding(db, job.id, c.id, body + '\n<!-- pp-choice ' + job.id + ' ' + JSON.stringify(directive) + ' -->');
+    const ask = (q: string) => db.appendEvent(job.id, 'progress', {kind:'update', label:'阶段反馈', questions:[{title:q,options}], finalChoiceEligible:false});
+    ask('将另一个事项交给乙吗？');
+    const seq = ask(title);
+    db.appendEvent(job.id, 'progress', {kind:'update', label:'阶段反馈', detail:'继续准备预览'});
+    assert.equal(read({state:'pending',title:'将另一个事项交给乙吗？'}).binding?.state, 'superseded');
+    assert.equal(read({state:'withdrawn'}).binding?.state, 'withdrawn');
+    assert.equal(read({state:'new',title:'任选多选项',options}).binding?.state, 'withdrawn');
+    assert.deepEqual(read({state:'new',title,options}).binding?.question, {title, options});
+    const result = read({state:'pending',title});
+    assert.equal(result.binding?.sourceSeq,seq);
+    assert.equal(result.content,body);
+    const payload = {message:{ id:randomUUID(), conversation_id:c.id,role:'assistant' as const, content:body,created_at:new Date().toISOString()}, files:[],finalChoice:result.binding};
+    db.sqlite.prepare("UPDATE jobs SET status='running' WHERE id=?").run(job.id);
+    db.stageJobFinalization(job.id,payload); db.markJobFilesReady(job.id,payload); db.finalizeJob(job.id,c.id,payload); db.publishJobFinalization(job.id);
+    assert.deepEqual(currentFinalChoices(db,db.getConversation(c.id)!)?.questions,[{title,options}]);
+    db.addMessage({id:randomUUID(),conversation_id:c.id,role:'user',content:'我另有安排',created_at:new Date().toISOString()});
+    assert.equal(read({state:'pending',title}).binding?.state,'answered');
+    ask(title);
+    assert.equal(read({state:'pending',title}).binding?.state,'superseded');
+    assert.equal(currentFinalChoices(db,db.getConversation(c.id)!),null);
+  } finally { db.close(); fs.rmSync(root,{recursive:true,force:true}); }
+});

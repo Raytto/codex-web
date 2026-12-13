@@ -220,3 +220,5 @@ The base installation commands, low-privilege Compose mounts and empty optional 
 
 
 For additive voice-delivery migrations, ordered guidance and footer reply checks, use the [December 8 upgrade checklist](UPGRADE_20261208.md). Default build commands, UID separation, empty optional settings and username/password authentication are unchanged.
+
+For this release’s additive migrations, optional storage activation and functional checks, see [2026-12-13 upgrade / 升级](UPGRADE_20261213.md). Existing environment/Compose defaults remain unchanged.

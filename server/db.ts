@@ -6,8 +6,9 @@ import { migrateWorkflowContinuations } from "./workflow-continuation.js";
 import { readConversationMessages, readConversationPage } from "./conversation-message-reader.js";
 import { isVoicePending } from './voice-presentation.js';
 import { migrateStorageChunkLayouts } from './storage-chunk-layout.js';
+import type { TranscriptionProvider } from "./transcription-config.js";
 import { normalizeTranscriptionKeyword } from './transcription-keywords.js';
-import { migrateStorageLifecycle } from "./storage-lifecycle-schema.js";
+import { migrateStorageLifecycle, migrateStorageFinalVerification } from "./storage-lifecycle-schema.js";
 import { migrateJobEventSequence, nextJobEventSequence } from "./job-event-sequence.js";
 import { migrateConversationVoice } from "./conversation-voice-schema.js";
 import { migrateDot } from "./dot-schema.js";
@@ -644,6 +645,7 @@ export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancell
 export type FinalizationState = "staging" | "files_ready" | "db_committed" | "published";
 
 export type JobFinalizationPayload = {
+  finalChoice?: import("./final-choice-binding.js").FinalChoiceBinding;
   message: MessageRow;
   files: FileRow[];
   personalContextRevision?: number;
@@ -900,6 +902,7 @@ export class AppDatabase {
       this.sqlite.exec("ALTER TABLE composer_drafts ADD COLUMN voice_transcription_ids_json TEXT NOT NULL DEFAULT '[]'");
     });
     this.applyMigration(2026111101, "storage-file-chunk-layout", () => migrateStorageChunkLayouts(this.sqlite));
+    this.applyMigration(2026121003, "storage-final-verification-queue", () => migrateStorageFinalVerification(this.sqlite));
     this.applyMigration(2026120101, "personal-context-delivery-receipts", () => {
       this.sqlite.exec(`CREATE TABLE personal_context_receipts (
         session_id TEXT PRIMARY KEY REFERENCES agent_engine_sessions(id) ON DELETE CASCADE,
@@ -913,6 +916,10 @@ export class AppDatabase {
       this.sqlite.exec("DROP TRIGGER IF EXISTS workflow_attach_job; DROP TRIGGER IF EXISTS workflow_attach_pending; DROP TRIGGER IF EXISTS workflow_attach_pending_ready;");
       WorkflowStore.migrate(this.sqlite);
     });
+    this.applyMigration(2026121101, "workflow-validation-waits", () => {
+      this.sqlite.exec("DROP TRIGGER IF EXISTS workflow_claim");
+      WorkflowStore.migrate(this.sqlite);
+    });
     this.applyMigration(2026112301, "external-workflow-continuations", () => migrateWorkflowContinuations(this.sqlite));
     this.applyMigration(2026112601, "durable-job-callback-receipts", () => {
       this.sqlite.exec(`CREATE TABLE job_callback_receipts(spool_id TEXT PRIMARY KEY,
@@ -923,6 +930,21 @@ export class AppDatabase {
       this.sqlite.exec(`ALTER TABLE conversations ADD COLUMN latest_reply_status TEXT;
         ALTER TABLE conversations ADD COLUMN latest_reply_message_id TEXT;
         ALTER TABLE conversations ADD COLUMN latest_reply_created_at TEXT;`);
+    });
+    this.applyMigration(2026121001, "message-final-choice-binding", () => {
+      this.sqlite.exec(`ALTER TABLE messages ADD COLUMN final_choice_json TEXT;
+        CREATE TRIGGER final_choice_answered AFTER INSERT ON messages WHEN NEW.role='user' AND NEW.is_internal=0
+        BEGIN
+          UPDATE messages SET final_choice_json=json_set(final_choice_json,'$.state','answered')
+          WHERE id=(SELECT latest_reply_message_id FROM conversations WHERE id=NEW.conversation_id)
+            AND created_at<=NEW.created_at AND json_extract(final_choice_json,'$.state')='pending';
+        END;`);
+    });
+    this.applyMigration(2026121002, "conversation-creation-receipts", () => {
+      this.sqlite.exec(`CREATE TABLE conversation_creation_receipts (
+        user_id TEXT NOT NULL, project_id TEXT NOT NULL, request_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        PRIMARY KEY(user_id,project_id,request_id))`);
     });
     this.workflows = new WorkflowStore(this.sqlite);
     this.workflows.adoptLegacy();
@@ -3042,20 +3064,27 @@ export class AppDatabase {
     }
   }
 
-  createOrReuseEmptyConversation(id: string, selection: StoredAgentSelection, userId: string, projectId: string, reuseSelection?: StoredAgentSelection): { conversation: ConversationRow; reused: boolean } {
+  createOrReuseEmptyConversation(id: string, selection: StoredAgentSelection, userId: string, projectId: string, reuseSelection?: StoredAgentSelection, requestId?: string, reuseEmpty = true): { conversation: ConversationRow; reused: boolean } {
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
-      const reusable = this.findReusableEmptyConversation(userId, projectId, reuseSelection);
-      if (reusable) {
-        this.bumpConversationSidebarOrder(reusable.id);
-        const promoted = this.getConversationForUser(reusable.id, userId);
-        if (!promoted) throw new Error("Reusable conversation could not be reloaded");
-        this.sqlite.exec("COMMIT");
-        return { conversation: promoted, reused: true };
+      if (requestId) {
+        const receipt = this.sqlite.prepare("SELECT conversation_id FROM conversation_creation_receipts WHERE user_id=? AND project_id=? AND request_id=?").get(userId, projectId, requestId);
+        if (receipt) {
+          const conversation = this.getConversationForUser(String(receipt.conversation_id), userId);
+          if (!conversation || conversation.archived_at || conversation.project_id !== projectId) throw new Error("原新建会话已不可用");
+          this.sqlite.exec("COMMIT");
+          return { conversation, reused: true };
+        }
       }
-      const conversation = this.createConversation(id, "新任务", selection, userId, projectId);
+      const reusable = reuseEmpty ? this.findReusableEmptyConversation(userId, projectId, reuseSelection) : undefined;
+      if (reusable) this.bumpConversationSidebarOrder(reusable.id);
+      const conversation = reusable ? this.getConversationForUser(reusable.id, userId)
+        : this.createConversation(id, "新任务", selection, userId, projectId);
+      if (!conversation) throw new Error("Reusable conversation could not be reloaded");
+      if (requestId) this.sqlite.prepare(`INSERT INTO conversation_creation_receipts(user_id,project_id,request_id,conversation_id)
+        VALUES(?,?,?,?)`).run(userId, projectId, requestId, conversation.id);
       this.sqlite.exec("COMMIT");
-      return { conversation, reused: false };
+      return { conversation, reused: Boolean(reusable) };
     } catch (error) {
       this.sqlite.exec("ROLLBACK");
       throw error;
@@ -5775,7 +5804,9 @@ export class AppDatabase {
     const prompts = this.sqlite.prepare(`
       SELECT pending.* FROM pending_prompts pending
       JOIN conversations conversation ON conversation.id=pending.conversation_id
-      WHERE pending.status='queued' AND conversation.deleted_at IS NULL AND conversation.external_status<>'running'
+      LEFT JOIN workflow_validation_dispatch verification ON verification.conversation_id=pending.conversation_id
+      WHERE (verification.conversation_id IS NULL OR verification.pending_prompt_id=pending.id)
+        AND pending.status='queued' AND conversation.deleted_at IS NULL AND conversation.external_status<>'running'
         AND NOT EXISTS (SELECT 1 FROM voice_submissions voice JOIN pending_prompts blocked ON blocked.id=voice.pending_prompt_id
           WHERE blocked.conversation_id=pending.conversation_id AND blocked.status IN ('queued','editing')
           AND blocked.position<=pending.position AND (voice.state<>'completed' OR voice.steer_state IS NOT NULL)
@@ -5783,6 +5814,7 @@ export class AppDatabase {
         AND NOT EXISTS (
           SELECT 1 FROM jobs active
           WHERE active.conversation_id=pending.conversation_id AND active.status IN ('queued','running')
+          AND (active.status='running' OR verification.pending_prompt_id IS NULL)
           AND (active.status='running'
             OR NOT EXISTS (SELECT 1 FROM conversation_voice_operations v WHERE v.pending_id=pending.id AND v.source_seq>0)
             OR EXISTS (SELECT 1 FROM conversation_voice_operations v WHERE v.job_id=active.id AND v.source_seq>0))
@@ -5940,6 +5972,18 @@ export class AppDatabase {
       this.sqlite.exec("COMMIT");
       return next;
     } catch (error) { this.sqlite.exec("ROLLBACK"); throw error; }
+  }
+
+  getTranscriptionProvider(userId: string, fallback: TranscriptionProvider): TranscriptionProvider {
+    const row = this.sqlite.prepare("SELECT value FROM user_settings WHERE user_id=? AND key='transcription_provider'").get(userId) as { value: string } | undefined;
+    return row?.value === "dashscope" || row?.value === "openai" ? row.value : fallback;
+  }
+
+  setTranscriptionProvider(userId: string, provider: TranscriptionProvider): void {
+    this.sqlite.prepare(`
+      INSERT INTO user_settings(user_id,key,value,updated_at) VALUES(?,'transcription_provider',?,?)
+      ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+    `).run(userId, provider, new Date().toISOString());
   }
 
   getChatFontSize(userId = LEGACY_USER_ID): number {
@@ -6208,7 +6252,8 @@ export class AppDatabase {
   listRunnableQueuedJobs(limit = 100): JobRow[] {
     return this.sqlite.prepare(`
       WITH prioritized AS (SELECT j.*, EXISTS (SELECT 1 FROM conversation_voice_operations v WHERE v.job_id=j.id AND v.source_seq>0) AS voice_priority
-        FROM jobs j WHERE j.status='queued')
+        FROM jobs j LEFT JOIN workflow_validation_dispatch vfy ON vfy.conversation_id=j.conversation_id
+        WHERE j.status='queued' AND (vfy.conversation_id IS NULL OR vfy.job_id=j.id))
       SELECT queued.* FROM prioritized queued JOIN conversations conversation ON conversation.id=queued.conversation_id
       WHERE queued.status='queued'
         AND NOT EXISTS (SELECT 1 FROM job_attempt_state attempt WHERE attempt.job_id=queued.id
@@ -6421,6 +6466,15 @@ export class AppDatabase {
         INSERT OR IGNORE INTO messages(id,conversation_id,role,content,quote_excerpt,created_at)
         VALUES(?,?,?,?,?,?)
       `).run(payload.message.id, conversationId, payload.message.role, payload.message.content, payload.message.quote_excerpt ?? null, payload.message.created_at);
+      if (payload.finalChoice) {
+        const binding = payload.finalChoice;
+        // A steer may arrive while output files are being finalized.
+        const answered = binding.sourceSeq !== undefined && this.sqlite.prepare(`SELECT 1 FROM messages m JOIN job_events e
+          ON e.job_id=? AND e.seq=? WHERE m.conversation_id=? AND m.role='user' AND m.is_internal=0
+          AND m.created_at>=e.created_at LIMIT 1`).get(id, binding.sourceSeq, conversationId);
+        this.sqlite.prepare("UPDATE messages SET final_choice_json=? WHERE id=? AND conversation_id=?")
+          .run(JSON.stringify({jobId:id, ...binding, ...(answered ? {state:"answered"} : {})}), payload.message.id, conversationId);
+      }
       this.sqlite.prepare('INSERT OR IGNORE INTO conversation_voice_results SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM conversation_voice_state WHERE conversation_id=?)').run(id,payload.message.id,conversationId,conversationId);
       const insertFile = this.sqlite.prepare(`
         INSERT OR IGNORE INTO files(

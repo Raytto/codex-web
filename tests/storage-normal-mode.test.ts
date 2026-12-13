@@ -145,6 +145,27 @@ test('old replica failure gets one retry ahead of untouched backlog; fresh failu
  }finally{f.close();}
 });
 
+test('an old owned native failure gets one retry ahead of unattempted threads across the native scan',async()=>{
+ const f=fixture();try{
+  const home=path.join(f.root,'native');fs.mkdirSync(home);
+  Object.assign(f.host.roots,{hostRootCodexHome:home,hostUserId:LEGACY_USER_ID,tenantRoot:path.join(f.root,'tenants')});
+  const project=f.db.createProject(crypto.randomUUID(),LEGACY_USER_ID,'native retry',home);
+  const ids:Array<{cid:string;thread:string}>=[];
+  for(let n=0;n<2;n++){
+   const cid=crypto.randomUUID(),thread=crypto.randomUUID();f.db.createConversation(cid,'native retry',undefined,LEGACY_USER_ID,project.id);
+   f.db.sqlite.prepare('UPDATE conversations SET codex_thread_id=? WHERE id=?').run(thread,cid);ids.push({cid,thread});
+  }
+  f.db.sqlite.prepare("UPDATE projects SET executor_id='local-host' WHERE user_id=?").run(LEGACY_USER_ID);
+  f.catalog.issue('native-archive',`${ids[0].cid}:${ids[0].thread}`,LEGACY_USER_ID,'storage_cloud_api_network');
+  f.db.sqlite.prepare('UPDATE storage_issues SET last_seen_at=?').run(Date.now()-2*STORAGE_DAY);
+  f.db.sqlite.prepare("INSERT INTO storage_scan_state VALUES(?,'{}',?)").run(`native-attempt:${LEGACY_USER_ID}:${ids[0].thread}`,Date.now()-2*STORAGE_DAY);
+  const attempted:string[]=[];f.host.native={archive:async(_cid:string,_version:string,thread:string)=>{attempted.push(thread);throw new Error('storage_cloud_api_network');}} as unknown as StorageHost['native'];
+  const run=()=>{f.db.sqlite.prepare("UPDATE storage_scan_state SET value_json=? WHERE name='maintenance-phase'").run(JSON.stringify({next:'native'}));return runStorageMaintenance(f.host,{maxItems:1});};
+  assert.equal((await run()).operationsAttempted,1);assert.deepEqual(attempted,[ids[0].thread]);
+  assert.equal((await run()).operationsAttempted,1);assert.deepEqual(attempted,ids.map(v=>v.thread));
+ }finally{f.close();}
+});
+
 test('tick defers a real inventory writer conflict, persists its outcome and resumes under the original lock',async()=>{
  const {spawn}=await import('node:child_process');const {once}=await import('node:events');
  const f=fixture();let writer:ReturnType<typeof spawn>|undefined;

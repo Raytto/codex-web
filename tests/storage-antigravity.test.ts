@@ -1,3 +1,5 @@
+import {activateStorage24h} from '../server/storage-protection-policy.js';
+import {runFinalVerification} from '../server/storage-final-queue.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -156,5 +158,29 @@ test('AGY missing family dependencies and absent discovery identity produce expl
   index.prepare('DELETE FROM conversation_summaries WHERE conversation_id=?').run(f.nativeId);index.close();
   await assert.rejects(f.agy.archive(f.account,f.nativeId),/summary_identity_missing/);assert.ok(fs.existsSync(f.file));
   assert.equal(f.db.sqlite.prepare('SELECT count(*) n FROM storage_replicas').get()!.n,0);
+ }finally{f.close();}
+});
+
+test('24h AGY final readback releases the whole family and snapshot; unchanged restore reuses unit, changed work is protected',async()=>{
+ const f=fixture();try{
+  activateStorage24h(f.catalog,'test','v9 isolated AGY test');f.host.agy=f.agy;f.host.files=f.agy.files;
+  f.agy.inventory();f.advance(16);const id=(await f.archive())!;const original=f.agy.manifest(id);
+  f.advance(1-1/STORAGE_DAY);assert.equal((await runFinalVerification(f.host,()=>true,()=>{})).attempted,false);
+  f.advance(1/STORAGE_DAY);let result=await runFinalVerification(f.host,()=>true,()=>{});assert.equal(result.error,undefined);assert.ok(result.releasedBytes>0);
+  assert.equal(f.db.sqlite.prepare('SELECT count(*) n FROM storage_replicas WHERE released_at IS NULL').get()!.n,0);
+  assert.ok(original.parts.every(p=>!fs.existsSync(f.host.source(f.catalog.item(LEGACY_USER_ID,p.itemId)))));
+  f.advance(1/STORAGE_DAY);await f.agy.restore(LEGACY_USER_ID,id);f.advance(1);
+  const count=f.db.sqlite.prepare('SELECT count(*) n FROM storage_versions').get()!.n;
+  const put=f.host.chunks.transport.put;let uploads=0;f.host.chunks.transport.put=async(...a)=>{uploads++;return put(...a);};
+  result=await runFinalVerification(f.host,()=>true,()=>{});assert.equal(result.error,undefined);assert.ok(!fs.existsSync(f.file));assert.equal(uploads,0);
+  assert.equal(f.db.sqlite.prepare('SELECT count(*) n FROM storage_native_units').get()!.n,1);assert.equal(f.db.sqlite.prepare('SELECT count(*) n FROM storage_versions').get()!.n,count);
+  f.advance(1/STORAGE_DAY);await f.agy.restore(LEGACY_USER_ID,id);
+  const local=new DatabaseSync(f.file);local.prepare('INSERT INTO steps VALUES(?,?)').run(2,Buffer.from('new retained work'));local.close();
+  f.agy.inventory();f.advance(1);await runFinalVerification(f.host,()=>true,()=>{});f.publish();f.advance(2/1440);
+  result=await runFinalVerification(f.host,()=>true,()=>{});assert.equal(result.error,undefined);
+  const next=f.db.sqlite.prepare('SELECT * FROM storage_native_units ORDER BY rowid DESC LIMIT 1').get()!;assert.notEqual(next.id,id);assert.ok(uploads>0);
+  assert.equal(next.state,'isolated');assert.ok(f.db.sqlite.prepare('SELECT 1 FROM storage_replicas WHERE released_at IS NULL').get());
+  f.advance(1-2/1440-1/STORAGE_DAY);assert.equal((await runFinalVerification(f.host,()=>true,()=>{})).releasedBytes,0);assert.ok(f.db.sqlite.prepare('SELECT 1 FROM storage_replicas WHERE released_at IS NULL').get());
+  f.advance(1/STORAGE_DAY);result=await runFinalVerification(f.host,()=>true,()=>{});assert.equal(result.error,undefined);assert.equal(f.db.sqlite.prepare('SELECT count(*) n FROM storage_replicas WHERE released_at IS NULL').get()!.n,0);
  }finally{f.close();}
 });

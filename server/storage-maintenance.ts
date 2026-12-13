@@ -1,3 +1,5 @@
+import {migrateObservationWindows} from './storage-protection-policy.js';
+import {runFinalVerification} from './storage-final-queue.js';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -8,7 +10,7 @@ import {acquireColdStorageLock,removeColdStorageLock} from './conversation-cold-
 import {readLineageInventory} from './conversation-lineage.js';
 import {nativeOwnership,enrollNativeRollouts} from './storage-native-ownership.js';
 import {importLegacyIsolation,legacyIsolationDue,purgeLegacyGeneration} from './storage-legacy-isolation.js';
-import {prepareEventBatch,archiveEventBatch,reconcileEventReferences} from './storage-events.js';
+import {eventArchiveCandidates,prepareEventBatch,archiveEventBatch,reconcileEventReferences} from './storage-events.js';
 import {storageRoot} from './storage-inventory.js';
 import {STORAGE_DAY} from './storage-lifecycle-policy.js';
 import {collectStorageCloud} from './storage-cloud-gc.js';
@@ -77,13 +79,34 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
   }
   checkpoint('running');resetPortableRecoveryProof(host);
   if(!within()){completed=true;return result;}
+  if(host.catalog.local24h && !options.conservative)
+    await metadata('observation_migration',()=>migrateObservationWindows(host.catalog));
+  const finalLane=async(lane:'release'|'prepare')=>{
+    if(!host.catalog.local24h || options.conservative)return;
+    const foreground=()=>{
+      if(host.db.prepare("SELECT 1 FROM jobs WHERE status='running' LIMIT 1").get()
+        ||host.db.prepare("SELECT 1 FROM storage_restores WHERE state IN ('queued','restoring') AND updated_at>? LIMIT 1").get(Date.now()-150_000)){
+        result.yieldedToUser=true;throw new Error('storage_yield_to_user');
+      }
+    };
+    const final=await runFinalVerification(host,attempt,foreground,lane);
+    result.releasedBytes+=final.releasedBytes;
+    if(final.error){result.blockedCount++;result.blocked.push({scope:'final-verification',id:subject??'',reason:final.error});}
+  };
+  let inventoried=false;
+  const ensureInventory=async()=>{
+   if(inventoried)return;
   const scan=await metadata('inventory_state',()=>host.db.prepare("SELECT updated_at FROM storage_scan_state WHERE name='inventory'").get());
   if(options.inventory || !scan || Number(scan.updated_at)<Date.now()-STORAGE_DAY){
    result.inventory=host.inventory(true);
    await metadata('inventory_complete',()=>host.db.prepare("INSERT INTO storage_scan_state VALUES('inventory',?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(JSON.stringify(result.inventory),Date.now()));
   }else result.inventory=host.inventory(false);
   const legacy=importLegacyIsolation(host.db);for(const issue of legacy.issues)blocked('legacy-isolation',`${issue.kind}:${issue.id}`,null,new Error(issue.reason));
+   inventoried=true;
+  };
   const phases=[
+   {name:'final-verification',run:()=>finalLane('release')},
+   {name:'rewarm-preparation',run:()=>finalLane('prepare')},
    {name:'legacy-import',run:async()=>{
   for(const old of host.db.prepare(`SELECT s.conversation_id,s.generation,c.user_id FROM (
     SELECT conversation_id,generation,verified_at,manifest_json FROM conversation_storage
@@ -120,7 +143,7 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
    }},
    {name:'legacy-purge',run:async()=>{
   // Existing generations are independent of the conversation's current state.
-  for(const row of options.conservative?[]:legacyIsolationDue(host.db).sort((a,b)=>(a.retry_priority??1)-(b.retry_priority??1)||Number(fs.existsSync(b.isolated_path!))-Number(fs.existsSync(a.isolated_path!))).slice(0,max)){
+  for(const row of (options.conservative||host.catalog.local24h)?[]:legacyIsolationDue(host.db).sort((a,b)=>(a.retry_priority??1)-(b.retry_priority??1)||Number(fs.existsSync(b.isolated_path!))-Number(fs.existsSync(a.isolated_path!))).slice(0,max)){
     if(!attempt(`${row.kind}:${row.subject_id}:${row.generation}`))break;let lock:string|undefined;
     try{
       if(!host.db.prepare(`SELECT 1 FROM storage_backup_legacy_refs r JOIN storage_backup_points b ON b.id=r.point_id
@@ -180,7 +203,7 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
   }
    }},
    {name:'native',run:async()=>{
-  const pending:Array<{user:string;executor:string;threadId:string;conversations:Set<string>;orphan:boolean;inventory:ReturnType<typeof readLineageInventory>;lastAttempt:number}>=[];
+  const pending:Array<{user:string;executor:string;threadId:string;conversations:Set<string>;orphan:boolean;inventory:ReturnType<typeof readLineageInventory>;lastAttempt:number;retryDue:boolean}>=[];
   for(const account of options.conservative?[]:host.db.prepare('SELECT id FROM users ORDER BY id').all()){
     if(!within())break;
     const user=String(account.id),executor=user===host.roots.hostUserId?'local-host':'tenant-local';
@@ -203,14 +226,20 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
         if(host.db.prepare(`SELECT 1 FROM storage_native_units WHERE user_id=? AND state IN ('isolated','cold','evicting')
           AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.lineage.threads') t WHERE json_extract(t.value,'$.id')=?)`).get(user,threadId))continue;
         const prior=host.db.prepare('SELECT updated_at FROM storage_scan_state WHERE name=?').get(`native-attempt:${user}:${threadId}`);
-        pending.push({user,executor,threadId,conversations,orphan,inventory,lastAttempt:Number(prior?.updated_at??0)});
+        const lastAttempt=Number(prior?.updated_at??0),cid=conversations.size===1?[...conversations][0]:null;
+        const issue=cid?host.db.prepare("SELECT last_seen_at FROM storage_issues WHERE scope='native-archive' AND source_key=? AND resolved_at IS NULL")
+          .get(`${cid}:${threadId}`):undefined;
+        pending.push({user,executor,threadId,conversations,orphan,inventory,lastAttempt,
+          retryDue:Boolean(issue && Math.max(Number(issue.last_seen_at),lastAttempt)<Date.now()-STORAGE_DAY)});
       }
     }catch(e){blocked('native-index',user,user,e);}
   }
   // A recently used or failing first thread must not monopolise every pass,
   // including threads belonging to other accounts. This is scan progress,
   // never a change to an object's real last-used time or retention deadline.
-  for(const {user,executor,threadId,conversations,orphan,inventory} of pending.sort((a,b)=>a.lastAttempt-b.lastAttempt)){
+  // Give an overdue failure one turn ahead of untouched backlog. The actual
+  // attempt timestamp removes that priority even if this process is interrupted.
+  for(const {user,executor,threadId,conversations,orphan,inventory} of pending.sort((a,b)=>Number(b.retryDue)-Number(a.retryDue)||a.lastAttempt-b.lastAttempt)){
     if(!attempt(threadId))break;
     host.db.prepare("INSERT INTO storage_scan_state VALUES(?,'{}',?) ON CONFLICT(name) DO UPDATE SET updated_at=excluded.updated_at")
       .run(`native-attempt:${user}:${threadId}`,Date.now());
@@ -238,7 +267,7 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
     }
    }},
    {name:'native-purge',run:async()=>{
-  for(const raw of options.conservative?[]:host.db.prepare(`SELECT * FROM storage_native_units n WHERE state IN ('isolated','evicting') AND isolated_at<=?
+  for(const raw of (options.conservative||host.catalog.local24h)?[]:host.db.prepare(`SELECT * FROM storage_native_units n WHERE state IN ('isolated','evicting') AND isolated_at<=?
     ORDER BY COALESCE((SELECT last_seen_at FROM storage_issues WHERE scope='native-purge' AND source_key=n.id AND resolved_at IS NULL),0),isolated_at LIMIT ?`).all(Date.now()-host.policy.graceMs,max)){
     if(!attempt(String(raw.id)))break;
     try{
@@ -250,7 +279,7 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
   }
    }},
    {name:'replica-purge',run:async()=>{
-  for(const replica of options.conservative?[]:host.db.prepare(`SELECT * FROM storage_replicas r WHERE state IN ('planned','present','releasing','blocked') AND released_at IS NULL AND isolated_at<=?
+  for(const replica of (options.conservative||host.catalog.local24h)?[]:host.db.prepare(`SELECT * FROM storage_replicas r WHERE state IN ('planned','present','releasing','blocked') AND released_at IS NULL AND isolated_at<=?
     ORDER BY CASE WHEN EXISTS(SELECT 1 FROM storage_issues WHERE scope='replica-purge' AND source_key=r.id AND resolved_at IS NULL AND last_seen_at<?) THEN 0 ELSE 1 END,
       COALESCE((SELECT last_seen_at FROM storage_issues WHERE scope='replica-purge' AND source_key=r.id AND resolved_at IS NULL),0),isolated_at LIMIT ?`).all(Date.now()-host.policy.graceMs,Date.now()-STORAGE_DAY,max) as StorageReplica[]){
     if(!attempt(replica.id))break;
@@ -262,12 +291,12 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
   }
    }},
    {name:'events',run:async()=>{
-  for(const job of options.conservative?[]:host.db.prepare(`SELECT j.id,c.user_id FROM jobs j JOIN conversations c ON c.id=j.conversation_id
-    WHERE c.deleted_at IS NULL AND c.deletion_state='active' AND j.status NOT IN ('running','queued') AND EXISTS(SELECT 1 FROM job_events e WHERE e.job_id=j.id AND e.created_at<?)
-    ORDER BY COALESCE((SELECT last_seen_at FROM storage_issues WHERE scope='events' AND source_key=j.id AND resolved_at IS NULL),0),j.created_at LIMIT ?`).all(new Date(Date.now()-30*STORAGE_DAY).toISOString(),max)){
+  for(const job of options.conservative?[]:eventArchiveCandidates(host.catalog,max)){
     if(!attempt(String(job.id)))break;
+    host.db.prepare("INSERT INTO storage_scan_state VALUES(?,'{}',?) ON CONFLICT(name) DO UPDATE SET updated_at=excluded.updated_at")
+      .run(`events-attempt:${job.id}`,Date.now());
     try{const batch=prepareEventBatch(host.catalog,String(job.id),storageRoot(host.catalog,host.roots,String(job.user_id),'events'));
-      if(batch)result.eventRowsArchived+=await archiveEventBatch(host.files,batch);host.catalog.resolveIssue('events',String(job.id));
+      if(batch)result.eventRowsArchived+=await archiveEventBatch(host.files,batch,{verifyExisting:(user,id)=>verifyVersionPresent(host,user,id),beforePrune:requireAvailable});host.catalog.resolveIssue('events',String(job.id));
     }catch(e){blocked('events',String(job.id),String(job.user_id),e);}
   }
    }},
@@ -299,6 +328,10 @@ export async function runStorageMaintenance(host:StorageHost,options:{inventory?
    const index=(begin+offset)%phases.length,phase=phases[index],prior=result.operationsAttempted;
    activePhase=phase.name;nextPhase=phases[(index+1)%phases.length].name;subject=null;checkpoint('running');
    let failed=false;
+   if(!['final-verification','rewarm-preparation'].includes(phase.name)&&!inventoried){
+    activePhase='inventory';checkpoint('running');await ensureInventory();
+    activePhase=phase.name;checkpoint('running');
+   }
    try{await phase.run();host.catalog.resolveIssue('maintenance-phase',phase.name);}
    catch(error){
     // Preserve infrastructure failures as failures. A diagnosable phase-local

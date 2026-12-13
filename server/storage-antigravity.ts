@@ -1,3 +1,4 @@
+import {assertFinalProof} from './storage-final-proof.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -182,28 +183,53 @@ export class StorageAntigravityLifecycle {
       }).filter(c=>!h.db.prepare(`SELECT 1 FROM storage_native_units WHERE user_id=? AND state IN ('isolated','cold')
         AND json_extract(manifest_json,'$.accountId')=? AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.nativeIds') WHERE value=?)`).get(h.roots.hostUserId,c.account,c.nativeId)).sort((a,b)=>a.attempt-b.attempt);
   }
-  async archive(account:string,nativeId:string,options:{cachePressure?:boolean}={}):Promise<string|null> {
+  async archive(account:string,nativeId:string,options:{cachePressure?:boolean;prepareOnly?:boolean}={}):Promise<string|null> {
     const h=this.host,root=this.root(account),user=h.roots.hostUserId;let release=lockAgyProfile(root);
     let m:AgyManifest|undefined;
     try {
       this.assertJobs(account);assertAgyIdle(root);
       h.db.prepare("INSERT INTO storage_scan_state VALUES(?,'{}',?) ON CONFLICT(name) DO UPDATE SET updated_at=excluded.updated_at").run(`agy-attempt:${account}:${nativeId}`,h.catalog.now());
-      const existing=h.db.prepare(`SELECT * FROM storage_native_units WHERE user_id=? AND json_extract(manifest_json,'$.format')='pp-agy-native-unit-v1'
-        AND json_extract(manifest_json,'$.accountId')=? AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.nativeIds') WHERE value=?) AND state NOT IN ('restored','stale') ORDER BY rowid DESC LIMIT 1`).get(user,account,nativeId);
-      if(existing){m=this.manifest(String(existing.id));if(['isolated','cold'].includes(String(existing.state)))return null;}
+      let existing=h.db.prepare(`SELECT * FROM storage_native_units WHERE user_id=? AND json_extract(manifest_json,'$.format')='pp-agy-native-unit-v1'
+        AND json_extract(manifest_json,'$.accountId')=? AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.nativeIds') WHERE value=?) AND state!='stale' AND (? OR state!='restored') ORDER BY rowid DESC LIMIT 1`).get(user,account,nativeId,h.catalog.local24h?1:0);
+      if(existing?.state==='verified'&&h.catalog.local24h){
+        const prepared=this.manifest(String(existing.id));
+        if(prepared.paths.every(p=>fs.existsSync(safeStorageMember(root,p)))){
+          for(const id of prepared.nativeIds)settleStandaloneSqlite(safeStorageMember(root,`conversations/${id}.db`));
+          const changed=prepared.rollouts.some(p=>sha256Path(h.source(h.catalog.item(user,p.itemId)))!==h.catalog.version(user,p.versionId).sha256)
+            || prepared.parts.some(p=>hash(encode(this.summary(root).filter(r=>prepared.nativeIds.includes(String(r.conversation_id)))))!==h.catalog.version(user,p.versionId).sha256);
+          if(changed){
+            h.db.prepare("UPDATE storage_native_units SET state='stale',blocked_reason='native_preparation_changed' WHERE id=?").run(existing.id!);
+            h.catalog.audit(user,null,null,'native_preparation_superseded',0,{unit:existing.id,originalsRetained:true});
+            existing=h.db.prepare(`SELECT * FROM storage_native_units WHERE user_id=? AND state='restored' AND json_extract(manifest_json,'$.accountId')=?
+              AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.nativeIds') WHERE value=?) ORDER BY rowid DESC LIMIT 1`).get(user,account,nativeId);
+          }
+        }
+      }
+      if(existing && existing.state!=='restored'){m=this.manifest(String(existing.id));if(['isolated','cold'].includes(String(existing.state)))return null;}
       const ids=m?.nativeIds??this.family(account,nativeId),owners=this.owners(account,ids);
       if(!m){
         const paths=this.paths(root,ids),items=paths.map(p=>h.db.prepare('SELECT * FROM storage_items WHERE user_id=? AND locator_json=?').get(user,JSON.stringify({root:`agy:${account}`,path:p})) as StorageItem|undefined);
         if(paths.some(p=>!fs.existsSync(safeStorageMember(root,p))))throw new Error('storage_agy_member_missing');
         if(items.some(item=>!item))throw new Error('storage_agy_inventory_pending');
-        const eligible=(item:StorageItem|undefined)=>item&&(h.catalog.due(item)||Boolean(options.cachePressure&&item.usage_not_before<=h.catalog.now()&&item.last_used_at+15*60_000<=h.catalog.now()&&item.current_version&&h.catalog.version(user,item.current_version).restored_at));
+        const eligible=(item:StorageItem|undefined)=>item&&(h.catalog.due(item)||Boolean(options.prepareOnly&&h.catalog.local24h&&existing?.state==='restored'&&item.current_version&&h.catalog.version(user,item.current_version).restored_at)||Boolean(options.cachePressure&&item.usage_not_before<=h.catalog.now()&&item.last_used_at+(h.catalog.local24h?STORAGE_DAY:15*60_000)<=h.catalog.now()&&item.current_version&&h.catalog.version(user,item.current_version).restored_at));
         if(items.some(i=>!eligible(i)))return null;
-        if(options.cachePressure)for(const item of items){if(!item!.current_version||sha256Path(h.source(item!))!==h.catalog.version(user,item!.current_version).sha256)throw new Error('storage_agy_cache_changed');}
+        if(options.cachePressure&&!h.catalog.local24h)for(const item of items){if(!item!.current_version||sha256Path(h.source(item!))!==h.catalog.version(user,item!.current_version).sha256)throw new Error('storage_agy_cache_changed');}
         for(const item of items)this.guard(item!,h.source(item!));
         for(const id of ids){const file=safeStorageMember(root,`conversations/${id}.db`);inspectAgyDatabase(file,id);settleStandaloneSqlite(file);}
+        const old=existing?.state==='restored'?this.manifest(String(existing.id)):null;
+        const unchanged=old && JSON.stringify(old.paths)===JSON.stringify(paths) && JSON.stringify(old.nativeIds)===JSON.stringify(ids)
+          && old.rollouts.every(p=>{const item=h.catalog.item(user,p.itemId),v=h.catalog.version(user,p.versionId);return item.current_version===v.id&&sha256Path(h.source(item))===v.sha256;})
+          && old.parts.length===1 && hash(encode(this.summary(root).filter(r=>ids.includes(String(r.conversation_id)))))===h.catalog.version(user,old.parts[0].versionId).sha256;
+        if(unchanged){
+          if(options.prepareOnly)return old.unitId;
+          m=old;
+          h.db.prepare("UPDATE storage_native_units SET state='verified',last_used_at=?,blocked_reason=NULL WHERE id=?").run(Math.max(Number(existing!.restored_at),...items.map(i=>i!.last_used_at)),m.unitId);
+          h.catalog.audit(user,null,null,'native_rewarm_version_reused',0,{unit:m.unitId,engine:'antigravity'});
+        }else{
         m={format:'pp-agy-native-unit-v1',engine:'antigravity',instanceId:h.policy.instanceId,userId:user,executorId:'local-host',accountId:account,nativeIds:ids,conversationIds:owners,unitId:crypto.randomUUID(),parts:[],rollouts:[],paths,complete:false,...(options.cachePressure?{cachePressure:true}:{})};
         h.db.prepare("INSERT INTO storage_native_units(id,user_id,conversation_id,created_at,last_used_at,retention_days,state) VALUES(?,?,?,?,?,?,'preparing')")
           .run(m.unitId,user,owners[0]??`orphan:agy:${account}:${ids[0]}`,h.catalog.now(),Math.max(...items.map(i=>i!.last_used_at)),Math.max(...items.map(i=>i!.retention_days)));this.save(m);
+        }
       }
       if(!m.complete){
         // Snapshot only these summary rows; the small live shared discovery DB stays local.
@@ -222,10 +248,10 @@ export class StorageAntigravityLifecycle {
           release();release=()=>{};
           const data=await h.chunks.archiveFile(user,file,{firstSeenAt:item.enrolled_at});
           release=lockAgyProfile(root);this.assertJobs(account);assertAgyIdle(root);
-          if(locator.root!=='native-snapshots'&&!h.catalog.due(h.catalog.item(user,item.id))&&!(m.cachePressure&&item.last_used_at+15*60_000<=h.catalog.now()))throw new Error('storage_agy_used_during_archive');
+          if(!options.prepareOnly&&locator.root!=='native-snapshots'&&!h.catalog.due(h.catalog.item(user,item.id))&&!(m.cachePressure&&item.last_used_at+(h.catalog.local24h?STORAGE_DAY:15*60_000)<=h.catalog.now()))throw new Error('storage_agy_used_during_archive');
           const prior=item.current_version?h.catalog.version(user,item.current_version):undefined;
           const v=h.catalog.registerVersion(user,item.id,data);
-          if(prior?.restored_at&&prior.sha256===v.sha256)h.db.prepare('UPDATE storage_versions SET restored_at=? WHERE id=?').run(prior.restored_at,v.id);
+          if(prior?.restored_at&&(h.catalog.local24h||prior.sha256===v.sha256))h.db.prepare('UPDATE storage_versions SET restored_at=? WHERE id=?').run(prior.restored_at,v.id);
           const manifest:FileManifest={format:'pp-storage-file-v1',userId:user,itemId:item.id,versionId:v.id,name:item.display_name,locator,sha256:data.sha256,bytes:data.bytes,mode:stat.mode&0o777,uid:stat.uid,gid:stat.gid,chunks:data.chunks.map(c=>c.id)};
           h.catalog.verifyVersion(user,v.id,manifest,data.chunks);h.catalog.reference(user,v.id,'native-unit',m.unitId);
           (locator.root==='native-snapshots'?m.parts:m.rollouts).push({itemId:item.id,versionId:v.id});this.save(m);
@@ -234,6 +260,7 @@ export class StorageAntigravityLifecycle {
         if(JSON.stringify(this.paths(root,ids))!==JSON.stringify(m.paths))throw new Error('storage_agy_dependency_set_changed');
         m.complete=true;this.save(m);h.db.prepare("UPDATE storage_native_units SET state='verified',verified_at=? WHERE id=?").run(h.catalog.now(),m.unitId);
       }
+      if(options.prepareOnly)return m.unitId;
       // The normal catalogue publisher persists and cloud-verifies the family
       // mapping between passes. Keep every original in place until that proof exists.
       await verifyPortableNative(h,m.unitId,user,String(h.db.prepare('SELECT manifest_sha256 FROM storage_native_units WHERE id=?').get(m.unitId)!.manifest_sha256));
@@ -295,14 +322,24 @@ export class StorageAntigravityLifecycle {
     const root=this.root(String(s.account_id));inspectAgyDatabase(safeStorageMember(root,`conversations/${s.native_id}.db`),String(s.native_id));
     for(const item of h.catalog.linked(user,'agy-native',`${s.account_id}:${s.native_id}`))h.catalog.touch(user,item.id,'resume');
   }
+  async prepareFinal(unitId:string):Promise<void>{
+    const h=this.host,m=this.manifest(unitId),release=lockAgyProfile(this.root(m.accountId));
+    try{this.assertJobs(m.accountId);assertAgyIdle(this.root(m.accountId));
+      for(const member of m.parts){const item=h.catalog.item(m.userId,member.itemId);
+        if(fs.existsSync(h.source(item)))await this.files.archive(m.userId,item.id,{expectedVersion:member.versionId});}
+    }finally{release();}
+  }
   async purge(unitId:string,beforeRelease:()=>void=()=>{}):Promise<number>{
     const h=this.host,m=this.manifest(unitId),row=h.db.prepare('SELECT * FROM storage_native_units WHERE id=?').get(unitId)!;
-    if(!m.complete||!row.isolated_at||Number(row.isolated_at)+3*STORAGE_DAY>h.catalog.now())throw new Error('storage_replica_in_grace');
+    if(!m.complete||!row.isolated_at||(h.catalog.local24h?Math.max(Number(row.verified_at),Number(row.last_used_at),Number(row.restored_at??0))+STORAGE_DAY:Number(row.isolated_at)+3*STORAGE_DAY)>h.catalog.now())throw new Error('storage_replica_in_grace');
     await verifyPortableNative(h,unitId,m.userId,String(row.manifest_sha256));
     for(const member of [...m.parts,...m.rollouts])await verifyVersionPresent(h,m.userId,member.versionId);
     const root=this.root(m.accountId),release=lockAgyProfile(root);let bytes=0;
     try {this.assertJobs(m.accountId);assertAgyIdle(root);beforeRelease();
-      for(const member of m.rollouts)for(const replica of h.db.prepare('SELECT * FROM storage_replicas WHERE version_id=? AND released_at IS NULL').all(member.versionId))bytes+=this.files.purge(replica as any);
+      for(const p of [...m.parts,...m.rollouts])assertFinalProof(h.catalog,m.userId,p.versionId);
+      if(h.catalog.local24h&&m.parts.some(p=>fs.existsSync(h.source(h.catalog.item(m.userId,p.itemId)))))throw new Error('storage_agy_final_staging_required');
+      if(h.catalog.local24h)for(const member of [...m.parts,...m.rollouts])for(const r of h.db.prepare('SELECT * FROM storage_replicas WHERE version_id=? AND released_at IS NULL').all(member.versionId))this.files.checkPurge(r as StorageReplica);
+      for(const member of (h.catalog.local24h?[...m.parts,...m.rollouts]:m.rollouts))for(const replica of h.db.prepare('SELECT * FROM storage_replicas WHERE version_id=? AND released_at IS NULL').all(member.versionId))bytes+=this.files.purge(replica as any);
       if(row.state!=='restored')h.db.prepare("UPDATE storage_native_units SET state='cold',removed_at=?,blocked_reason=NULL WHERE id=?").run(h.catalog.now(),unitId);
       return bytes;
     }finally{release();}

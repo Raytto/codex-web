@@ -1,5 +1,7 @@
+export type TranscriptionProvider = "dashscope" | "openai";
+
 export type TranscriptionConfig = {
-  transcriptionProvider: "dashscope" | "openai";
+  transcriptionProvider: TranscriptionProvider;
   openaiTranscriptionModel: string;
   openaiTranscriptionBaseUrl: string;
   openaiTranscriptionApiKey: string;

@@ -1,3 +1,4 @@
+import type { TranscriptionProvider } from "./transcription-config.js";
 import { TRANSCRIPTION_FIXED_TERMS, TRANSCRIPTION_MAX_KEYWORDS, normalizeTranscriptionKeyword } from './transcription-keywords.js';
 import { setTimeout as retryDelay } from "node:timers/promises";
 import { transcriptionBudget, type TranscriptionBudget, type TranscriptionSpeedSample } from "./transcription-budget.js";
@@ -59,8 +60,8 @@ export type TranscriptionImagePreparer = (
   options: { tokenBudget: number; maxImages: number; maxImageBytes: number; temporaryRoot: string },
 ) => Promise<PreparedTranscriptionImage[]>;
 
-export function transcriptionIdentity(config: AppConfig) {
-  return config.transcriptionProvider === "openai"
+export function transcriptionIdentity(config: AppConfig, provider = config.transcriptionProvider) {
+  return provider === "openai"
     ? { provider: "openai" as const, model: config.openaiTranscriptionModel, promptVersion: "openai-transcription-context-v2" }
     : { provider: "dashscope" as const, model: config.dashscopeModel, promptVersion: TRANSCRIPTION_PROMPT_VERSION };
 }
@@ -69,7 +70,7 @@ type VoiceTiming = (stage: string, details?: Record<string, number | string | bo
 
 export class TranscriptionService {
   readonly audioRoot: string;
-  private readonly recentSpeeds: TranscriptionSpeedSample[] = [];
+  private readonly recentSpeeds: Record<TranscriptionProvider, TranscriptionSpeedSample[]> = { openai: [], dashscope: [] };
 
   constructor(
     private readonly config: AppConfig,
@@ -77,7 +78,7 @@ export class TranscriptionService {
     private readonly convertAudio: AudioConverter = convertAudioToWav,
     private readonly imagePreparer: TranscriptionImagePreparer = prepareTranscriptionImages,
     private readonly retryDelaysMs: readonly number[] = TRANSCRIPTION_RETRY_DELAYS_MS,
-    private readonly historicalSpeeds: () => TranscriptionSpeedSample[] = () => [],
+    private readonly historicalSpeeds: (identity: ReturnType<typeof transcriptionIdentity>) => TranscriptionSpeedSample[] = () => [],
   ) {
     this.audioRoot = path.join(config.dataRoot, "voice-input");
     fs.mkdirSync(this.audioRoot, { recursive: true, mode: 0o700 });
@@ -119,23 +120,28 @@ export class TranscriptionService {
     res.sendFile(fileName, { root: this.audioRoot });
   }
 
-  async transcribe(fileName: string, context: TranscriptionContext = {}, options: TranscriptionOptions = {}): Promise<string> {
-    const openai = this.config.transcriptionProvider === "openai";
+  async transcribe(fileName: string, context: TranscriptionContext = {}, options: TranscriptionOptions & { provider?: TranscriptionProvider } = {}): Promise<string> {
+    const identity = transcriptionIdentity(this.config, options.provider);
+    const openai = identity.provider === "openai";
     if (!openai && (!this.config.dashscopeApiKey || !this.config.dashscopeBaseUrl)) throw new TranscriptionError("语音识别服务尚未配置完成。", 503);
     options.signal?.throwIfAborted();
     const started = performance.now();
     const timing: VoiceTiming = (stage, details = {}) => console.info("[voice-timing]", JSON.stringify({
       at: new Date().toISOString(), audioId: fileName.split(".")[0], stage,
-      elapsedMs: Math.round(performance.now() - started), ...transcriptionIdentity(this.config), ...details,
+      elapsedMs: Math.round(performance.now() - started), ...identity, ...details,
     }));
     timing("prepare_start");
     let prepared: Awaited<ReturnType<TranscriptionService["prepareAudio"]>>;
-    try { prepared = await this.prepareAudio(fileName, options.signal); }
+    try { prepared = await this.prepareAudio(fileName, openai, options.signal); }
     catch (error) { timing("prepare_failed"); throw error; }
     timing("prepare_done", { servedAudioId: prepared.fileName.split(".")[0], bytes: fs.statSync(path.join(this.audioRoot, prepared.fileName)).size });
-    const budget = transcriptionBudget(prepared.durationSeconds, [...this.historicalSpeeds(), ...this.recentSpeeds], this.config.transcriptionTimeoutMs, this.retryDelaysMs);
+    const speeds = this.recentSpeeds[identity.provider];
+    const budget = transcriptionBudget(prepared.durationSeconds, [...this.historicalSpeeds(identity), ...speeds], this.config.transcriptionTimeoutMs, this.retryDelaysMs);
     timing("waiting_budget", { ...budget });
-    const recordSpeed = () => { this.recentSpeeds.push({ audioSeconds: prepared.durationSeconds, elapsedMs: performance.now()-started }); if (this.recentSpeeds.length > 200) this.recentSpeeds.shift(); };
+    const recordSpeed = () => {
+      speeds.push({ audioSeconds: prepared.durationSeconds, elapsedMs: performance.now() - started });
+      if (speeds.length > 200) speeds.shift();
+    };
     const enrichedContext: TranscriptionContext = {
       ...context,
       attachmentTexts: context.attachmentTexts ?? readTextAttachmentHeads(context.attachments ?? []),
@@ -213,7 +219,7 @@ export class TranscriptionService {
     }
   }
 
-  private async prepareAudio(fileName: string, signal?: AbortSignal): Promise<{ fileName: string; format: "wav" | "mp3" | "aac"; temporary: boolean; durationSeconds: number }> {
+  private async prepareAudio(fileName: string, normalizeWav: boolean, signal?: AbortSignal): Promise<{ fileName: string; format: "wav" | "mp3" | "aac"; temporary: boolean; durationSeconds: number }> {
     if (!AUDIO_NAME.test(fileName)) throw new TranscriptionError("录音文件格式无效。", 400);
     const extension = path.extname(fileName).slice(1).toLowerCase();
     const inputPath = path.join(this.audioRoot, fileName);
@@ -221,7 +227,7 @@ export class TranscriptionService {
     const convertedPath = path.join(this.audioRoot, convertedName);
     const trimmedName = `${crypto.randomUUID()}.wav`;
     const trimmedPath = path.join(this.audioRoot, trimmedName);
-    const conversionNeeded = extension !== "wav" || this.config.transcriptionProvider === "openai";
+    const conversionNeeded = extension !== "wav" || normalizeWav;
     try {
       if (conversionNeeded) await this.convertAudio(inputPath, convertedPath, signal);
       signal?.throwIfAborted();

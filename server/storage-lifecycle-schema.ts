@@ -151,4 +151,27 @@ export function migrateStorageLifecycle(db: DatabaseSync): void {
     CREATE INDEX storage_native_units_conversation ON storage_native_units(conversation_id,created_at);
   `);
   migrateStorageChunkLayouts(db);
+  migrateStorageFinalVerification(db);
+}
+
+/** Disabled until an explicit instance-bound policy activation. */
+export function migrateStorageFinalVerification(db: DatabaseSync): void {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS storage_gap_item_audit ON storage_audit(item_id,id) WHERE action='usage_observation_gap';
+    CREATE TABLE IF NOT EXISTS storage_final_queue (
+      kind TEXT NOT NULL, subject_id TEXT NOT NULL, user_id TEXT NOT NULL,
+      queued_at INTEGER NOT NULL, attempt_at INTEGER, next_attempt_at INTEGER NOT NULL DEFAULT 0,
+      failures INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'pending', error TEXT,
+      completed_at INTEGER, PRIMARY KEY(kind,subject_id)
+    );
+    CREATE INDEX IF NOT EXISTS storage_final_queue_due ON storage_final_queue(state,next_attempt_at,attempt_at);
+    CREATE TABLE IF NOT EXISTS storage_final_proofs (
+      version_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, binding TEXT NOT NULL,
+      verified_at INTEGER NOT NULL, manifest_sha256 TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS storage_observation_windows (
+      item_id TEXT PRIMARY KEY, closed_at INTEGER NOT NULL, legacy_deadline INTEGER NOT NULL,
+      applied_deadline INTEGER NOT NULL, audit_id INTEGER NOT NULL
+    );
+  `);
 }

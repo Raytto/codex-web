@@ -30,3 +30,10 @@ Waiting details show the actual owner, phase, last progress, continuation state
 and original conversation link. Retrying a failed notification never releases
 business ownership. A missing binding is shown as requiring owner recovery.
 `external-phase` records real milestones with fresh revision protection.
+
+
+### Waiting for verification
+
+When verification depends on a future condition, register a same-conversation wake first. Read the latest workflow revision and submit `suspend` with its `wakePlanId`, the original verification target and remaining checks in `checkpoint`, and `exclusiveWorkFinished: true`. Older tool schemas can send the same JSON through the job's workflow CLI. The server checks registered deployment receipts. A successful, settled execution releases capacity while retaining the original workflow. An armed ordinary continuation still follows its existing ownership rules.
+
+A triggered verification re-enters its priority class behind work already ready. The resumed execution reads its checkpoint and compares the original deployment identity to production. Duplicate notifications share the original wake. Startup can adopt an older verification only with an identifiable final verification reply, original settled execution, a matching persisted wake, and no competing work. External supervisors continue to own acceptance and completion of their releases.

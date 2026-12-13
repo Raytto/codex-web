@@ -601,7 +601,7 @@ test("main voice transcription is pinned to its recording conversation across sw
   const appSource = fs.readFileSync(path.join(process.cwd(), "src", "App.tsx"), "utf8");
   const voiceSource = fs.readFileSync(path.join(process.cwd(), "src", "conversation", "useVoiceInput.ts"), "utf8");
   assert.doesNotMatch(appSource, /<Composer key=\{selectedId/);
-  assert.match(appSource, /if \(voice\.state === "recording"\) voice\.finish\(false\)/);
+  assert.match(appSource, /if \(!active && voice\.state === "recording"\) voice\.finish\(false\)/);
   assert.match(appSource, /onVoiceSendAfterTranscription=\{\(conversationId, content, quoteExcerpt, voiceTranscriptionIds\)/);
   assert.match(appSource, /async function sendVoiceTranscription\(conversationId: string \| null/);
   assert.match(appSource, /await api\.sendMessage\(conversationId, content, \[\], quoteExcerpt, true, voiceTranscriptionIds\)/);
@@ -1425,7 +1425,7 @@ test("project search keeps five-item pages and appends body matches after title 
   assert.match(appSource, /const targetLength = conversations\.length \+ capacity/);
   assert.match(appSource, /onProgress\?\.\(\{ conversations: \[\.\.\.conversations\], hasMore: state\.titleHasMore \|\| state\.bodyHasMore \}\)/);
   assert.match(appSource, /projects\.filter\(\(project\) => !isProjectCollapsed\(project\.id\)/);
-  assert.match(appSource, /loadProjectPage\(projectId, Boolean\(queryRef\.current\)\)/);
+  assert.match(appSource, /loadProjectPage\(projectId, true\)/);
   assert.doesNotMatch(appSource, /limit: query \? 100 : PROJECT_CONVERSATION_PAGE_SIZE/);
 });
 
@@ -1714,6 +1714,8 @@ test("Codex title agent is Luna low, ephemeral, schema-constrained, and receives
   assert.equal(CONVERSATION_TITLE_CODEX_MODEL, "gpt-5.6-luna");
   assert.equal(CONVERSATION_TITLE_REASONING_EFFORT, "low");
   const args = codexConversationTitleArguments("schema.json", "output.json");
+  assert.ok(args.includes("features.view_image=false"));
+  assert.ok(!args.includes("tools.view_image=false"));
   assert.ok(args.includes("--ephemeral"));
   assert.ok(args.includes("gpt-5.6-luna"));
   assert.ok(args.includes('model_reasoning_effort="low"'));
@@ -4402,9 +4404,13 @@ test("new conversation requests atomically reuse only a completely empty task in
   await create("invalid" as unknown as boolean).expect(400);
 });
 
-test("new-task UI refreshes the promoted row before retaining and selecting the server conversation", () => {
+test("new-task UI retains and selects the returned conversation before refreshing its sidebar row", () => {
   const source = fs.readFileSync(path.join(process.cwd(), "src", "App.tsx"), "utf8");
-  assert.match(source, /await refreshList\(false, projectId \?\? null\);\s*retainedConversationRef\.current = result\.conversation;\s*selectedIdRef\.current = result\.conversation\.id;\s*setSelectedId\(result\.conversation\.id\);/);
+  const open = source.slice(source.indexOf("  function newConversation("), source.indexOf("  function createForComposer("));
+  const retained = open.indexOf("retainedConversationRef.current = result.conversation");
+  const selected = open.indexOf("setSelectedId(id)");
+  const refresh = open.indexOf("void refreshList(false, projectId ?? null)");
+  assert.ok(retained >= 0 && selected > retained && refresh > selected, "bind the returned row independently of the list response");
 });
 
 test("conversation archive API keeps history readable, blocks new turns, and restores the sidebar row", async (context) => {
@@ -6732,7 +6738,7 @@ test("workspace gates account selections until project and conversation validati
   assert.match(appSource, /<Workspace key=\{session\.accountId\}/);
   assert.match(appSource, /const \[activeProjectId, setActiveProjectId\] = useState<string \| null>\(null\)/);
   assert.match(appSource, /const \[selectedId, setSelectedId\] = useState<string \| null>\(null\)/);
-  assert.match(appSource, /if \(!projectsLoaded\) return;[\s\S]{0,300}api\.agentOptions/);
+  assert.match(appSource, /if \(!projectsLoaded \|\| !conversationSelectionReady\) return;[\s\S]{0,300}api\.agentOptions/);
   assert.match(appSource, /if \(!conversationSelectionReady\) return;[\s\S]{0,2000}void reconcile\(selectedId(?:, true)?\)/);
   assert.doesNotMatch(appSource, /localStorage\.getItem\((?:SELECTED_PROJECT_KEY|SELECTED_CONVERSATION_KEY)\)/);
 });

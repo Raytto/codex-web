@@ -35,6 +35,19 @@ const validTime = (value: number) => Number.isSafeInteger(value) && value > 0;
 export class StorageCatalog {
   constructor(readonly db: DatabaseSync, readonly now: () => number = Date.now) {}
 
+  get local24h(): boolean {
+    const row=this.db.prepare("SELECT value_json FROM storage_scan_state WHERE name='local-protection-policy'").get();
+    return Boolean(row && JSON.parse(String(row.value_json)).version==='cloud-readback-24h-v1');
+  }
+  /** First cold classification is unchanged. A real restore has its own window. */
+  usageDeadline(item: StorageItem): number {
+    const restored=this.local24h && item.current_version?this.version(item.user_id,item.current_version).restored_at:null;
+    return Math.max(item.last_used_at+(restored?STORAGE_DAY:item.retention_days*STORAGE_DAY),restored?restored+STORAGE_DAY:0,item.usage_not_before);
+  }
+  finalDeadline(item: StorageItem, version: StorageVersion): number {
+    if(!version.verified_at)throw new Error('storage_final_version_unverified');
+    return Math.max(version.verified_at+STORAGE_DAY,item.last_used_at+STORAGE_DAY,version.restored_at?version.restored_at+STORAGE_DAY:0,item.usage_not_before);
+  }
   transaction<T>(fn: () => T, operation = "storage_metadata"): T {
     // These are write transactions. Acquire the writer before the first read
     // so another connection cannot invalidate a deferred WAL snapshot.
@@ -97,7 +110,7 @@ export class StorageCatalog {
     this.db.prepare(`UPDATE storage_items SET last_used_at=MAX(last_used_at,?),time_basis=?,revision=revision+1,
       blocked_reason=NULL,next_attempt_at=0,failures=0 WHERE id=? AND user_id=?`).run(at,evidence,id,userId);
   }
-  due(item: StorageItem, at = this.now()): boolean { return Math.max(item.last_used_at + item.retention_days * STORAGE_DAY,item.usage_not_before??0) <= at; }
+  due(item: StorageItem, at = this.now()): boolean { return this.usageDeadline(item) <= at; }
   link(userId:string,itemId:string,kind:string,subjectId:string):void {
     this.item(userId,itemId);
     // INSERT OR IGNORE still asks for SQLite's writer lock. Normal inventory

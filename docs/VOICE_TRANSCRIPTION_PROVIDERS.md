@@ -2,6 +2,10 @@
 
 [中文搭建](SETUP_GUIDE.zh-CN.md) · [English setup](SETUP_GUIDE.en.md)
 
+个人设置 → **语音识别**可为本账号选择 OpenAI 或阿里云，选择保存在服务端。新转写与显式重试使用最新选择；已在途请求保留原提供方、模型与计时。未保存选择的账号沿用实例 `TRANSCRIPTION_PROVIDER`。选择服务不会配置密钥、模型或端点；未配置的服务仍安全不可用。
+
+In account settings, open **语音识别** to select OpenAI or DashScope for this account. New recognition and explicit retries use the saved choice; in-flight requests retain their original provider, model and timing. Accounts without a preference inherit `TRANSCRIPTION_PROVIDER`. Selecting a provider does not provision credentials, models or endpoints; an unconfigured provider stays unavailable.
+
 录音转写把一次录完的语音变成文字；持续通话是另外的 Live 服务，Codex CLI 登录也不会自动提供任何语音 API 密钥。两种录音提供方均可选、通常按供应商规则收费；不配 key/模型时安全不可用，基础文字任务不受影响。
 
 ## OpenAI 文件转写 / file transcription

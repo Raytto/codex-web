@@ -73,6 +73,11 @@ export class StorageHost {
       if(!initialize('storage_host_schema',()=>this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='storage_items'").get()))throw new Error('storage_migration_required');
     }catch(error){this.db.close();throw error;}
     this.catalog=new StorageCatalog(this.db);
+    if(this.catalog.local24h){
+      const activation=JSON.parse(String(this.db.prepare("SELECT value_json FROM storage_scan_state WHERE name='local-protection-policy'").get()!.value_json));
+      if(activation.instanceId!==this.policy.instanceId)throw new Error('storage_policy_instance_mismatch');
+      this.policy.finalReadback=true;this.policy.graceMs=86_400_000;
+    }
     const allowedLegacy=(process.env.STORAGE_LEGACY_REMOTE_ROOTS??'').split(',').map(s=>s.trim()).filter(Boolean);
     const interval=options.background?Number(process.env.STORAGE_BACKGROUND_REQUEST_INTERVAL_MS??1000):0;
     if(options.background && (!Number.isSafeInteger(interval)||interval<250||interval>60_000))throw new Error('storage_background_interval_invalid');
@@ -240,6 +245,7 @@ export class StorageHost {
     const files=rows.slice(0,200).map(r=>({accountId:userId,fileId:r.id,name:r.display_name,path:JSON.parse(String(r.locator_json)).path,
       bytes:r.logical_bytes??null,sha256:r.sha256??null,version:r.current_version??null,generation:r.generation??null,state:r.state??'local',
       cloud:r.current_version?this.db.prepare(`SELECT c.remote_drive,c.remote_path FROM storage_version_chunks vc JOIN storage_chunks c ON c.id=vc.chunk_id WHERE vc.version_id=? ORDER BY vc.ordinal`).all(r.current_version):[],
+      localProtection:this.catalog.local24h?{hours:24,finalCloudReadbackRequired:true}:undefined,
       restore:r.kind==='native-history'?{tool:'pp_agent_storage',action:'native',id:this.db.prepare("SELECT r.ref_id FROM storage_references r JOIN storage_native_units u ON u.id=r.ref_id WHERE r.version_id=? AND r.kind='native-unit' AND u.state!='stale' ORDER BY u.rowid DESC LIMIT 1").get(r.current_version)?.ref_id}:{tool:'pp_agent_storage',action:'restore',id:r.id},blocked:r.blocked_reason??null}));
     const body=JSON.stringify({format:'pp-storage-directory-v1',originalFiles:false,files,complete:rows.length<=200,next:rows.length>200?(rootKey==='native'?{tool:'pp_agent_storage',action:'native'}:{tool:'pp_agent_storage',action:'list',root:rootKey,after:rows[199].id}):null},null,2)+'\n';
     if(Buffer.byteLength(body)>8*1024**2)throw new Error('storage_directory_index_budget');

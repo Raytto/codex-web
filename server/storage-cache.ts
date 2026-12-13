@@ -44,6 +44,7 @@ export function nativeWarmCopies(host:StorageHost,blocked:CacheIssue[]=[]){
  * own real three-day quarantine. Physical high-water limits also account for
  * these quarantines rather than claiming upload/isolation released bytes. */
 export async function enforceWarmCacheBudget(host:StorageHost,maxItems=32,reserve?:()=>boolean){
+ if(host.catalog.local24h)return {warmBytes:null,beforeWarmBytes:null,isolated:0,physicalReleasedBytes:0,blocked:[] as CacheIssue[],delegatedToFinalQueue:true};
  let attempted=0;const attempt=()=>attempted<maxItems&&(!reserve||reserve())&&++attempted>0;
  const entries:Array<{item:StorageItem;bytes:number}>=[],blocked:CacheIssue[]=[];let warmBytes=0;
  for(const item of host.db.prepare(`SELECT i.* FROM storage_items i JOIN storage_versions v ON v.id=i.current_version

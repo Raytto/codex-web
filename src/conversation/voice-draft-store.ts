@@ -5,6 +5,7 @@ export type VoiceDraftRecord = {
   conversationId: string | null;
   pendingPromptId?: string | null;
   projectId: string | null;
+  openingRequestId?: string;
   draftText: string;
   opportunityBaseRevision?: number;
   quoteExcerpt: string;
@@ -22,7 +23,7 @@ export type VoiceDraftRecord = {
 };
 
 const DATABASE_NAME = "codex-web-voice-drafts";
-const DATABASE_VERSION = 1;
+const DATABASE_VERSION = 2;
 const STORE_NAME = "drafts";
 export const VOICE_DRAFT_RETENTION_MS = 24 * 60 * 60_000;
 
@@ -43,8 +44,13 @@ function openDatabase(): Promise<IDBDatabase> {
         store.createIndex("account_scope_conversation", ["accountId", "scope", "conversationId"]);
         store.createIndex("updated_at", "updatedAt");
       }
+      const store = request.transaction!.objectStore(STORE_NAME);
+      if (!store.indexNames.contains("openingRequestId")) store.createIndex("openingRequestId", "openingRequestId");
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      request.result.onversionchange = () => request.result.close();
+      resolve(request.result);
+    };
     request.onerror = () => reject(request.error ?? new Error("无法打开本地语音草稿存储。"));
     request.onblocked = () => reject(new Error("本地语音草稿存储被其他页面占用。"));
   });
@@ -86,10 +92,28 @@ export async function listVoiceDrafts(accountId: string): Promise<VoiceDraftReco
   } finally { database.close(); }
 }
 
-export async function getVoiceDraft(accountId: string, scope: string, conversationId: string | null): Promise<VoiceDraftRecord | null> {
-  const candidates = (await listVoiceDrafts(accountId)).filter(row => row.scope === scope && row.conversationId === conversationId);
+export async function getVoiceDraft(accountId: string, scope: string, conversationId: string | null, openingRequestId?: string): Promise<VoiceDraftRecord | null> {
+  const candidates = (await listVoiceDrafts(accountId)).filter(row => row.scope === scope && row.conversationId === conversationId
+    && (conversationId !== null || row.openingRequestId === openingRequestId));
   candidates.sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
   return candidates[0] ?? null;
+}
+
+/** Update only unbound recordings for this exact creation receipt in one write transaction. */
+export async function bindOpeningVoiceDraft(accountId: string, requestId: string, conversationId: string): Promise<void> {
+  const database = await openDatabase();
+  try {
+    const transaction = database.transaction(STORE_NAME, "readwrite");
+    const cursor = transaction.objectStore(STORE_NAME).index("openingRequestId").openCursor(requestId);
+    cursor.onsuccess = () => {
+      if (!cursor.result) return;
+      const row = cursor.result.value as VoiceDraftRecord;
+      if (row.accountId === accountId && row.openingRequestId === requestId && row.conversationId === null)
+        cursor.result.update({ ...row, conversationId });
+      cursor.result.continue();
+    };
+    await transactionDone(transaction);
+  } finally { database.close(); }
 }
 
 export async function deleteVoiceDraft(id: string): Promise<void> {

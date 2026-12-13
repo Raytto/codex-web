@@ -1,8 +1,32 @@
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { validateCompletionEvidence } from "./workflow-store.js";
 /** Host-only, configured allowlist. Never accepts arbitrary paths from the model. */
 export function verifyWorkflowEvidence(raw: unknown, roots: Record<string,string> = JSON.parse(process.env.WORKFLOW_RELEASE_ROOTS_FILE ? fs.readFileSync(process.env.WORKFLOW_RELEASE_ROOTS_FILE,"utf8") : process.env.WORKFLOW_RELEASE_ROOTS || "{}")): void {
+  const request=raw as { kind?:string; releases?:Array<{instance:string;requestId:number;sha:string}> } | null;
+  if (request?.kind==="validation_wait") {
+    if (!Array.isArray(request.releases) || !request.releases.length) throw new Error("缺少发布身份");
+    for (const release of request.releases) {
+      const root=roots[release.instance];
+      if (!root || !Number.isSafeInteger(release.requestId) || release.requestId<1) throw new Error("发布身份无效");
+      const file=path.join(root,`${release.requestId}.json`);
+      if (!fs.lstatSync(file).isFile()) throw new Error("发布回执不可用");
+      const receipt=JSON.parse(fs.readFileSync(file,"utf8"));
+      if (!/^[a-f0-9]{40}$/.test(release.sha) || receipt.request!==release.requestId || receipt.target_sha!==release.sha || !["pending_acceptance","cleaned"].includes(receipt.phase))
+        throw new Error("发布尚未安全退出");
+      if (receipt.phase==="pending_acceptance") {
+        if (path.basename(root)!=="artifacts") throw new Error("等待受管发布退出回执");
+        const db = new DatabaseSync(path.join(root,"..","state.sqlite"), {readOnly:true});
+        try {
+          const result = db.prepare("SELECT status,target_sha,finished_at FROM deployment_requests WHERE id=?").get(release.requestId);
+          if (result?.status!=="deployed" || result.target_sha!==release.sha || !result.finished_at)
+            throw new Error("部署控制器尚未确认发布退出");
+        } finally { db.close(); }
+      }
+    }
+    return;
+  }
   const e=validateCompletionEvidence(raw);
   if(e.kind!=='deployment')return;
   for(const value of e.releases as unknown[]){

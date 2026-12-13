@@ -114,11 +114,19 @@ test("new cross-layer schema changes are versioned and idempotent", (context) =>
     { version: 2026120103, name: "stream-checkpoint-reference-index" },
     { version: 2026120501, name: "voice-action-slots" },
     { version: 2026120502, name: "waiting-steer-actions" },
+    { version: 2026121001, name: "message-final-choice-binding" },
+    { version: 2026121002, name: "conversation-creation-receipts" },
+    { version: 2026121003, name: "storage-final-verification-queue" },
+    { version: 2026121101, name: "workflow-validation-waits" },
   ]);
   assert.deepEqual((first.sqlite.prepare("PRAGMA table_info(personal_memory_runs)").all() as Array<{name:string}>).filter(column => ["provider", "reasoning_effort", "runtime_verified"].includes(column.name)).map(column => column.name), ["provider", "reasoning_effort", "runtime_verified"]);
   const chunkEpoch=first.sqlite.prepare("SELECT updated_at FROM storage_scan_state WHERE name='file-chunk-policy-v2'").get()!.updated_at;
+  assert.equal(first.sqlite.prepare("SELECT 1 FROM storage_scan_state WHERE name='local-protection-policy'").get(),undefined,'schema migration must not activate any instance policy');
+  first.sqlite.prepare("INSERT INTO storage_final_queue(kind,subject_id,user_id,queued_at,attempt_at,next_attempt_at,failures,error) VALUES('file','fixture','fixture',1,2,3,1,'interrupted')").run();
   first.close();
   const reopened = new AppDatabase(root, undefined, false);
+  assert.equal(reopened.sqlite.prepare("SELECT 1 FROM storage_scan_state WHERE name='local-protection-policy'").get(),undefined);
+  assert.deepEqual({...reopened.sqlite.prepare("SELECT attempt_at,next_attempt_at,failures,error FROM storage_final_queue WHERE subject_id='fixture'").get()},{attempt_at:2,next_attempt_at:3,failures:1,error:'interrupted'});
   assert.equal(reopened.sqlite.prepare("SELECT updated_at FROM storage_scan_state WHERE name='file-chunk-policy-v2'").get()!.updated_at,chunkEpoch);
   assert.equal((reopened.sqlite.prepare("SELECT count(*) AS value FROM schema_migrations").get() as { value: number }).value, migrations.length);
   assert.ok((reopened.sqlite.prepare("PRAGMA table_info(conversation_voice_state)").all() as Array<{name:string}>).some(column => column.name === "delegated_seq"));

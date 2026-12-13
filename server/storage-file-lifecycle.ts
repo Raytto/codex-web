@@ -1,3 +1,4 @@
+import {assertFinalProof} from './storage-final-proof.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -76,6 +77,13 @@ export class StorageFileLifecycle {
     return safeStorageMember(this.resolveRoot(item.user_id,loc.root),loc.path);
   }
   private lock(item:StorageItem):()=>void{return fileLock(path.join(this.isolationRoot,'.locks'),item.id);}
+  private assertEventPartition(item:StorageItem,sha256:string):void {
+    if(!this.catalog.local24h || item.kind!=='events')return;
+    const batch=this.catalog.db.prepare('SELECT sha256 FROM storage_event_batches WHERE item_id=? AND user_id=?').get(item.id,item.user_id);
+    // Generated history is an immutable projection, not an editable user file.
+    // Keep unexpected local edits and the old history binding for diagnosis.
+    if(!batch || batch.sha256!==sha256)throw new Error('storage_event_local_content_changed');
+  }
   private manifest(version:StorageVersion):FileManifest {
     if(!version.verified_at || !version.manifest_json || crypto.createHash('sha256').update(version.manifest_json).digest('hex')!==version.manifest_sha256)throw new Error('storage_manifest_unverified');
     const m=JSON.parse(version.manifest_json) as FileManifest;
@@ -86,12 +94,14 @@ export class StorageFileLifecycle {
   async archive(userId:string,itemId:string,options:{cachePressure?:boolean;expectedVersion?:string}={}):Promise<StorageReplica> {
     let item=this.catalog.item(userId,itemId);const release=this.lock(item);
     try{
-      const eligible=(value:StorageItem)=>this.catalog.due(value) || Boolean(options.cachePressure && value.usage_not_before<=this.catalog.now() && value.current_version
-        && this.catalog.version(userId,value.current_version).restored_at && value.last_used_at+15*60_000<=this.catalog.now());
+      const eligible=(value:StorageItem)=>this.catalog.due(value) || Boolean(this.catalog.local24h && JSON.parse(value.locator_json).root==='native-snapshots'
+        && value.current_version && this.catalog.finalDeadline(value,this.catalog.version(userId,value.current_version))<=this.catalog.now()
+        && this.catalog.db.prepare("SELECT 1 FROM storage_references r JOIN storage_native_units n ON n.id=r.ref_id WHERE r.kind='native-unit' AND r.user_id=? AND r.version_id=? AND n.verified_at IS NOT NULL").get(userId,value.current_version)) || Boolean(options.cachePressure && value.usage_not_before<=this.catalog.now() && value.current_version
+        && this.catalog.version(userId,value.current_version).restored_at && value.last_used_at+(this.catalog.local24h?86_400_000:15*60_000)<=this.catalog.now());
       item=this.catalog.item(userId,itemId);if(!eligible(item))throw new Error('storage_not_due');
       const expected=options.expectedVersion?this.catalog.version(userId,options.expectedVersion):null;
       if(expected && (expected.item_id!==item.id || item.current_version!==expected.id || !expected.verified_at))throw new Error('storage_source_changed_since_verification');
-      const cached=options.cachePressure && item.current_version?this.catalog.version(userId,item.current_version):null;
+      const cached=(options.cachePressure || this.catalog.local24h) && item.current_version?this.catalog.version(userId,item.current_version):null;
       const source=this.source(item);
       // Resume a process exit after rename without requiring the source to exist.
       if(item.current_version){
@@ -105,23 +115,35 @@ export class StorageFileLifecycle {
       }
       this.guard(item,source);
       settleStandaloneSqlite(source);
+      if(this.catalog.local24h && item.kind==='events')this.assertEventPartition(item,sha256Path(source));
       // A native family has already published an immutable recovery manifest.
       // SQLite may fold a newly committed WAL here; never isolate that newer
       // generation under the family's earlier cloud proof.
-      if(expected && (fileFingerprint(fs.lstatSync(source))!==expected.source_fingerprint || sha256Path(source)!==expected.sha256))throw new Error('storage_source_changed_since_verification');
-      const before=fs.lstatSync(source),accessRevision=item.revision;
-      const archived=await this.chunks.archiveFile(userId,source,{firstSeenAt:item.enrolled_at});
-      if(expected && (archived.fingerprint!==expected.source_fingerprint || archived.sha256!==expected.sha256))throw new Error('storage_source_changed_since_verification');
-      if(cached && (cached.sha256!==archived.sha256 || cached.logical_bytes!==archived.bytes))throw new Error('storage_cache_copy_changed');
+      if(expected && ((!this.catalog.local24h && fileFingerprint(fs.lstatSync(source))!==expected.source_fingerprint) || sha256Path(source)!==expected.sha256))throw new Error('storage_source_changed_since_verification');
+      const before=fs.lstatSync(source);
+      if(this.catalog.local24h && cached?.restored_at && before.mtimeMs>item.last_used_at){
+        // A real filesystem write can precede delivery of its observer marker.
+        // Record that evidence, never the scan time or a synthetic expiry.
+        this.catalog.touch(userId,itemId,'write',Math.min(Math.floor(before.mtimeMs),this.catalog.now()));
+        item=this.catalog.item(userId,itemId);if(!eligible(item))throw new Error('storage_rewarm_write_protection');
+      }
+      const accessRevision=item.revision;
+      // A rewarm can change inode/mtime without changing content. Reuse the
+      // exact immutable version only after a full local SHA, never size alone.
+      const reuse=this.catalog.local24h && cached?.verified_at && before.size===cached.logical_bytes && sha256Path(source)===cached.sha256?cached:null;
+      const archived=reuse?{sha256:reuse.sha256,bytes:reuse.logical_bytes,fingerprint:fileFingerprint(before),chunks:this.catalog.db.prepare(`SELECT c.* FROM storage_version_chunks vc JOIN storage_chunks c ON c.id=vc.chunk_id WHERE vc.version_id=? ORDER BY vc.ordinal`).all(reuse.id) as Parameters<StorageCatalog['verifyVersion']>[3]}
+        :await this.chunks.archiveFile(userId,source,{firstSeenAt:item.enrolled_at});
+      if(expected && ((!this.catalog.local24h && archived.fingerprint!==expected.source_fingerprint) || archived.sha256!==expected.sha256))throw new Error('storage_source_changed_since_verification');
+      if(!this.catalog.local24h && cached && (cached.sha256!==archived.sha256 || cached.logical_bytes!==archived.bytes))throw new Error('storage_cache_copy_changed');
       // Reads and writers can proceed during upload; any real use aborts eviction.
       item=this.catalog.item(userId,itemId);
       if(item.revision!==accessRevision || !eligible(item) || fileFingerprint(fs.lstatSync(source))!==archived.fingerprint)throw new Error('storage_source_or_usage_changed');
       this.guard(item,source);
       if(fileFingerprint(fs.lstatSync(source))!==archived.fingerprint)throw new Error('storage_source_changed_after_guard');
-      const version=this.catalog.registerVersion(userId,itemId,archived);
+      const version=reuse??this.catalog.registerVersion(userId,itemId,archived);
       const manifest:FileManifest={format:'pp-storage-file-v1',userId,itemId,versionId:version.id,name:item.display_name,
         locator:JSON.parse(item.locator_json),sha256:archived.sha256,bytes:archived.bytes,mode:before.mode&0o777,uid:before.uid,gid:before.gid,chunks:archived.chunks.map(c=>c.id)};
-      this.catalog.verifyVersion(userId,version.id,manifest,archived.chunks);
+      if(!reuse)this.catalog.verifyVersion(userId,version.id,manifest,archived.chunks);
       // A restored file has a new inode/fingerprint, hence a new generation.
       // Preserve its cache provenance across that generation and crash retries.
       if(cached?.restored_at)this.catalog.db.prepare('UPDATE storage_versions SET restored_at=? WHERE id=?').run(cached.restored_at,version.id);
@@ -151,6 +173,33 @@ export class StorageFileLifecycle {
       },'storage_file_isolate');
     }catch(e){this.catalog.block(userId,itemId,e instanceof Error?e.message:'storage_archive_failed');throw e;}
     finally{release();}
+  }
+  /** Upload changed warm bytes without moving or deleting the protected source.
+   * Admission is idle/process guarded; no cold timestamp is manufactured. */
+  async prepareRewarm(userId:string,itemId:string):Promise<string>{
+    let item=this.catalog.item(userId,itemId);const release=this.lock(item);
+    try{
+      if(!this.catalog.local24h||!item.current_version)throw new Error('storage_rewarm_provenance_missing');
+      const prior=this.catalog.version(userId,item.current_version);
+      if(!prior.restored_at||!prior.verified_at)throw new Error('storage_rewarm_provenance_missing');
+      const source=this.source(item);this.guard(item,source);settleStandaloneSqlite(source);
+      const stat=fs.lstatSync(source),fingerprint=fileFingerprint(stat);
+      if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1)throw new Error('storage_source_not_exclusive_regular_file');
+      const sha=sha256Path(source);
+      this.assertEventPartition(item,sha);
+      if(stat.mtimeMs>item.last_used_at){this.catalog.touch(userId,itemId,'write',Math.min(Math.floor(stat.mtimeMs),this.catalog.now()));item=this.catalog.item(userId,itemId);}
+      if(sha===prior.sha256&&stat.size===prior.logical_bytes)return prior.id;
+      const revision=item.revision,data=await this.chunks.archiveFile(userId,source,{firstSeenAt:item.enrolled_at});
+      this.guard(item,source);const fresh=this.catalog.item(userId,itemId);
+      if(fresh.current_version!==prior.id||fresh.revision!==revision||data.fingerprint!==fingerprint||fileFingerprint(fs.lstatSync(source))!==fingerprint)throw new Error('storage_rewarm_source_changed');
+      const version=this.catalog.registerVersion(userId,itemId,data);
+      const m:FileManifest={format:'pp-storage-file-v1',userId,itemId,versionId:version.id,name:item.display_name,locator:JSON.parse(item.locator_json),
+        sha256:data.sha256,bytes:data.bytes,mode:stat.mode&0o777,uid:stat.uid,gid:stat.gid,chunks:data.chunks.map(c=>c.id)};
+      this.catalog.verifyVersion(userId,version.id,m,data.chunks);
+      this.catalog.db.prepare('UPDATE storage_versions SET restored_at=? WHERE id=?').run(prior.restored_at,version.id);
+      this.catalog.audit(userId,itemId,version.id,'rewarm_changed_version_uploaded',0,{priorVersion:prior.id,sourceKept:true,protectUntil:this.catalog.finalDeadline(this.catalog.item(userId,itemId),this.catalog.version(userId,version.id))});
+      return version.id;
+    }finally{release();}
   }
   async restore(userId:string,itemId:string,evidence:UsageEvidence):Promise<string> {
     let item=this.catalog.item(userId,itemId);const release=this.lock(item);let temporary='';
@@ -193,17 +242,27 @@ export class StorageFileLifecycle {
     if(!stat.isFile() || stat.nlink!==1 || stat.size!==m.bytes || sha256Path(r.path)!==m.sha256)throw new Error('storage_replica_changed');
     this.guard(item,r.path);
   }
+  checkPurge(replica:StorageReplica):void {
+    const v=this.catalog.version(replica.user_id,replica.version_id),item=this.catalog.item(replica.user_id,v.item_id);
+    if(replica.released_at!==null)return;
+    if(replica.isolated_at===null || (this.catalog.local24h?this.catalog.finalDeadline(item,v):replica.isolated_at+this.chunks.policy.graceMs)>this.catalog.now())throw new Error('storage_replica_in_grace');
+    if(fs.existsSync(replica.path))this.validateReplica(item,v,replica);
+    else if(replica.state!=='releasing')throw new Error('storage_replica_missing_unexplained');
+    assertFinalProof(this.catalog,item.user_id,v.id);
+  }
   purge(replica:StorageReplica):number {
     const v=this.catalog.version(replica.user_id,replica.version_id),item=this.catalog.item(replica.user_id,v.item_id),release=this.lock(item);
     try{
       const r=this.catalog.db.prepare('SELECT * FROM storage_replicas WHERE id=? AND user_id=?').get(replica.id,replica.user_id) as StorageReplica;
       if(r.released_at!==null)return 0;
-      if(r.isolated_at===null || r.isolated_at+this.chunks.policy.graceMs>this.catalog.now())throw new Error('storage_replica_in_grace');
+      if(r.isolated_at===null || (this.catalog.local24h?this.catalog.finalDeadline(item,v):r.isolated_at+this.chunks.policy.graceMs)>this.catalog.now())throw new Error('storage_replica_in_grace');
       this.manifest(v);
+      assertFinalProof(this.catalog,item.user_id,v.id);
       if(!fs.existsSync(r.path)){
         if(r.state!=='releasing')throw new Error('storage_replica_missing_unexplained');
       }else{
         this.validateReplica(item,v,r);
+        assertFinalProof(this.catalog,item.user_id,v.id);
         this.catalog.db.prepare("UPDATE storage_replicas SET state='releasing' WHERE id=?").run(r.id);
         fs.unlinkSync(r.path);syncDirectory(path.dirname(r.path));
       }

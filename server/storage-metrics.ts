@@ -45,7 +45,7 @@ export function measureStorage(host:StorageHost,input:{stateRoot:string;sharedRo
   for(const root of disjointStorageRoots(roots))localBytes+=allocated(root);
   for(const item of host.db.prepare("SELECT * FROM storage_items WHERE user_id=? AND scope!='backup-material'").iterate(id) as IterableIterator<StorageItem>){
     try{const source=host.source(item);if(!fs.existsSync(source))continue;const st=fs.lstatSync(source);if(!st.isFile()||st.isSymbolicLink())continue;
-      const due=item.last_used_at+item.retention_days*STORAGE_DAY;if(due<=now){backlogBytes+=st.size;oldestDueAt=Math.min(oldestDueAt??due,due);}
+      const due=host.catalog.usageDeadline(item);if(due<=now){backlogBytes+=st.size;oldestDueAt=Math.min(oldestDueAt??due,due);}
       if(item.current_version && host.catalog.version(id,item.current_version).restored_at)hotBytes+=st.blocks*512;
     }catch{/* Unmapped or unknown paths stay visible through inventory issues. */}
   }
@@ -64,6 +64,10 @@ export function measureStorage(host:StorageHost,input:{stateRoot:string;sharedRo
    isolatedAllocatedBytes:isolatedBytes,releasedAllocatedBytes:scalar("SELECT COALESCE(SUM(bytes),0) n FROM storage_audit WHERE user_id=? AND action='physically_released'"),
    backlogLogicalBytes:backlogBytes,oldestDueAt,hotAllocatedBytes:hotBytes,
    nativeWarmHistoryLogicalBytes:nativeCopies.filter(v=>v.userId===id).reduce((n,v)=>n+v.historyLogicalBytes,0),restore,
+   localProtectionPolicy:host.catalog.local24h?'cloud-readback-24h-v1':'legacy-isolation-v1',
+   finalQueue:host.catalog.local24h?host.db.prepare('SELECT kind,state,COUNT(*) objects,MIN(next_attempt_at) nextAttemptAt,MIN(queued_at) oldestQueuedAt FROM storage_final_queue WHERE user_id=? GROUP BY kind,state').all(id):null,
+   pendingUploadChunks:host.db.prepare('SELECT COUNT(*) chunks,COALESCE(SUM(plaintext_bytes),0) plaintextBytes,COALESCE(SUM(ciphertext_bytes),0) ciphertextBytes FROM storage_chunk_uploads WHERE user_id=?').get(id),
+   stageCountsOverlap:true,
    lastSuccessfulArchiveAt:host.db.prepare("SELECT MAX(at) at FROM storage_audit WHERE user_id=? AND action='isolated'").get(id)!.at,
    blocked:host.db.prepare('SELECT reason,COUNT(*) n,MIN(first_seen_at) firstSeenAt FROM storage_issues WHERE user_id=? AND resolved_at IS NULL GROUP BY reason').all(id)};
   const growth:Record<string,unknown>={};for(const days of [7,30]){

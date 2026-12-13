@@ -17,7 +17,7 @@ export function mountStorageAutomation(api:Router,db:AppDatabase,authenticate:(r
    const version=item.current_version?catalog.version(item.user_id,item.current_version):null;
    let local=false,physical:string|null=null;try{local=fs.existsSync(absolute(item,options.roots));physical=absolute(item,item.user_id===options.roots.hostUserId?options.hostRoots:options.roots);}catch{/* internal snapshot/unknown root stays explicit */}
    return {id:item.id,name:item.display_name,path:physical,locator:JSON.parse(item.locator_json),bytes:version?.logical_bytes??null,sha256:version?.sha256??null,
-     version:version?.id??null,state:pending.has(item.id)?'restoring':local?'local':version?.verified_at?'cold':'unavailable',blockedReason:item.blocked_reason};
+     version:version?.id??null,localProtection:catalog.local24h?{hours:24,notBefore:version?.verified_at?catalog.finalDeadline(item,version):null,finalCloudReadbackRequired:true}:undefined,state:pending.has(item.id)?'restoring':local?'local':version?.verified_at?'cold':'unavailable',blockedReason:item.blocked_reason};
  };
  api.post('/automation/jobs/:jobId/storage',async(req,res)=>{
   const job=authenticate(req);if(!job)return res.status(401).json({error:'任务凭据无效或已经结束。'});
@@ -29,6 +29,7 @@ export function mountStorageAutomation(api:Router,db:AppDatabase,authenticate:(r
    if(args.action==='context')return res.json({actions:{list:{query:'optional filename substring',after:'optional item ID',root:'optional logical root from a directory index'},lookup:{id:'item ID or registered file ID',path:'or exact original path'},restore:{id:'item ID from lookup/list'},
     native:{id:'optional immutable native unit ID: omit to list, supply to restore its exact parent/child family'},
     events:{jobId:'owned job ID',afterSeq:'exclusive sequence cursor (default 0)',limit:'1–200 (default 100)',batchId:'optional: read full original JSONL bytes of this batch',offsetBytes:'byte cursor for batchId; decode bodyBase64, continue nextOffsetBytes until done'}},
+    localProtection:catalog.local24h?{hours:24,firstColdIdleDays:[15,30,60],finalCloudReadbackRequired:true}:undefined,
     rule:'索引仅包含目录信息。读原文件前 restore；state=restoring 时按 retryAfterSeconds 重试。只恢复指定文件，不创建替代文件。',conversationId:conversation.id});
    if(args.action==='native'){
     const rows=typeof args.id==='string'?db.sqlite.prepare('SELECT * FROM storage_native_units WHERE id=? AND user_id=?').all(args.id,user)

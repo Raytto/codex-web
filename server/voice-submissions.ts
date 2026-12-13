@@ -239,6 +239,7 @@ export class VoiceSubmissionService {
       if (inFlight) await inFlight;
       const recognized = this.db.getVoiceTranscriptionByClientRecordingId(row.user_id, row.client_recording_id);
       if (recognized && (recognized.submitted_at || (recognized.conversation_id && recognized.conversation_id !== row.conversation_id))) throw new VoiceSubmissionError("该录音已经发送或属于其他会话。");
+      const provider = this.db.getTranscriptionProvider(row.user_id, this.config.transcriptionProvider);
       const text = recognized?.raw_text ?? await this.transcription.transcribe(path.basename(temporary), {
         purpose: "composer", draftText: [pending.content, pending.quote_excerpt].filter(Boolean).join("\n"), attachmentNames: pending.files.map(f => f.original_name),
         attachments: pending.files.map(f => ({ name: f.original_name, filePath: resolveInside(workspace, f.relative_path), mimeType: f.mime_type, size: f.size })),
@@ -247,7 +248,7 @@ export class VoiceSubmissionService {
         keywordSelection: selection.diagnostics,
         excludedTerms: this.db.suppressedVoiceLexiconTerms(row.user_id, conversation.project_id),
         personalizedTerms: ["Codex Web", ...lexicon.lines],
-      }, { signal: controller.signal, onUsage: seconds => { usageSeconds = seconds; } });
+      }, { provider, signal: controller.signal, onUsage: seconds => { usageSeconds = seconds; } });
       if (!text.trim()) throw new Error("没有识别到清晰语音，请重试。");
       const current = this.get(row.user_id, row.client_recording_id);
       if (current?.state !== "processing" || !this.db.getPendingPrompt(pending.id) || !this.db.getConversationForUser(row.conversation_id, row.user_id)) return;
@@ -256,7 +257,7 @@ export class VoiceSubmissionService {
       this.db.sqlite.exec("BEGIN IMMEDIATE");
       try {
         if (!recognized) this.db.createVoiceTranscription({ id: row.id, userId: row.user_id, clientRecordingId: row.client_recording_id, conversationId: row.conversation_id,
-          projectId: conversation.project_id, rawText: text, ...transcriptionIdentity(this.config), usageSeconds, selectedTermIds: lexicon.ids, audio });
+          projectId: conversation.project_id, rawText: text, ...transcriptionIdentity(this.config, provider), usageSeconds, selectedTermIds: lexicon.ids, audio });
         // Move the original transcript onto the queue's durable audio. Keep
         // its provider, usage and ID; do not bill or link a second recognition.
         if (recognized) this.db.sqlite.prepare("UPDATE voice_transcriptions SET conversation_id=?,project_id=?,audio_relative_path=?,audio_mime_type=?,audio_bytes=?,audio_sha256=?,audio_storage_state='local' WHERE id=?")

@@ -191,7 +191,7 @@ export function currentFinalChoices(db: AppDatabase, conversation: ConversationR
     conversation.workflow_state === 'queued' || conversation.workflow_state === 'closing') return null;
   const job = db.getLatestJobForConversation(conversation.id);
   if (job?.status !== 'completed' || engineForModel(job.agent_model) !== 'codex') return null;
-  const message = db.sqlite.prepare(`SELECT id,role,content,created_at FROM messages
+  const message = db.sqlite.prepare(`SELECT id,role,content,created_at,final_choice_json FROM messages
     WHERE conversation_id=? AND is_internal=0 ORDER BY created_at DESC,rowid DESC LIMIT 1`).get(conversation.id);
   if (message?.role !== 'assistant' || message.id !== conversation.latest_reply_message_id || String(message.created_at) < job.created_at) return null;
   const content = String(message.content).trim();
@@ -199,6 +199,14 @@ export function currentFinalChoices(db: AppDatabase, conversation: ConversationR
   if (badge && ['处理中','已中断'].includes(badge[1])) return null;
   const done = db.sqlite.prepare("SELECT json_extract(payload,'$.messageId') AS id FROM job_events WHERE job_id=? AND event_type='done' ORDER BY seq DESC LIMIT 1").get(job.id);
   if (done?.id && done.id !== message.id) return null;
+  if (db.getActiveJobForConversation(conversation.id) ||
+    db.sqlite.prepare('SELECT 1 FROM pending_prompts WHERE conversation_id=? LIMIT 1').get(conversation.id)) return null;
+  if (message.final_choice_json) {
+    const binding = JSON.parse(String(message.final_choice_json));
+    const questions = choiceQuestions([binding.question]);
+    if (binding.jobId !== job.id || binding.state !== 'pending' || !questions.length) return null;
+    return { jobId: job.id, messageId: String(message.id), questions };
+  }
   const [last, prior] = feedback(db, job.id);
   const matching = last?.stage.detail?.trim() === content ? last.stage : null;
   // Older published jobs have no result ID in the done event. Their cached
@@ -243,8 +251,7 @@ export function currentFinalChoices(db: AppDatabase, conversation: ConversationR
       }
     }
   }
-  if (!questions.length || db.getActiveJobForConversation(conversation.id) ||
-    db.sqlite.prepare('SELECT 1 FROM pending_prompts WHERE conversation_id=? LIMIT 1').get(conversation.id)) return null;
+  if (!questions.length) return null;
   return { jobId: job.id, messageId: String(message.id), questions };
 }
 

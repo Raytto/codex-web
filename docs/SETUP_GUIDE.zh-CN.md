@@ -133,3 +133,5 @@ The minimum installation commands remain unchanged. Before an existing-site
 upgrade, follow [the November 28 checklist](UPGRADE_20261128.md) for additive
 continuation/callback/reply migrations, bounded transcription, recovery files and
 rollback. Optional integrations retain empty credentials and explicit setup.
+
+2026-12-13：基础安装命令与环境模板不变。个人设置新增按账号的语音识别选择；可选24小时存储策略须单独授权激活。参见[升级与验证](UPGRADE_20261213.md)。

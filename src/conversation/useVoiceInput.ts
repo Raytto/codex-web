@@ -7,6 +7,7 @@ import { deleteVoiceDraft, getVoiceDraft, purgeExpiredVoiceDrafts, requestPersis
 export type UseVoiceInputOptions = {
   accountId?: string | null;
   persistDraft?: boolean;
+  openingRecording?: { requestId: string; projectId: string | null; request?: ReturnType<typeof api.createConversation> };
   draftScope?: string;
   conversationId?: string | null;
   pendingPromptId?: string | null;
@@ -98,6 +99,9 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
   const timerRef = useRef<number | null>(null);
   const limitTimerRef = useRef<number | null>(null);
   const discardRef = useRef(false);
+  const plannedStopRef = useRef(false);
+  const interruptedRef = useRef(false);
+  const openingRecordingRef = useRef(options.openingRecording);
   const sendAfterRef = useRef(false);
   const waveformRef = useRef<HTMLCanvasElement>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -138,9 +142,9 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
     setDraftStorageError("");
     void purgeExpiredVoiceDrafts()
       .catch(() => undefined)
-      .then(() => getVoiceDraft(accountId, scope, conversationId))
+      .then(() => getVoiceDraft(accountId, scope, conversationId, options.openingRecording?.requestId))
       .then((draft) => {
-        if (cancelled) return;
+        if (cancelled || activeDraftRef.current || recorderRef.current) return;
         pendingDraftRef.current = draft;
         setPendingDraft(draft);
       })
@@ -149,7 +153,7 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       })
       .finally(() => { if (!cancelled) setDraftRestoring(false); });
     return () => { cancelled = true; };
-  }, [options.accountId, options.conversationId, options.draftScope, options.persistDraft]);
+  }, [options.accountId, options.conversationId, options.draftScope, options.persistDraft, options.openingRecording?.requestId]);
 
   const release = useCallback(() => {
     if (timerRef.current !== null) window.clearInterval(timerRef.current);
@@ -223,6 +227,20 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
     try {
       await saveDraftRecord(draft);
       if (!ownsSubmission()) return;
+      if (draft.openingRequestId && !draft.conversationId) {
+        const original = openingRecordingRef.current;
+        const created = await ((original?.requestId === draft.openingRequestId && original.request)
+          || api.createConversation(draft.projectId ?? undefined, true, draft.openingRequestId));
+        if (!ownsSubmission()) return;
+        session.conversationId = created.conversation.id;
+        draft = { ...draft, conversationId: session.conversationId };
+        await saveDraftRecord(draft);
+        if (!ownsSubmission()) return;
+      }
+      if (interruptedRef.current && current.persistDraft) {
+        interruptedRef.current = false;
+        throw new Error("录音已中断。已保留采集到的语音，可重试识别。");
+      }
       if (callbacks.onQueueRecording) {
         await callbacks.onQueueRecording(draft);
       } else if (callbacks.onUploadRecording) {
@@ -257,7 +275,8 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
         transcriptionPendingPromptIdRef.current = session.pendingPromptId ?? null;
         setTranscriptionPendingPromptId(session.pendingPromptId ?? null);
         const text = appendTranscript(session.draftText, result.text);
-        callbacks.onTranscript?.(result.text, result.transcriptionId, session);
+        await callbacks.onTranscript?.(result.text, result.transcriptionId, session);
+        if (!ownsSubmission()) return;
         if (draft.sendAfterTranscription) {
           if (sessionCallbacksRef.current?.onSendAfterTranscription) sessionCallbacksRef.current.onSendAfterTranscription(text, nextIds, session);
           else callbacks.onSendAfterTranscription?.(text, nextIds, session);
@@ -284,6 +303,8 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       handingOffRef.current = false;
       setUploading(false);
       setUploadProgress(null);
+      if (openingRecordingRef.current) openingRecordingRef.current.request = undefined;
+      interruptedRef.current = false;
       const message = reason instanceof Error ? reason.message : "语音识别失败，请重试。";
       const failed = { ...draft, conversationId: session.conversationId, status: "retryable" as const, retryCount: draft.retryCount + 1, lastError: message, updatedAt: new Date().toISOString() };
       activeDraftRef.current = failed;
@@ -328,7 +349,8 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
     chunksRef.current = [];
     if (blob.size === 0) {
       setNotice("");
-      setError("没有录到声音，请重试。");
+      setError(interruptedRef.current ? "录音已中断，尚未采集到可恢复的声音。请检查麦克风后重试。" : "没有录到声音，请重试。");
+      setUploading(false);
       changeState("idle");
       setElapsed(0);
       sessionRef.current = null;
@@ -350,7 +372,8 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       scope: current.draftScope ?? "main-composer",
       conversationId: session.conversationId,
       pendingPromptId: session.pendingPromptId ?? null,
-      projectId: null,
+      projectId: openingRecordingRef.current?.projectId ?? null,
+      openingRequestId: openingRecordingRef.current?.requestId,
       draftText: session.draftText,
       quoteExcerpt: session.quoteExcerpt,
       attachmentNames: session.attachmentNames,
@@ -372,7 +395,7 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
 
   const start = useCallback(async () => {
     const current = optionsRef.current;
-    if (current.disabled || state !== "idle" || pendingDraftRef.current || acquiringRef.current) return;
+    if (current.disabled || recorderRef.current || state !== "idle" || pendingDraftRef.current || acquiringRef.current) return;
     setError("");
     setNotice("");
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
@@ -408,6 +431,9 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       recorderRef.current = recorder;
       chunksRef.current = [];
       discardRef.current = false;
+      plannedStopRef.current = false;
+      interruptedRef.current = false;
+      openingRecordingRef.current = current.openingRecording ? { ...current.openingRecording } : undefined;
       sendAfterRef.current = false;
       sessionRef.current = {
         clientRecordingId: crypto.randomUUID(),
@@ -425,19 +451,23 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
         onSendAfterTranscription: current.onSendAfterTranscription,
       };
       recorder.ondataavailable = (event) => { if (event.data.size > 0) chunksRef.current.push(event.data); };
-      recorder.onerror = () => {
-        discardRef.current = true;
-        setError("录音中断，请检查麦克风权限后重试。");
-        if (recorder.state === "recording") recorder.stop();
-        release();
-        sessionRef.current = null;
-        sessionCallbacksRef.current = null;
-        changeState("idle");
+      const interrupt = () => {
+        if (discardRef.current || plannedStopRef.current || interruptedRef.current || recorderRef.current !== recorder) return;
+        interruptedRef.current = true;
+        sendAfterRef.current = false;
+        setError("录音已中断，请停止讲话。正在保存已采集的语音。");
+        changeState("transcribing");
+        if (recorder.state !== "inactive") recorder.stop();
       };
-      // Safari can dispatch `stop` before the final encoded chunk has been
-      // delivered. Defer assembly by a tick so the terminal Blob includes the
-      // container footer and final dataavailable event.
-      recorder.onstop = () => window.setTimeout(() => void process(recorder.mimeType || mimeType || "audio/webm"), 0);
+      recorder.onerror = interrupt;
+      for (const track of (stream.getAudioTracks?.() ?? stream.getTracks())) track.addEventListener?.("ended", interrupt, { once: true });
+      // Safari may deliver the final encoded chunk just after the stop event.
+      recorder.onstop = () => {
+        interrupt();
+        window.setTimeout(() => {
+          if (recorderRef.current === recorder) void process(recorder.mimeType || mimeType || "audio/webm");
+        }, 0);
+      };
       recorder.start(250);
       recordingStartedAtRef.current = Date.now();
       setElapsed(0);
@@ -459,6 +489,7 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       if (current.maxDurationMs && current.maxDurationMs > 0) {
         limitTimerRef.current = window.setTimeout(() => {
           if (recorder.state !== "recording") return;
+          plannedStopRef.current = true;
           sendAfterRef.current = false;
           setNotice(current.maxDurationMs === 10 * 60 * 1000 ? "已达到 10 分钟录音上限，正在识别…" : "已达到录音上限，正在识别…");
           if (recorder.state === "recording") recorder.requestData();
@@ -497,11 +528,12 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
     if (state !== "recording" || recorderRef.current?.state !== "recording") return;
     // Freeze text/quote/attachments as they are at Send, not when recording began.
     const current = optionsRef.current;
-    if (sessionRef.current && sessionRef.current.conversationId === (current.conversationId ?? null)
+    if (sessionRef.current && (sessionRef.current.conversationId === (current.conversationId ?? null) || (openingRecordingRef.current && !sessionRef.current.conversationId))
       && (sessionRef.current.pendingPromptId ?? null) === (current.pendingPromptId ?? null)) {
       sessionRef.current = { ...sessionRef.current, draftText: current.draftText, quoteExcerpt: current.quoteExcerpt ?? "", attachmentNames: (current.attachmentNames ?? []).slice(0, 12) };
       sessionCallbacksRef.current = { onUploadRecording: current.onUploadRecording, onQueueRecording: current.onQueueRecording, onTranscript: current.onTranscript, onSendAfterTranscription: current.onSendAfterTranscription, onSendRecording: current.onSendRecording };
     }
+    plannedStopRef.current = true;
     sendAfterRef.current = sendAfterTranscription;
     setUploading(true);
     recorderRef.current.requestData();
@@ -568,9 +600,15 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
   useEffect(() => () => {
     acquisitionRef.current += 1;
     acquiringRef.current = false;
-    discardRef.current = true;
     sendAfterRef.current = false;
-    if (recorderRef.current?.state === "recording") recorderRef.current.stop();
+    const recorder = recorderRef.current;
+    if (recorder?.state === "recording") {
+      if (optionsRef.current.persistDraft && !discardRef.current) {
+        interruptedRef.current = true;
+        plannedStopRef.current = true;
+      } else discardRef.current = true;
+      recorder.stop();
+    }
     release();
   }, [release]);
 

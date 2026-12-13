@@ -1,10 +1,11 @@
+import {assertFinalProof} from './storage-final-proof.js';
 import { releaseEventBases } from "./job-event-stream.js";
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { StorageCatalog } from './storage-catalog.js';
-import type { StorageFileLifecycle } from './storage-file-lifecycle.js';
+import {safeStorageMember,type FileManifest,type StorageFileLifecycle} from './storage-file-lifecycle.js';
 import { STORAGE_DAY } from './storage-lifecycle-policy.js';
 
 type Event = {seq:number;event_type:string;payload:string;created_at:string};
@@ -18,13 +19,29 @@ function digest(db:DatabaseSync,jobId:string,first:number,last:number):{sha256:s
   return {sha256:hash.digest('hex'),count};
 }
 
+/** Pending batches remain work even after their source rows were pruned by an
+ * interrupted older pass. Old failures get one attempt ahead of fresh backlog;
+ * real attempt/issue timestamps prevent a broken job monopolising every tick. */
+export function eventArchiveCandidates(catalog:StorageCatalog,max:number):Array<{id:string;user_id:string}> {
+  const now=catalog.now();
+  return catalog.db.prepare(`SELECT j.id,c.user_id FROM jobs j JOIN conversations c ON c.id=j.conversation_id
+    LEFT JOIN storage_issues i ON i.scope='events' AND i.source_key=j.id AND i.resolved_at IS NULL
+    LEFT JOIN storage_scan_state s ON s.name='events-attempt:'||j.id
+    WHERE c.deleted_at IS NULL AND c.deletion_state='active' AND j.status NOT IN ('running','queued')
+    AND (EXISTS(SELECT 1 FROM storage_event_batches b WHERE b.job_id=j.id AND b.deleted_at IS NULL)
+      OR EXISTS(SELECT 1 FROM job_events e WHERE e.job_id=j.id AND e.created_at<?))
+    ORDER BY CASE WHEN i.last_seen_at<? AND COALESCE(s.updated_at,0)<? THEN 0 ELSE 1 END,
+      MAX(COALESCE(i.last_seen_at,0),COALESCE(s.updated_at,0)),j.created_at LIMIT ?`)
+    .all(new Date(now-30*STORAGE_DAY).toISOString(),now-STORAGE_DAY,now-STORAGE_DAY,max) as Array<{id:string;user_id:string}>;
+}
+
 /** One bounded, consistent date/job slice. No event is deleted here, and the
  * independent sequence watermark is already installed by the DB migration. */
 export function prepareEventBatch(catalog:StorageCatalog,jobId:string,directory:string,budgetBytes=1024**2):Batch|null {
   const old=catalog.db.prepare('SELECT * FROM storage_event_batches WHERE job_id=? AND deleted_at IS NULL ORDER BY created_at LIMIT 1').get(jobId) as Batch|undefined;
-  if(old)return old;
   const job=catalog.db.prepare(`SELECT j.status,c.user_id,c.deleted_at,c.deletion_state FROM jobs j JOIN conversations c ON c.id=j.conversation_id WHERE j.id=?`).get(jobId);
   if(!job || job.deleted_at || job.deletion_state!=='active' || ['running','queued'].includes(String(job.status)))throw new Error('storage_event_job_not_terminal');
+  if(old){if(old.user_id!==job.user_id)throw new Error('storage_event_owner_mismatch');return old;}
   if(budgetBytes<1024 || budgetBytes>512*1024**2)throw new Error('storage_event_batch_budget');
   budgetBytes=Math.min(budgetBytes,1024**2);
   fs.mkdirSync(directory,{recursive:true,mode:0o700});const id=crypto.randomUUID(),file=path.join(directory,`${id}.jsonl`);
@@ -72,22 +89,51 @@ export function prepareEventBatch(catalog:StorageCatalog,jobId:string,directory:
   }finally{fs.closeSync(fd);if(!finished)fs.unlinkSync(file);}
 }
 
-export async function archiveEventBatch(lifecycle:StorageFileLifecycle,batch:Batch):Promise<number> {
+export async function archiveEventBatch(lifecycle:StorageFileLifecycle,batch:Batch,options:{verifyExisting?:(userId:string,versionId:string)=>Promise<void>;beforePrune?:()=>void}={}):Promise<number> {
   const catalog=lifecycle.catalog;
   try{
     if(batch.deleted_at)return 0;
-    const replica=await lifecycle.archive(batch.user_id,batch.item_id),version=catalog.version(batch.user_id,replica.version_id);
+    const item=catalog.item(batch.user_id,batch.item_id),locator=JSON.parse(item.locator_json);
+    if(locator.root!=='events' || locator.path!==`${batch.id}.jsonl`)throw new Error('storage_event_locator_mismatch');
+    const source=safeStorageMember(lifecycle.resolveRoot(batch.user_id,'events'),locator.path);
+    const cached=item.current_version?catalog.version(batch.user_id,item.current_version):null;
+    let version;
+    if(options.verifyExisting && cached?.verified_at && !fs.existsSync(source)){
+      // A generic file pass may already have archived and released the local
+      // JSONL. Reuse only the exact immutable version, with a current cloud and
+      // portable recovery proof; never upload or download successful bytes again.
+      if(cached.state==='error' || cached.item_id!==batch.item_id || cached.sha256!==batch.sha256
+        || !cached.manifest_json || crypto.createHash('sha256').update(cached.manifest_json).digest('hex')!==cached.manifest_sha256)throw new Error('storage_event_archive_mismatch');
+      const manifest=JSON.parse(cached.manifest_json) as FileManifest;
+      if(manifest.format!=='pp-storage-file-v1' || manifest.userId!==batch.user_id || manifest.itemId!==batch.item_id || manifest.versionId!==cached.id
+        || manifest.sha256!==batch.sha256 || manifest.bytes!==cached.logical_bytes || JSON.stringify(manifest.locator)!==item.locator_json)throw new Error('storage_event_archive_mismatch');
+      if(!catalog.due(item))throw new Error('storage_not_due');lifecycle.guard(item,source);
+      await options.verifyExisting(batch.user_id,cached.id);version=cached;
+    }else{
+      const replica=await lifecycle.archive(batch.user_id,batch.item_id);version=catalog.version(batch.user_id,replica.version_id);
+    }
     if(!version.verified_at || version.sha256!==batch.sha256)throw new Error('storage_event_archive_mismatch');
     // Cloud retention and local retention are independent. Backup points and
     // recovery checkpoints may pin this immutable version beyond 180 days.
     catalog.reference(batch.user_id,version.id,'event-retention',batch.id,batch.expires_at);
     if(catalog.db.prepare('SELECT 1 FROM job_recovery_checkpoints WHERE job_id=?').get(batch.job_id))catalog.reference(batch.user_id,version.id,'recovery-events',batch.job_id);
+    if(catalog.local24h){
+      try{assertFinalProof(catalog,batch.user_id,version.id);}catch(e){
+        if(['storage_final_protection_pending','storage_final_readback_required'].includes((e as Error).message))return 0;
+        throw e;
+      }
+    }
     // Old batches may predate the bound. Refuse oversized destructive work;
     // retain originals and their verified cloud copy for operator reconciliation.
     if(batch.event_count>256 || version.logical_bytes>1024**2)throw new Error('storage_event_legacy_batch_requires_partition');
     return catalog.transaction(()=>{
-      const job=catalog.db.prepare('SELECT j.status,c.deleted_at,c.deletion_state FROM jobs j JOIN conversations c ON c.id=j.conversation_id WHERE j.id=?').get(batch.job_id);
-      if(!job || job.deleted_at || job.deletion_state!=='active' || ['running','queued'].includes(String(job.status)))throw new Error('storage_event_job_became_active');
+      options.beforePrune?.();
+      const currentItem=catalog.item(batch.user_id,batch.item_id);
+      assertFinalProof(catalog,batch.user_id,version.id);
+      lifecycle.guard(currentItem,source);
+      if(!catalog.due(currentItem) || currentItem.current_version!==version.id)throw new Error('storage_source_or_usage_changed');
+      const job=catalog.db.prepare('SELECT j.status,c.user_id,c.deleted_at,c.deletion_state FROM jobs j JOIN conversations c ON c.id=j.conversation_id WHERE j.id=?').get(batch.job_id);
+      if(!job || job.user_id!==batch.user_id || job.deleted_at || job.deletion_state!=='active' || ['running','queued'].includes(String(job.status)))throw new Error('storage_event_job_became_active');
       const current=digest(catalog.db,batch.job_id,batch.first_seq,batch.last_seq);
       if(current.count && (current.sha256!==batch.sha256 || current.count!==batch.event_count))throw new Error('storage_event_rows_changed');
       const high=catalog.db.prepare('SELECT high_water FROM job_event_sequences WHERE job_id=?').get(batch.job_id);

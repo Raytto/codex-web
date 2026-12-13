@@ -1,4 +1,6 @@
 import { browserStorage } from "./browser-storage";
+import { bindOpeningVoiceDraft } from "./conversation/voice-draft-store";
+import { forgetOpeningDraft, readOpeningDraft, writeOpeningDraft } from "./conversation/openingDraft";
 import { DraftAttachmentLabel, DraftImagePreview, type DraftAttachment } from "./conversation/DraftImagePreview";
 import { replyStatusDescription, parseReplyStatus } from "../server/reply-status";
 import { ReplyStatusLink } from "./reply-status-label";
@@ -34,11 +36,12 @@ import { createPortal } from "react-dom";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
-  Archive, ArrowUp, BookOpen, Bot, Check, ChevronDown, CircleAlert, Clock, Download, Eye, File as FileIcon, FileImage, FileText, Folder, FolderArchive, FolderOpen, Gauge, HardDrive,
+  Archive, ArrowUp, AudioLines, BookOpen, Bot, Check, ChevronDown, CircleAlert, Clock, Download, Eye, File as FileIcon, FileImage, FileText, Folder, FolderArchive, FolderOpen, Gauge, HardDrive,
   Copy, CornerUpLeft, GripVertical, KeyRound, LayoutDashboard, LoaderCircle, LogOut, Menu, Mic, Minus, Monitor, MonitorUp, Moon, MoreHorizontal, Paperclip, Pause, Pencil, Pin, PinOff, Play, Plus, RefreshCw, RotateCcw, Search, Settings2, Share2, Square, SquarePen, Sun,
   Trash2, X,
 } from "lucide-react";
-import { api, BASE_PATH, fileThumbnailUrl, fileUrl, isApiErrorStatus, resumableUploadEndpoint, resumableUploadHeaders, setCsrf, type AgentOptions, type ComposerDraft, type Conversation, type ConversationActivity, type ConversationDetail, type ConversationPage, type DeploymentPhase, type Executor, type FileShareState, type Job, type JobEvent, type MaintenancePhase, type PendingPrompt, type Project, type ProjectDirectoryPage, type ReaderAnnotation, type ReasoningEffort, type RemoteWorkerBootstrap, type Session, type SystemStatus, type WakePlan, type WorkFile } from "./api";
+import { TranscriptionProviderDialog } from "./transcription-provider-setting";
+import { api, ApiError, BASE_PATH, fileThumbnailUrl, fileUrl, isApiErrorStatus, resumableUploadEndpoint, resumableUploadHeaders, setCsrf, type AgentOptions, type ComposerDraft, type Conversation, type ConversationActivity, type ConversationDetail, type ConversationPage, type DeploymentPhase, type Executor, type FileShareState, type Job, type JobEvent, type MaintenancePhase, type PendingPrompt, type Project, type ProjectDirectoryPage, type ReaderAnnotation, type ReasoningEffort, type RemoteWorkerBootstrap, type Session, type SystemStatus, type WakePlan, type WorkFile } from "./api";
 import { filePreviewIdFromPath, filePreviewUrl, fileReaderKind, isBrowserPreviewable, isLocalMarkdownUrl, publicFilePreviewIdFromPath, remoteMessageFileReferences, resolveMessageFileLink } from "./file-links";
 import { sanitizeAgentMarkdown } from "./agent-content";
 import { chooseComposerPrimaryAction } from "./composer-action";
@@ -998,6 +1001,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [projectConversationPages, setProjectConversationPages] = useState<Record<string, ConversationPage>>({});
+  const [projectPageFailed, setProjectPageFailed] = useState<Record<string, boolean>>({});
   const [projectPageLoading, setProjectPageLoading] = useState<Record<string, boolean>>({});
   const [projectBodySearchLoading, setProjectBodySearchLoading] = useState<Record<string, boolean>>({});
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
@@ -1075,6 +1079,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     judgmentDirty.current=false;
     setJudgmentVisible(false);
     if (recurringDirty.current && !window.confirm("放弃周期任务尚未保存的修改？")) return false;
+    dismissOpeningComposer();
     recurringDirty.current = false; setRecurringView(null);
     cancelConversationLink();
     return true;
@@ -1108,7 +1113,10 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const [conversationDropTarget, setConversationDropTarget] = useState<{ id: string; placement: DropPlacement } | null>(null);
   const [conversationProjectDropTarget, setConversationProjectDropTarget] = useState<ConversationProjectDropTarget | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const composerScope = selectedId ?? `new:${activeProjectId ?? "default"}`;
+  const [openingScope, setOpeningScope] = useState<string | null>(null);
+  const openingScopeRef = useRef<string | null>(null);
+  const composerSessionKeys = useRef(new Map<string, string>());
+  const composerScope = selectedId ?? openingScope ?? `new:${activeProjectId ?? "default"}`;
   const [conversationSelectionReady, setConversationSelectionReady] = useState(false);
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [conversationLoad, setConversationLoad] = useState<{ id: string; state: "loading" | "restoring" | "waiting" | "error" } | null>(null);
@@ -1152,6 +1160,8 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const [selectionSaving, setSelectionSaving] = useState(false);
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
   const [nodeTransfersOpen, setNodeTransfersOpen] = useState(false);
+  const [transcriptionDialogOpen, setTranscriptionDialogOpen] = useState(false);
+  const transcriptionTrigger = useRef<HTMLButtonElement>(null);
   const [displaySettingsDialogOpen, setDisplaySettingsDialogOpen] = useState(false);
   const [archivedDialogOpen, setArchivedDialogOpen] = useState(false);
   const [personalMemoryDialogOpen, setPersonalMemoryDialogOpen] = useState(false);
@@ -1183,6 +1193,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const editingPendingRef = useRef<PendingPrompt | null>(editingPending);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   const projectConversationPagesRef = useRef(projectConversationPages);
+  const pageQueryRef = useRef(query);
   const projectSearchStateRef = useRef<Record<string, ProjectSearchState>>({});
   const projectSearchGenerationRef = useRef(0);
   const collapsedProjectsRef = useRef(collapsedProjects);
@@ -1221,7 +1232,10 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const handleRealtimeVoiceActivity = useCallback((active: boolean) => { realtimeVoiceActiveRef.current = active; setRealtimeVoiceActive(active); }, []);
   const instanceReloadDeferredRef = useRef(false);
   const conversationSelectionReadyRef = useRef(conversationRoute.explicit);
-  const creatingConversationProjectsRef = useRef(new Set<string>());
+  const creatingConversationProjectsRef = useRef(new Map<string, {
+    scope: string;
+    request?: ReturnType<typeof api.createConversation>;
+  }>());
   selectedIdRef.current = selectedId;
   editingPendingRef.current = editingPending;
   activeProjectIdRef.current = activeProjectId;
@@ -1254,7 +1268,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     const applySystemStatus = (status: SystemStatus): boolean => {
       if (serverInstanceIdRef.current && status.instanceId && serverInstanceIdRef.current !== status.instanceId) {
         serverInstanceIdRef.current = status.instanceId;
-        if (voiceInputActiveRef.current || realtimeVoiceActiveRef.current || instanceReloadDeferredRef.current || [...setSubmitting.entries()].some(([, busy]) => busy) || [...setDraftUploads.entries()].some(([, uploads]) => uploads.length > 0)) {
+        if (openingScopeRef.current || voiceInputActiveRef.current || realtimeVoiceActiveRef.current || instanceReloadDeferredRef.current || [...setSubmitting.entries()].some(([, busy]) => busy) || [...setDraftUploads.entries()].some(([, uploads]) => uploads.length > 0)) {
           instanceReloadDeferredRef.current = true;
           setInstanceReloadDeferred(true);
         } else {
@@ -1374,6 +1388,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   }
 
   function storeProjectConversationPage(projectId: string, page: ConversationPage): void {
+    setProjectPageFailed(current => current[projectId] ? { ...current, [projectId]: false } : current);
     projectConversationPagesRef.current = { ...projectConversationPagesRef.current, [projectId]: page };
     setProjectConversationPages((pages) => ({ ...pages, [projectId]: page }));
     if (activeProjectIdRef.current === projectId) {
@@ -1395,14 +1410,21 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       PROJECT_CONVERSATION_PAGE_SIZE,
       projectConversationPagesRef.current[projectId ?? ""]?.conversations.length ?? 0,
     );
+    const searchGeneration = projectSearchGenerationRef.current;
     const response = await api.conversations({
       projectId: session.projectMode ? projectId ?? undefined : undefined,
       query: requestedQuery,
       limit: session.projectMode ? projectLimit : queryRef.current ? 100 : conversationLimitRef.current,
       offset: 0,
+    }).catch(reason => {
+      if (session.projectMode && projectId && projectSearchGenerationRef.current === searchGeneration
+        && queryRef.current === requestedQuery && (projectPageGenerationRef.current[projectId] ?? 0) === pageGeneration) {
+        setProjectPageFailed(current => ({ ...current, [projectId]: true }));
+      }
+      throw reason;
     });
     // Refreshes started before an expansion, collapse or search cannot undo it.
-    if (queryRef.current !== requestedQuery || (session.projectMode && projectId && (
+    if (projectSearchGenerationRef.current !== searchGeneration || queryRef.current !== requestedQuery || (session.projectMode && projectId && (
       (projectPageGenerationRef.current[projectId] ?? 0) !== pageGeneration
       || (projectConversationPagesRef.current[projectId]?.conversations.length ?? 0) > projectLimit
     ))) return projectConversationPagesRef.current[projectId ?? ""]?.conversations ?? conversationsRef.current;
@@ -1637,6 +1659,9 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         draftCacheRef.current.set(id, restored);
         if (!cachedIsDirty) draftSyncedSignaturesRef.current.set(id, composerDraftSignature(restored.content, restored.quoteExcerpt));
         setDraftSaveState.for(id, cachedIsDirty ? "unsaved" : restored.composerDraft ? "saved" : "idle");
+        // The text may already be on screen. Setting the same value after
+        // hydration will not retrigger the normal input-change autosave.
+        if (cachedIsDirty && !wasEditing) void persistComposerDraft(id, restored.content, restored.quoteExcerpt).catch(() => undefined);
       } else {
         const localSignature = composerDraftSignature(inputRef.current, askAgentQuoteRef.current);
         const syncedSignature = draftSyncedSignaturesRef.current.get(id);
@@ -1662,7 +1687,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       setError(result.jobEvents.findLast((event) => event.message)?.message || (result.latestJob?.status === "interrupted" ? "本轮已中断，请确认后继续" : "任务处理失败"));
     }
     return result;
-  }, [applyActivitySnapshot, syncConversation]);
+  }, [applyActivitySnapshot, persistComposerDraft, syncConversation]);
 
   useEffect(() => {
     void api.projects().then((result) => {
@@ -1679,6 +1704,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         setConversationSelectionReady(true);
       }
       setProjectsLoaded(true);
+      if (active && !conversationRoute.explicit && readOpeningDraft(session.accountId!, active)) newConversation(active, true);
     }).catch((reason) => setError(reason instanceof Error ? reason.message : "项目加载失败"));
   }, [selectionStorageKeys.project]);
   function cancelConversationLink() {
@@ -1698,6 +1724,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       window.history.pushState(null, "", lastLocationRef.current);
       return;
     }
+    dismissOpeningComposer();
     const route = readConversationLocation(window.location.href);
     resolvingLinkRef.current = true;
     conversationSelectionReadyRef.current = true;
@@ -1892,27 +1919,31 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     // Every expanded folder needs a first page, including inactive projects.
     const snapshot = projects.filter((project) => !isProjectCollapsed(project.id));
     const snapshotIds = snapshot.map((project) => project.id);
-    const clearedPages = { ...projectConversationPagesRef.current };
-    for (const projectId of snapshotIds) delete clearedPages[projectId];
-    projectConversationPagesRef.current = clearedPages;
-    setProjectConversationPages(clearedPages);
+    const changedQuery = pageQueryRef.current !== query;
+    pageQueryRef.current = query;
+    if (changedQuery) {
+      projectConversationPagesRef.current = {};
+      setProjectConversationPages({});
+      setProjectPageFailed({});
+    }
     setProjectPageLoading((current) => {
       const next = { ...current };
       for (const project of projects) delete next[project.id];
       for (const projectId of snapshotIds) next[projectId] = true;
       return next;
     });
-    if (activeProjectIdRef.current && snapshotIds.includes(activeProjectIdRef.current)) {
+    if (changedQuery && activeProjectIdRef.current) {
       conversationsRef.current = [];
       setConversations([]);
       setConversationTotal(0);
       setConversationHasMore(false);
     }
     const timer = window.setTimeout(() => {
-      void Promise.all(snapshot.map(async (project) => {
+      const loadFirstPage = async (project: Project) => {
         const pageGeneration = projectPageGenerationRef.current[project.id] ?? 0;
         const publish = (batch: { conversations: Conversation[]; hasMore: boolean; total?: number; nextOffset?: number | null }) => {
-          if (cancelled || projectSearchGenerationRef.current !== searchGeneration || isProjectCollapsed(project.id)) return;
+          if (cancelled || projectSearchGenerationRef.current !== searchGeneration
+            || (projectPageGenerationRef.current[project.id] ?? 0) !== pageGeneration || isProjectCollapsed(project.id)) return;
           const page = retainProjectConversationPage({
             conversations: batch.conversations,
             total: batch.total ?? batch.conversations.length + (batch.hasMore ? 1 : 0),
@@ -1926,13 +1957,22 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
             ? await loadProjectSearchBatch(project.id, query, PROJECT_CONVERSATION_PAGE_SIZE, [], publish, searchGeneration, pageGeneration)
             : await api.conversations({ projectId: project.id, limit: PROJECT_CONVERSATION_PAGE_SIZE, offset: 0 });
           publish(batch);
-          return [project.id, batch] as const;
+        } catch {
+          if (!cancelled && (projectPageGenerationRef.current[project.id] ?? 0) === pageGeneration) {
+            setProjectPageFailed(current => ({ ...current, [project.id]: true }));
+          }
         } finally {
           if (!cancelled && projectSearchGenerationRef.current === searchGeneration) {
             setProjectPageLoading((current) => ({ ...current, [project.id]: false }));
           }
         }
-      })).then(async () => {
+      };
+      // Only the active folder can supply the default selection.
+      const activeId = activeProjectIdRef.current;
+      const active = snapshot.find(project => project.id === activeId);
+      const activeReady = active ? loadFirstPage(active) : Promise.resolve();
+      for (const project of snapshot) if (project.id !== activeId) void loadFirstPage(project);
+      void activeReady.then(async () => {
         if (cancelled || projectSearchGenerationRef.current !== searchGeneration) return;
         const activePage = activeProjectIdRef.current ? projectConversationPagesRef.current[activeProjectIdRef.current] : undefined;
         if (activeProjectIdRef.current && activePage) {
@@ -1965,7 +2005,9 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       if (document.visibilityState !== "visible") return;
       if (queryRef.current) return;
       if (session.projectMode) {
-        for (const project of projects) void refreshList(false, project.id).catch(() => undefined);
+        for (const project of projects) {
+          if (!isProjectCollapsed(project.id)) void refreshList(false, project.id).catch(() => undefined);
+        }
       } else {
         void refreshList().catch(() => undefined);
       }
@@ -1978,7 +2020,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     return () => window.removeEventListener("codex-web-models-changed", refreshModels);
   }, []);
   useEffect(() => {
-    if (!projectsLoaded) return;
+    if (!projectsLoaded || !conversationSelectionReady) return;
     let disposed = false;
     browserStorage.removeItem("codex-web:model");
     browserStorage.removeItem("codex-web:reasoning");
@@ -1991,7 +2033,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       }
     }).catch((reason) => { if (!disposed) setError(reason instanceof Error ? reason.message : "模型选项加载失败"); });
     return () => { disposed = true; };
-  }, [activeProjectId, selectedId, executorCatalogEpoch, projectsLoaded]);
+  }, [activeProjectId, selectedId, executorCatalogEpoch, projectsLoaded, conversationSelectionReady]);
   useLayoutEffect(() => {
     if (!conversationSelectionReady) return;
     if (conversationPollRef.current !== null) window.clearTimeout(conversationPollRef.current);
@@ -2050,7 +2092,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     };
   }, [askAgentQuote, editingPending, input, persistComposerDraft, selectedId, submitting]);
   useEffect(() => {
-    if (!instanceReloadDeferred) return;
+    if (!instanceReloadDeferred || openingScope) return;
     const currentDraftSignature = composerDraftSignature(input, askAgentQuote);
     if (!canApplyDeferredInstanceReload({
       voiceActive: voiceInputActive || realtimeVoiceActive,
@@ -2068,7 +2110,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     instanceReloadDeferredRef.current = false;
     setInstanceReloadDeferred(false);
     window.location.reload();
-  }, [askAgentQuote, draftSaveState, draftUploads.length, editingPending, files.length, input, instanceReloadDeferred, selectedId, submitting, voiceInputActive, realtimeVoiceActive]);
+  }, [askAgentQuote, draftSaveState, draftUploads.length, editingPending, files.length, input, instanceReloadDeferred, openingScope, selectedId, submitting, voiceInputActive, realtimeVoiceActive]);
   useEffect(() => () => {
     if (draftSaveTimerRef.current !== null) window.clearTimeout(draftSaveTimerRef.current);
     const conversationId = selectedId;
@@ -2345,6 +2387,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         limit: PROJECT_CONVERSATION_PAGE_SIZE,
         offset: current.nextOffset ?? current.conversations.length,
       });
+      if (projectSearchGenerationRef.current !== searchGeneration || queryRef.current !== requestedQuery) return;
       const known = new Set(current.conversations.map((conversation) => conversation.id));
       const conversations = [...current.conversations, ...result.conversations.filter((conversation) => !known.has(conversation.id))];
       const expandedPage = retainProjectConversationPage({ ...result, conversations }, projectId);
@@ -2364,8 +2407,9 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   }
 
   async function loadProjectPage(projectId: string, force = false) {
-    if ((!force && projectConversationPagesRef.current[projectId]) || projectPageRequestsRef.current.has(projectId)) return;
-    projectPageRequestsRef.current.add(projectId);
+    const requestKey = JSON.stringify([projectId, projectSearchGenerationRef.current, projectPageGenerationRef.current[projectId] ?? 0]);
+    if ((!force && projectConversationPagesRef.current[projectId]) || projectPageRequestsRef.current.has(requestKey)) return;
+    projectPageRequestsRef.current.add(requestKey);
     const searchGeneration = projectSearchGenerationRef.current;
     const pageGeneration = projectPageGenerationRef.current[projectId] ?? 0;
     const requestedQuery = queryRef.current;
@@ -2384,14 +2428,19 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
           nextOffset: batch.nextOffset ?? (batch.hasMore ? batch.conversations.length : null),
         }, projectId));
       };
+      if (searchQuery) delete projectSearchStateRef.current[projectId];
+      const limit = Math.max(PROJECT_CONVERSATION_PAGE_SIZE, projectConversationPagesRef.current[projectId]?.conversations?.length ?? 0);
       const batch = searchQuery
         ? await loadProjectSearchBatch(projectId, searchQuery, PROJECT_CONVERSATION_PAGE_SIZE, [], publish, searchGeneration, pageGeneration)
-        : await api.conversations({ projectId, limit: PROJECT_CONVERSATION_PAGE_SIZE, offset: 0 });
+        : await api.conversations({ projectId, limit, offset: 0 });
       publish(batch);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "项目任务加载失败");
+    } catch {
+      if (projectSearchGenerationRef.current === searchGeneration && queryRef.current === requestedQuery
+        && (projectPageGenerationRef.current[projectId] ?? 0) === pageGeneration) {
+        setProjectPageFailed(current => ({ ...current, [projectId]: true }));
+      }
     } finally {
-      projectPageRequestsRef.current.delete(projectId);
+      projectPageRequestsRef.current.delete(requestKey);
       if (projectSearchGenerationRef.current === searchGeneration
         && (projectPageGenerationRef.current[projectId] ?? 0) === pageGeneration
         && queryRef.current === requestedQuery) {
@@ -2428,7 +2477,14 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       projectPageGenerationRef.current[projectId] = (projectPageGenerationRef.current[projectId] ?? 0) + 1;
       resetProjectExpansion(projectId);
     } else {
-      void loadProjectPage(projectId, Boolean(queryRef.current));
+      if (queryRef.current) {
+        const pages = { ...projectConversationPagesRef.current };
+        delete pages[projectId];
+        projectConversationPagesRef.current = pages;
+        setProjectConversationPages(pages);
+        delete projectSearchStateRef.current[projectId];
+      }
+      void loadProjectPage(projectId, true);
     }
     if (queryRef.current) return; // Search expansion is temporary.
     const previousSave = projectCollapseSaveQueueRef.current.get(projectId) ?? Promise.resolve();
@@ -2451,9 +2507,15 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     });
   }
 
+  function dismissOpeningComposer() {
+    openingScopeRef.current = null;
+    setOpeningScope(null);
+  }
+
   function acceptManualConversationSelection() {
     // A user's selection supersedes startup restoration, including validation
     // that was already in flight when the user clicked a visible search hit.
+    dismissOpeningComposer();
     cancelConversationLink();
     conversationSelectionReadyRef.current = true;
     setConversationSelectionReady(true);
@@ -2995,6 +3057,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   }
 
   async function recoverMissingConversation(id: string) {
+    const navigationGeneration = linkGenerationRef.current;
     if (selectedIdRef.current !== id) return;
     const missingProjectId = retainedConversationRef.current?.id === id
       ? retainedConversationRef.current.project_id
@@ -3028,7 +3091,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     setError("");
 
     const items = await refreshList(false, missingProjectId ?? activeProjectIdRef.current, false).catch(() => remaining);
-    if (selectedIdRef.current !== null) return;
+    if (selectedIdRef.current !== null || openingScopeRef.current || navigationGeneration !== linkGenerationRef.current) return;
     const next = chooseSelectedConversation(null, items.filter((conversation) => conversation.id !== id));
     selectedIdRef.current = next;
     setSelectedId(next);
@@ -3175,33 +3238,80 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     return () => window.removeEventListener("codex-web-conversation-moved", moved);
   }, [refreshDetail, refreshList]);
 
-  async function newConversation(projectId = activeProjectIdRef.current ?? undefined) {
+  function newConversation(projectId = activeProjectIdRef.current ?? undefined, restoreOpening = false) {
+    const key = projectId ?? "__default__";
+    const openings = creatingConversationProjectsRef.current;
+    const saved = restoreOpening ? readOpeningDraft(session.accountId!, key) : null;
+    const existing = openings.get(key);
+    const opening = (restoreOpening || existing?.scope === openingScopeRef.current ? existing : undefined) ?? { scope: saved?.scope ?? `opening:${crypto.randomUUID()}` };
+    if (openingScopeRef.current === opening.scope && opening.request) return;
     if (!leaveRecurring()) return;
-    setParaVisible(false); setOpportunityVisible(false);
-    const creationKey = projectId ?? "__default__";
-    if (creatingConversationProjectsRef.current.has(creationKey)) return;
-    creatingConversationProjectsRef.current.add(creationKey);
-    setError("");
-    try {
-      if (projectId) {
-        if (projectId === activeProjectIdRef.current) {
-          queryRef.current = "";
-          setQuery("");
-        } else selectProject(projectId);
-        setCollapsedProjects((current) => ({ ...current, [projectId]: false }));
-      }
-      const result = await api.createConversation(projectId);
-      setSelectedModel(result.agentSelection.model); setReasoningEffort(result.agentSelection.reasoningEffort);
-      await refreshList(false, projectId ?? null);
-      retainedConversationRef.current = result.conversation;
-      selectedIdRef.current = result.conversation.id;
-      setSelectedId(result.conversation.id);
-      acceptManualConversationSelection();
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "新任务创建失败");
-    } finally {
-      creatingConversationProjectsRef.current.delete(creationKey);
+    // Finish saving any previous draft before the server looks for an empty
+    // conversation to reuse, including a dirty draft in the current project.
+    const previousId = selectedIdRef.current;
+    let flushed: Promise<unknown> = Promise.resolve();
+    if (previousId && !editingPendingRef.current && !composerMutationsRef.current.has(previousId) &&
+      (inputRef.current || askAgentQuoteRef.current) &&
+      composerDraftSignature(inputRef.current, askAgentQuoteRef.current) !== draftSyncedSignaturesRef.current.get(previousId)) {
+      flushed = persistComposerDraft(previousId, inputRef.current, askAgentQuoteRef.current);
     }
+    if (projectId && projectId !== activeProjectIdRef.current) selectProject(projectId);
+    acceptManualConversationSelection();
+    setParaVisible(false); setOpportunityVisible(false); setJudgmentVisible(false);
+    queryRef.current = ""; setQuery("");
+    if (projectId) setCollapsedProjects(current => ({ ...current, [projectId]: false }));
+    if (restoreOpening && saved) setInput.for(opening.scope, saved.content);
+    openings.set(key, opening);
+    writeOpeningDraft(session.accountId!, key, {scope:opening.scope, content:setInput.get(opening.scope)});
+    openingScopeRef.current = opening.scope;
+    setOpeningScope(opening.scope);
+    selectedIdRef.current = null; setSelectedId(null);
+    setSidebarOpen(false);
+    setError("");
+    if (opening.request) return;
+    opening.request = Promise.all([flushed, ...draftSaveQueuesRef.current.values()]).then(() => api.createConversation(projectId, true, opening.scope.slice("opening:".length))).then(result => {
+      const id = result.conversation.id;
+      const voiceBinding = bindOpeningVoiceDraft(session.accountId!, opening.scope.slice("opening:".length), id).catch(() => undefined);
+      const content = setInput.get(opening.scope);
+      const quoteExcerpt = setAskAgentQuote.get(opening.scope);
+      const attachments = setFiles.get(opening.scope);
+      composerSessionKeys.current.set(id, opening.scope);
+      if (setSubmitting.get(opening.scope)) setSubmitting.for(id, true);
+      if (!result.reused || content || quoteExcerpt || attachments.length) {
+        setInput.for(id, content);
+        setAskAgentQuote.for(id, quoteExcerpt);
+        setFiles.for(id, attachments);
+        draftCacheRef.current.set(id, { content, quoteExcerpt, composerDraft: null });
+        if (content || quoteExcerpt) void persistComposerDraft(id, content, quoteExcerpt).then(() => forgetOpeningDraft(session.accountId!, key, opening.scope)).catch(() =>
+          setError("新会话已创建，但草稿尚未同步。请在该会话重试。"));
+      }
+      if (openingScopeRef.current === opening.scope && !selectedIdRef.current && activeProjectIdRef.current === (projectId ?? null)) {
+        dismissOpeningComposer();
+        retainedConversationRef.current = result.conversation;
+        selectedIdRef.current = id; setSelectedId(id);
+        setSelectedModel(result.agentSelection.model); setReasoningEffort(result.agentSelection.reasoningEffort);
+      }
+      if (!content && !quoteExcerpt) void voiceBinding.then(() => forgetOpeningDraft(session.accountId!, key, opening.scope));
+      if (openings.get(key) === opening) openings.delete(key);
+      setInput.for(opening.scope, ""); setAskAgentQuote.for(opening.scope, ""); setFiles.for(opening.scope, []);
+      void refreshList(false, projectId ?? null).catch(reason => setError(reason instanceof Error ? reason.message : "任务列表刷新失败"));
+      return result;
+    }).catch(reason => {
+      opening.request = undefined;
+      setError(reason instanceof Error ? reason.message : "新任务创建失败，请重试新建");
+      throw reason;
+    });
+    void opening.request.catch(() => undefined);
+  }
+
+  function createForComposer() {
+    const opening = creatingConversationProjectsRef.current.get(activeProjectId ?? "__default__");
+    if (opening && opening.scope === composerScope) {
+      if (!opening.request) newConversation(activeProjectId ?? undefined);
+      if (opening.request) return opening.request;
+      throw new Error("新会话创建失败，请重试新建");
+    }
+    return api.createConversation(activeProjectId ?? undefined);
   }
 
   async function requestContextHandoff() {
@@ -3495,15 +3605,9 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     if (selected && !editingPendingRef.current) {
       inputRef.current = content;
       askAgentQuoteRef.current = quoteExcerpt;
-      setInput(content);
-      setAskAgentQuote(quoteExcerpt);
-      setDraftSaveState("unsaved");
+      setDraftSaveState.for(conversationId, "unsaved");
     }
-    try {
-      await persistComposerDraft(conversationId, content, quoteExcerpt, false, [transcriptionId]);
-    } catch (reason) {
-      if (selectedIdRef.current === conversationId) setError(reason instanceof Error ? reason.message : "语音转写草稿保存失败");
-    }
+    await persistComposerDraft(conversationId, content, quoteExcerpt, false, [transcriptionId]);
   }
 
   async function sendVoiceTranscription(conversationId: string | null, content: string, quoteExcerpt: string, voiceTranscriptionIds: string[]) {
@@ -3551,9 +3655,9 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     try {
       let id = context.conversationId;
       if (!id) {
-        const created = await api.createConversation(activeProjectId ?? undefined);
+        const created = await createForComposer();
         id = created.conversation.id; context.conversationId = id; targetId = id; setSubmitting.for(id, true);
-        if (selectedIdRef.current === null && activeProjectIdRef.current === activeProjectId) { selectedIdRef.current = id; setSelectedId(id); }
+        if (!openingScope && selectedIdRef.current === null && activeProjectIdRef.current === activeProjectId) { selectedIdRef.current = id; setSelectedId(id); }
       }
       finishMutation = beginComposerMutation(id);
       if (selectedIdRef.current === id && draftSaveTimerRef.current !== null) window.clearTimeout(draftSaveTimerRef.current);
@@ -3590,11 +3694,11 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     let targetId = selectedId;
     try {
       let id = selectedId;
-      const useComposerDraft = Boolean(id && !editingPending);
+      const useComposerDraft = Boolean((id || openingScope) && !editingPending);
       if (!id) {
-        const created = await api.createConversation(activeProjectId ?? undefined); id = created.conversation.id; targetId = id; setSubmitting.for(id, true);
-        if (selectedIdRef.current === null && activeProjectIdRef.current === activeProjectId) { setSelectedModel(created.agentSelection.model); setReasoningEffort(created.agentSelection.reasoningEffort); }
-        if (selectedIdRef.current === null && activeProjectIdRef.current === activeProjectId) { selectedIdRef.current = id; setSelectedId(id); }
+        const created = await createForComposer(); id = created.conversation.id; targetId = id; setSubmitting.for(id, true);
+        if (!openingScope && selectedIdRef.current === null && activeProjectIdRef.current === activeProjectId) { setSelectedModel(created.agentSelection.model); setReasoningEffort(created.agentSelection.reasoningEffort); }
+        if (!openingScope && selectedIdRef.current === null && activeProjectIdRef.current === activeProjectId) { selectedIdRef.current = id; setSelectedId(id); }
       }
       finishMutation = beginComposerMutation(id);
       if (editingPending) {
@@ -3613,6 +3717,12 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         if (useComposerDraft) {
           if (draftSaveTimerRef.current !== null) window.clearTimeout(draftSaveTimerRef.current);
           await draftSaveQueue(id);
+          // Files picked while the create response was pending started as local files.
+          if (files.length) {
+            const uploaded = await api.uploadConversationDraftFiles(id, files);
+            setComposerDraft.for(id, uploaded.composerDraft);
+            setFiles.for(id, []);
+          }
           await persistComposerDraft(id, message, askAgentQuote);
         }
         const result = await api.sendMessage(id, message, useComposerDraft ? [] : files, askAgentQuote, useComposerDraft, voiceTranscriptionIds);
@@ -3934,7 +4044,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const remoteFileFetchEnabled = Boolean(currentProject?.executor_id.startsWith("remote:"));
   const restoringConversationSelection = !conversationSelectionReady;
   const loadingConversation = restoringConversationSelection || Boolean(selectedId && !currentDetail);
-  const projectConversations = Object.values(projectConversationPages).flatMap((page) => page.conversations);
+  const projectConversations = Object.values(projectConversationPages).flatMap((page) => Array.isArray(page?.conversations) ? page.conversations : []);
   const selectedConversation = conversations.find((conversation) => conversation.id === selectedId)
     ?? projectConversations.find((conversation) => conversation.id === selectedId)
     ?? currentDetail?.conversation
@@ -4056,8 +4166,11 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
           <div className="sidebar-scroll-region"><div className="project-list" onScroll={() => { setProjectMenu(null); setProjectSectionMenu(null); setTaskMenu(null); }} onDragOver={projectListDragOver} onDrop={(event) => void dropProjectInList(event)}>
             {projects.map((project) => {
               const collapsed = query ? searchProjectCollapse.query === query && Boolean(searchProjectCollapse.values[project.id]) : Boolean(collapsedProjects[project.id]);
-              const page = projectConversationPages[project.id];
-              const initialTasksLoading = recurringLoading || (!page && projectPageLoading[project.id] !== false);
+              const storedPage = projectConversationPages[project.id];
+              const page = Array.isArray(storedPage?.conversations) ? storedPage : undefined;
+              const failed = projectPageFailed[project.id] || Boolean(storedPage && !page);
+              const initialTasksLoading = recurringLoading || (!page && !failed && projectPageLoading[project.id] !== false);
+              const retryPage = <div className="project-empty" role="status">{page ? "任务刷新失败" : "任务加载失败"}<button type="button" className="project-show-more" disabled={projectPageLoading[project.id]} onClick={() => void loadProjectPage(project.id, true)}>重试</button></div>;
               const conversationMoveCandidate = Boolean(draggedConversation && draggedConversation.projectId !== project.id);
               const conversationMoveReason = draggedConversation && conversationMoveCandidate
                 ? conversationProjectMoveBlockReason(draggedConversation, project, projects)
@@ -4104,12 +4217,12 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
                   </div>
                 </div>
                 {!collapsed && <div className="project-conversations" aria-busy={initialTasksLoading || Boolean(projectPageLoading[project.id])}>
-                  {initialTasksLoading ? <div className="list-loading" role="status"><LoaderCircle className="spin" size={14} /><span>{query ? "正在搜索…" : "正在加载…"}</span></div> : !page ? <div className="project-empty" role="status">任务加载失败<button type="button" className="project-show-more" onClick={() => void loadProjectPage(project.id)}>重试</button></div> : <>
+                  {initialTasksLoading ? <div className="list-loading" role="status"><LoaderCircle className="spin" size={14} /><span>{query ? "正在搜索…" : "正在加载…"}</span></div> : !page ? retryPage : <>
                   <RecurringSidebar tasks={recurringTasks.filter(task => task.project_id === project.id)} selected={recurringView?.projectId === project.id ? recurringView.taskId : null} onOpen={id => openRecurring(project.id, id)} />
-                  {page?.conversations.map((conversation) => conversationRow(conversation, project.id))}
-                  {projectPageLoading[project.id] && <div className="list-loading"><LoaderCircle className="spin" size={14} /><span>正在加载…</span></div>}
-                  {projectBodySearchLoading[project.id] && <div className="list-loading"><LoaderCircle className="spin" size={14} /><span>正在搜索正文…</span></div>}
-                  {!projectPageLoading[project.id] && !projectBodySearchLoading[project.id] && page && page.conversations.length === 0 && <div className="project-empty">{query ? "没有匹配任务" : "还没有任务"}</div>}
+                  {page.conversations.map((conversation) => conversationRow(conversation, project.id))}
+                  {failed && retryPage}
+                  {projectPageLoading[project.id] && <div className="list-loading" aria-live="polite"><LoaderCircle className="spin" size={14} /><span>{query ? "正在搜索…" : "正在加载…"}</span></div>}
+                  {!failed && !projectPageLoading[project.id] && page.conversations.length === 0 && <div className="project-empty">{query ? "没有匹配任务" : "还没有任务"}</div>}
                   {page?.hasMore && <button type="button" className="project-show-more" disabled={projectPageLoading[project.id]} onClick={() => void loadMoreProjectConversations(project.id)}>展开显示</button>}
                   </>}
                 </div>}
@@ -4132,6 +4245,10 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       <div className="account-area" ref={accountAreaRef}>
         {accountSettingsOpen && <section className="account-settings" aria-label="个人设置">
           <div className="account-settings-heading"><Settings2 size={15} /><strong>个人设置</strong></div>
+          <button ref={transcriptionTrigger} className="account-settings-archive" type="button" aria-haspopup="dialog" aria-expanded={transcriptionDialogOpen}
+            onClick={() => { setAccountSettingsOpen(false); setTranscriptionDialogOpen(true); }}>
+            <AudioLines size={16} /><span>语音识别</span>
+          </button>
           <button className="account-settings-archive display-settings-trigger" type="button" aria-haspopup="dialog" aria-expanded={displaySettingsDialogOpen} onClick={() => { setAccountSettingsOpen(false); setDisplaySettingsDialogOpen(true); }}><Settings2 size={16} /><span>显示设置</span></button>
           <button className="account-settings-archive" type="button" aria-haspopup="dialog" aria-expanded={featureSelectionOpen} onClick={() => { setAccountSettingsOpen(false); setFeatureSelectionOpen(true); }}><LayoutDashboard size={16} /><span>功能选择</span></button>
           {session.accountId === HOST_ROOT_ACCOUNT_ID && <button className="account-settings-archive" type="button" onClick={() => { setAccountSettingsOpen(false); setNodeTransfersOpen(true); }}><Share2 size={16} /><span>节点文件传输</span></button>}
@@ -4149,6 +4266,11 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         </div>
       </div>
       {featureSelectionOpen && createPortal(<FeatureSelectionDialog dotEligible={Boolean(session.dotEligible)} onClose={closeFeatureSelection} />, document.body)}
+      {transcriptionDialogOpen && <TranscriptionProviderDialog onBack={() => {
+        setTranscriptionDialogOpen(false);
+        setAccountSettingsOpen(true);
+        requestAnimationFrame(() => transcriptionTrigger.current?.focus({ preventScroll: true }));
+      }} />}
       {displaySettingsDialogOpen && <DisplaySettingsDialog
         chatFontSize={chatFontSize}
         fontSizeSaving={fontSizeSaving}
@@ -4363,8 +4485,13 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         !currentDetail.pendingPrompts.length && currentDetail.messages.at(-1)?.id === currentDetail.finalChoices.messageId &&
         <FinalChoices key={currentDetail.finalChoices.messageId} source={currentDetail.finalChoices}
           conversationId={currentDetail.conversation.id} refresh={() => reconcile(currentDetail.conversation.id)} />}
-      {conversationSelectionReady && !conversationLinkError && (!selectedId || !selectedConversation?.archived_at) && <ComposerSessions sessionKey={composerScope} onTransfersChange={setVoiceTransfers} accountId={session.accountId ?? null} input={input} setInput={setInput} askAgentQuote={askAgentQuote} onClearAskAgentQuote={() => setAskAgentQuote("")} focusRequest={composerFocusRequest} files={files} setFiles={setFiles} draftFiles={composerDraft?.files ?? []} draftUploads={draftUploads} draftSaveState={draftSaveState} sending={sending} submitting={submitting} pendingBusy={submitting || steering} selectionSaving={selectionSaving}
+      {conversationSelectionReady && !conversationLinkError && (!selectedId || !selectedConversation?.archived_at) && <ComposerSessions sessionKey={selectedId ? composerSessionKeys.current.get(selectedId) ?? selectedId : composerScope} focusOnMount={Boolean(openingScope)} onTransfersChange={setVoiceTransfers} accountId={session.accountId ?? null} input={input} setInput={value => {
+        setInput(value);
+        if (openingScope && openingScopeRef.current === openingScope) writeOpeningDraft(session.accountId!, activeProjectId ?? "__default__", {scope:openingScope, content:value});
+      }} askAgentQuote={askAgentQuote} onClearAskAgentQuote={() => setAskAgentQuote("")} focusRequest={composerFocusRequest} files={files} setFiles={setFiles} draftFiles={composerDraft?.files ?? []} draftUploads={draftUploads} draftSaveState={draftSaveState} sending={sending} submitting={submitting} pendingBusy={submitting || steering} selectionSaving={selectionSaving}
         conversationId={selectedId}
+        savedVoiceLinks={composerDraft?.voice_transcription_ids_json}
+        openingRecording={openingScope ? { requestId: openingScope.slice("opening:".length), projectId: activeProjectId, request: creatingConversationProjectsRef.current.get(activeProjectId ?? "__default__")?.request } : undefined}
         pendingPrompts={queuePrompts} editingPending={editingPending} removedEditingFileIds={removedEditingFileIds}
         agentOptions={agentOptions} selectedModel={selectedModel} reasoningEffort={reasoningEffort}
         onModelChange={changeModel} onReasoningChange={changeReasoning}
@@ -4376,7 +4503,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         onRemoveEditingFile={(fileId) => setRemovedEditingFileIds((current) => [...current, fileId])}
         onRestoreEditingFile={(fileId) => setRemovedEditingFileIds((current) => current.filter((id) => id !== fileId))}
         onVoiceActivityChange={(active) => { voiceInputActiveRef.current = active; setVoiceInputActive(active); }}
-        onVoiceTranscript={(conversationId, content, quoteExcerpt, transcriptionId) => { void persistVoiceDraft(conversationId, content, quoteExcerpt, transcriptionId); }}
+        onVoiceTranscript={persistVoiceDraft}
         onVoiceSendRecording={sendVoiceRecording}
         onVoiceSendAfterTranscription={(conversationId, content, quoteExcerpt, voiceTranscriptionIds) => { void sendVoiceTranscription(conversationId, content, quoteExcerpt, voiceTranscriptionIds); }}
         onSend={(message, voiceTranscriptionIds) => void send(message, voiceTranscriptionIds)} onCancel={job && selectedId ? () => void api.cancelConversation(selectedId).then(() => reconcile(selectedId)) : undefined} />}
@@ -5326,8 +5453,12 @@ function ProcessPanel({ activities, loading, runningModel, workflow, activeAttem
   const compact = idleWorkflow || ((queued || waitingForWorkflow) && !journal.length && !plan?.items?.length && !subagents.agents.length);
   const exitUnverified = workflow?.recovery?.phase === "exit_unverified";
   const pendingAcceptance = !activeAttempt && workflow?.recovery?.phase === "pending_acceptance";
-  const workflowTitle = exitUnverified ? "等待核验退出" : pendingAcceptance ? "发布待验收" : waitingForWorkflow ? "正在排队" : workflow?.state === "closing" ? "正在收尾" : workflow?.state === "blocked" ? "等待处理" : idleWorkflow ? "等待续跑或验收" : undefined;
-  const workflowHint = exitUnverified ? (workflow?.reason || "先核验旧执行退出，再恢复原任务；名额继续保留") : pendingAcceptance ? "发布已登记，仍需真实验收和收尾" : waitingForWorkflow ? (workflow?.waitingFor || (queueStatus?.label?.includes("完整修改任务") ? "前项验收收尾后自动开始" : queueStatus?.label || "排队中，获准后自动开始")) : workflow?.state === "closing" ? "确认执行结束后继续下一项" : workflow?.state === "blocked" ? (workflow.reason || workflow.phase || "本项尚未收尾，后续任务继续排队") : idleWorkflow ? "本项完成前，后续任务继续排队" : workflow && workflow.phase !== "执行中" ? workflow.phase : undefined;
+  const validation = workflow?.recovery?.validation;
+  const validationTitle = validation && (waitingForWorkflow || activeAttempt)
+    ? waitingForWorkflow ? validation.ready ? "验证已就绪，等待名额" : workflow?.phase
+      : validation.ready ? "正在验证" : "等待执行退出" : undefined;
+  const workflowTitle = validationTitle ?? (exitUnverified ? "等待核验退出" : pendingAcceptance ? "发布待验收" : waitingForWorkflow ? "正在排队" : workflow?.state === "closing" ? "正在收尾" : workflow?.state === "blocked" ? "等待处理" : idleWorkflow ? "等待续跑或验收" : undefined);
+  const workflowHint = validationTitle ? validation?.checkpoint : exitUnverified ? (workflow?.reason || "先核验旧执行退出，再恢复原任务；名额继续保留") : pendingAcceptance ? "发布已登记，仍需真实验收和收尾" : waitingForWorkflow ? (workflow?.waitingFor || (queueStatus?.label?.includes("完整修改任务") ? "前项验收收尾后自动开始" : queueStatus?.label || "排队中，获准后自动开始")) : workflow?.state === "closing" ? "确认执行结束后继续下一项" : workflow?.state === "blocked" ? (workflow.reason || workflow.phase || "本项尚未收尾，后续任务继续排队") : idleWorkflow ? "本项完成前，后续任务继续排队" : workflow && workflow.phase !== "执行中" ? workflow.phase : undefined;
 
   return <div className={`activity-card${compact ? " activity-compact" : ""}`} role="status" aria-live="polite">
     <div className="activity-title">{waitingForWorkflow || idleWorkflow ? <Clock size={17} /> : <LoaderCircle className="spin" size={17} />}<strong>{workflowTitle ?? (queued ? "正在排队" : retrying ? "正在自动重试" : "正在处理")}</strong><span title={workflow?.waitingFor || workflow?.reason || undefined}>{workflowHint ?? (queued ? (queueStatus?.label || (queueStatus?.jobsAhead ? `前面还有 ${queueStatus.jobsAhead} 个任务，完成后自动开始` : "即将自动开始")) : retrying ? latestStatus?.label : starting ? "正在准备执行" : (runningModel?.startsWith("claude:") ? "可引导或排队；引导在当前工具完成后处理" : runningModel?.startsWith("antigravity:") ? "阶段说明和具体操作会在下方实时更新" : runningModel ? "完成前持续保留，可随时引导" : "完成前持续保留，补充消息可加入队列"))}</span></div>
@@ -5652,8 +5783,11 @@ function ComposerSessions({ sessionKey, onTransfersChange, ...props }: Component
   </div>)}</>;
 }
 
-function Composer({ active = true, accountId, conversationId, input, setInput, askAgentQuote, onClearAskAgentQuote, focusRequest, files, setFiles, draftFiles, draftUploads, draftSaveState, sending, submitting, pendingBusy, selectionSaving, pendingPrompts, editingPending, removedEditingFileIds, agentOptions, selectedModel, reasoningEffort, onModelChange, onReasoningChange, onReorderPending, onEditPending, onDeletePending, onSteerPending, onRetryVoice, pendingActionMode, runningModel, runningEffort, queuedTarget, waitingForWake, onCancelPendingEdit, onAddFiles, onCancelDraftUpload, onPauseDraftUpload, onResumeDraftUpload, onRemoveDraftFile, onClearDraft, onRemoveEditingFile, onRestoreEditingFile, onVoiceActivityChange, onSend, onVoiceTranscript, onVoiceSendAfterTranscription, onVoiceSendRecording, onCancel }: {
+function Composer({ active = true, focusOnMount, accountId, conversationId, openingRecording, savedVoiceLinks, input, setInput, askAgentQuote, onClearAskAgentQuote, focusRequest, files, setFiles, draftFiles, draftUploads, draftSaveState, sending, submitting, pendingBusy, selectionSaving, pendingPrompts, editingPending, removedEditingFileIds, agentOptions, selectedModel, reasoningEffort, onModelChange, onReasoningChange, onReorderPending, onEditPending, onDeletePending, onSteerPending, onRetryVoice, pendingActionMode, runningModel, runningEffort, queuedTarget, waitingForWake, onCancelPendingEdit, onAddFiles, onCancelDraftUpload, onPauseDraftUpload, onResumeDraftUpload, onRemoveDraftFile, onClearDraft, onRemoveEditingFile, onRestoreEditingFile, onVoiceActivityChange, onSend, onVoiceTranscript, onVoiceSendAfterTranscription, onVoiceSendRecording, onCancel }: {
   active?: boolean;
+  focusOnMount?: boolean;
+  savedVoiceLinks?: string;
+  openingRecording?: { requestId: string; projectId: string | null; request?: ReturnType<typeof api.createConversation> };
   accountId: string | null;
   conversationId: string | null;
   input: string;
@@ -5699,7 +5833,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
   onRestoreEditingFile: (fileId: string) => void;
   onVoiceActivityChange: (active: boolean, retained?: boolean, uploading?: boolean) => void;
   onSend: (message?: string, voiceTranscriptionIds?: string[]) => void;
-  onVoiceTranscript: (conversationId: string | null, content: string, quoteExcerpt: string, transcriptionId: string) => void;
+  onVoiceTranscript: (conversationId: string | null, content: string, quoteExcerpt: string, transcriptionId: string) => Promise<void>;
   onVoiceSendRecording: (audio: Blob, fileName: string, context: VoiceInputContext, ids: string[], upload: VoiceUploadOptions) => Promise<void>;
   onVoiceSendAfterTranscription: (conversationId: string | null, content: string, quoteExcerpt: string, transcriptionIds: string[]) => void;
   onCancel?: () => void;
@@ -5725,6 +5859,9 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
   removedEditingFileIdsRef.current = removedEditingFileIds;
   onSendRef.current = onSend;
 
+  const appliedTranscript = useRef<{id:string;content:string} | null>(null);
+  const savedVoiceLinksRef = useRef(savedVoiceLinks);
+  savedVoiceLinksRef.current = savedVoiceLinks;
   const voiceAttachmentNames = [
     ...(editingPending?.files ?? []).filter((file) => !removedEditingFileIds.includes(file.id)).map((file) => file.original_name),
     ...draftFiles.map((file) => file.original_name),
@@ -5735,6 +5872,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
     accountId,
     persistDraft: true,
     draftScope: "main-composer",
+    openingRecording,
     conversationId,
     pendingPromptId: editingPending?.id ?? null,
     draftText: input,
@@ -5756,12 +5894,15 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
       const sameComposer = sourceConversationId === conversationIdRef.current
         && (context?.pendingPromptId ?? null) === (editingPendingRef.current?.id ?? null);
       const existing = sameComposer ? inputRef.current : context?.draftText ?? "";
-      const combined = existing ? `${existing}${/\s$/.test(existing) ? "" : "\n"}${text}` : text;
+      const retained = sameComposer && !context?.pendingPromptId && savedVoiceLinksRef.current?.includes(JSON.stringify(transcriptionId));
+      const previous = appliedTranscript.current;
+      const combined = retained ? existing : previous?.id === transcriptionId ? (sameComposer ? existing : previous.content) : existing ? `${existing}${/\s$/.test(existing) ? "" : "\n"}${text}` : text;
+      appliedTranscript.current = {id:transcriptionId,content:combined};
       if (sameComposer) {
         inputRef.current = combined;
-        setInput(combined);
+        if (!sourceConversationId || context?.pendingPromptId) setInput(combined);
       }
-      if (!context?.pendingPromptId) onVoiceTranscript(sourceConversationId, combined, context?.quoteExcerpt ?? askAgentQuote, transcriptionId);
+      if (!context?.pendingPromptId) return onVoiceTranscript(sourceConversationId, combined, context?.quoteExcerpt ?? askAgentQuote, transcriptionId);
     },
     onSendAfterTranscription: (text, ids, context) => {
       if (context?.pendingPromptId) {
@@ -5778,8 +5919,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
     const previousConversationId = conversationIdRef.current;
     if (previousConversationId === conversationId) return;
     conversationIdRef.current = conversationId;
-    if (voice.state === "recording") voice.finish(false);
-  }, [conversationId, voice.finish, voice.state]);
+  }, [conversationId]);
 
   useEffect(() => {
     onVoiceActivityChange(voice.state !== "idle" || voice.starting, voice.state !== "idle" || voice.starting || Boolean(voice.pendingDraft) || voice.transcriptionIds.length > 0, voice.uploading);
@@ -5841,7 +5981,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
     return voice.transcriptionConversationId === conversationId && voice.transcriptionPendingPromptId === (editingPending?.id ?? null)
       ? voice.transcriptionIds : [];
   }
-  function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); voice.state === "recording" ? finishRecording(true) : voice.canSendPending ? voice.sendPending() : onSend(undefined, currentVoiceTranscriptionIds()); } }
+  function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); voice.state === "recording" ? finishRecording(true) : voice.canSendPending ? voice.sendPending() : onSend(undefined, currentVoiceTranscriptionIds()); } }
   const selectedModelOption = agentOptions?.models.find((model) => model.id === selectedModel);
   const effortOptions = modelReasoningOptions(agentOptions, selectedModel);
   const modelOptions = modelMenuOptions(agentOptions);
@@ -5912,7 +6052,7 @@ function Composer({ active = true, accountId, conversationId, input, setInput, a
     {files.length > 0 && <div className="pending-files">{files.map((file, index) => <span key={`${file.name}-${index}`}><DraftAttachmentLabel file={file} onPreview={setPreviewFile} /><button type="button" aria-label={`移除附件 ${file.name}`} title="移除附件" onClick={() => setFiles(files.filter((_, i) => i !== index))}><X size={13} /></button></span>)}</div>}
     {active && previewFile && <DraftImagePreview file={previewFile} onClose={() => setPreviewFile(null)} />}
     {pasteNotice && <div className="paste-notice" role="status" aria-live="polite"><Check size={14} />{pasteNotice}</div>}
-    <textarea ref={textareaRef} value={input} onFocus={() => setInputFocused(true)} onChange={(e) => setInput(e.target.value)} onKeyDown={keyDown} onPaste={pasted} placeholder={voice.state === "recording" ? "可以继续输入文字；发送后在云端识别…" : editingPending ? "修改这条待发送任务…" : askAgentQuote ? "输入你想询问的问题…" : sending ? "继续输入，新任务会先进入待发送队列…" : "给 Agent 发送任务，或粘贴、拖入文件…"} rows={1} disabled={submitting || voice.state === "transcribing"} />
+    <textarea ref={textareaRef} autoFocus={focusOnMount} value={input} onFocus={() => setInputFocused(true)} onChange={(e) => setInput(e.target.value)} onKeyDown={keyDown} onPaste={pasted} placeholder={voice.state === "recording" ? "可以继续输入文字；发送后在云端识别…" : editingPending ? "修改这条待发送任务…" : askAgentQuote ? "输入你想询问的问题…" : sending ? "继续输入，新任务会先进入待发送队列…" : "给 Agent 发送任务，或粘贴、拖入文件…"} rows={1} disabled={submitting || voice.state === "transcribing"} />
     <ConversationVoicePanel voice={voice} />
     <div className="composer-actions"><div className="composer-primary-actions"><button type="button" className="attach-button" onClick={() => fileInput.current?.click()} disabled={submitting} title="添加文件" aria-label="添加文件"><Paperclip size={17} /><span>添加文件</span></button><input ref={fileInput} type="file" multiple hidden onChange={(e) => { addFiles(e.target.files); e.currentTarget.value = ""; }} />
       <SettingMenu className="model" label="模型" value={selectedModel} options={modelOptions} placeholder="加载中" unavailableValueLabel={agentOptions ? `${selectedModel}（当前不可用）` : undefined} title={selectedModelOption?.description || "选择任务使用的模型"} disabled={submitting || selectionSaving || !agentOptions} open={openSettingMenu === "model"} onOpenIntent={() => setSettingMenuIntent(true)} onOpenIntentCancel={() => setSettingMenuIntent(false)} onOpenChange={(open) => {

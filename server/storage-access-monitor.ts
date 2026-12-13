@@ -36,7 +36,7 @@ export function closeStorageUsageGap(catalog:StorageCatalog):void{
    const update=catalog.db.prepare('UPDATE storage_items SET usage_not_before=MAX(usage_not_before,?) WHERE id=?');
    for(const id of (gap.items as string[]).slice(0,128)){
     const item=select.get(id) as StorageItem|undefined;if(!item)continue;
-    const until=gap.closedAt+item.retention_days*STORAGE_DAY;
+    const until=gap.closedAt+(catalog.local24h?1:item.retention_days)*STORAGE_DAY;
     update.run(until,id);
     catalog.audit(item.user_id,item.id,item.current_version,'usage_observation_gap',0,{from:gap.startedAt,to:gap.closedAt,safeAfter:until,originalLastUsedAt:item.last_used_at});
    }
