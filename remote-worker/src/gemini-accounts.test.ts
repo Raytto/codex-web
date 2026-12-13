@@ -32,6 +32,8 @@ function fixture(t: test.TestContext, options: { readModels?: (runtime: GeminiRu
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pp-gemini-accounts-"));
   const children: ChildProcess[] = [];
   const manager = new GeminiAccountManager({ root, platform: "linux", executable: () => process.execPath, assertSwitchAllowed: () => {}, readModels: async () => null,
+    // Account-state fixtures must not leave native quota probes holding Windows profile directories.
+    readUsage: async () => { throw new Error("Account-state fixture has no quota probe"); },
     installRuntime: async () => { throw new Error("fixture refuses installation"); },
     launchLogin: () => { const child = loginTerminalFixture(); children.push(child); return child; }, ...options });
   t.after(async () => { manager.close(); for (const child of children) child.kill("SIGKILL"); await tick(); fs.rmSync(root, { recursive: true, force: true }); });
