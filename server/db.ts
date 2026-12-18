@@ -1,3 +1,9 @@
+import { bindPendingSteers, canContinueGuide, migratePendingSteerTargets, pendingOwnerMatches } from "./pending-steer-target.js";
+import { nextDraftRevision } from "./draft-revision.js";
+import { migrateVoiceSubmissionRetries, readVoiceRetry, validVoiceProvider } from "./voice-submission-state.js";
+import type { VoiceRetryProgress } from "./transcription-retry.js";
+import {migrateVoiceEdits, publishVoiceEdit, rebaseVoiceClips} from "./voice-edit.js";
+import { migrateRemoteResults } from "./remote-result-schema.js";
 import { migrateEventStreams, storeStreamEvent, type StreamTrial } from "./job-event-stream.js";
 import { conversationReadSql, listConversationPage, listConversationBodySearchPage, listArchivedConversationPage } from "./conversation-read.js";
 import { parseReplyStatus, type ReplyStatus } from "./reply-status.js";
@@ -8,11 +14,15 @@ import { isVoicePending } from './voice-presentation.js';
 import { migrateStorageChunkLayouts } from './storage-chunk-layout.js';
 import type { TranscriptionProvider } from "./transcription-config.js";
 import { normalizeTranscriptionKeyword } from './transcription-keywords.js';
-import { migrateStorageLifecycle, migrateStorageFinalVerification } from "./storage-lifecycle-schema.js";
+import { migrateStorageLifecycle, migrateStorageFinalVerification, migrateStorageFileWork } from "./storage-lifecycle-schema.js";
+import { migrateUploadCapacity } from "./upload-capacity.js";
+import { migrateStorageInventory } from "./storage-inventory-schema.js";
 import { migrateJobEventSequence, nextJobEventSequence } from "./job-event-sequence.js";
+import { bindReplySelection, migrateReplySelections } from "./reply-selection.js";
 import { migrateConversationVoice } from "./conversation-voice-schema.js";
 import { migrateDot } from "./dot-schema.js";
 import { WorkflowStore } from "./workflow-store.js";
+import { installConversationOwnership } from "./workflow-conversation.js";
 import { migrateAutoReset, migrateAutoResetPreferences } from "./codex-reset-auto-use.js";
 import { migrateJudgments } from "./judgment-schema.js";
 import { migrateOpportunities } from "./opportunity-schema.js";
@@ -290,6 +300,8 @@ export type ConversationTitleSource = "default" | "ai" | "manual" | "legacy";
 
 export type MessageRow = {
   id: string;
+  agent_model?: string;
+  reasoning_effort?: string;
   conversation_id: string;
   role: "user" | "assistant" | "system";
   content: string;
@@ -381,6 +393,7 @@ export type VoiceTranscriptionRow = {
   raw_text: string;
   provider: "dashscope" | "openai";
   usage_seconds: number | null;
+  usage_json?: string | null;
   model: string;
   prompt_version: string;
   selected_terms_json: string;
@@ -411,6 +424,15 @@ export type VoiceTranscriptionRow = {
 };
 
 export type VoiceTranscriptionReceiptRow = {
+  request_id: string | null;
+  provider: TranscriptionProvider | null;
+  isolated_switch: number;
+  can_switch: number;
+  retry_json: string | null;
+  interrupted: number;
+  conversation_id: string | null;
+  project_id: string | null;
+  purpose: "composer" | "search" | null;
   user_id: string;
   client_recording_id: string;
   audio_sha256: string;
@@ -423,6 +445,9 @@ export type VoiceTranscriptionReceiptRow = {
   updated_at: string;
 };
 
+// Count attempts across restarts. Exhausted recordings remain available for
+// inspection under the normal retention policy, without replaying old work.
+export const VOICE_REVIEW_MAX_ATTEMPTS = 4;
 export type VoiceReviewSource = VoiceTranscriptionRow & {
   conversation_title: string;
   message_content: string;
@@ -458,6 +483,7 @@ export type VoiceLexiconManagementTermRow = VoiceLexiconTermRow & {
 export type VoiceLexiconManagementStats = {
   pending: number;
   submitted_pending: number;
+  suspended_reviews: number;
   processing: number;
   processed: number;
   failed_attempts: number;
@@ -561,6 +587,12 @@ export type MessagePage = {
 };
 
 export type PendingPromptRow = {
+  target_pending_id?: string | null;
+  target_slot_at?: string | null;
+  steer_expired?: number;
+  steer_continuation?: number;
+  steer_version?: number;
+  voice_editor?: number;
   steer_state?: "requested" | "sending" | "failed" | null;
   steer_error?: string | null;
   target_job_id?: string | null;
@@ -577,7 +609,10 @@ export type PendingPromptRow = {
   updated_at: string;
 };
 
-export type PendingPromptWithFiles = PendingPromptRow & { files: FileRow[]; voiceSubmission?: { id: string; state: "queued" | "processing" | "failed" | "completed" | "cancelled"; error: string | null; steer_state: "requested" | "sending" | "failed" | null; steer_action: "steer" | "insert" | null; steer_error: string | null; slot_at: string | null; target_job_id: string | null } };
+export type PendingPromptWithFiles = PendingPromptRow & { files: FileRow[]; voiceSubmission?: { id: string; editable?: number;
+  clipProgress?: { total: number; completed: number };
+  provider?: TranscriptionProvider | null; retry?: VoiceRetryProgress | null; retryVersion?: number; canSwitch?: boolean | number;
+  state: "queued" | "processing" | "failed" | "completed" | "cancelled"; error: string | null; steer_state: "requested" | "sending" | "failed" | null; steer_action: "steer" | "insert" | null; steer_error: string | null; slot_at: string | null; target_job_id: string | null } };
 
 export type WakePlanMode = "time" | "event_or_deadline";
 export type WakePlanState = "armed" | "triggered" | "cancelled";
@@ -641,7 +676,7 @@ export type ComposerDraftRow = {
 
 export type ComposerDraftWithFiles = ComposerDraftRow & { files: FileRow[] };
 
-export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+export type JobStatus = "queued" | "running" | "delivering" | "completed" | "failed" | "cancelled" | "interrupted";
 export type FinalizationState = "staging" | "files_ready" | "db_committed" | "published";
 
 export type JobFinalizationPayload = {
@@ -729,7 +764,7 @@ export type RemoteThreadSnapshotInput = {
   }>;
 };
 
-export type RemoteThreadImportResult = { conversation: ConversationRow; created: boolean; changed: boolean; importedMessages: number; importedActivities: number };
+export type RemoteThreadImportResult = { conversation: ConversationRow; created: boolean; changed: boolean; importedMessages: number; importedUserMessages: number; importedActivities: number };
 
 type LegacyUserSeed = { username: string; passwordHash: string; displayName?: string };
 
@@ -946,6 +981,25 @@ export class AppDatabase {
         conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
         PRIMARY KEY(user_id,project_id,request_id))`);
     });
+    this.applyMigration(2026121401, "remote-message-lookup-indexes", () => {
+      // Remote snapshot reconciliation runs inside the Web writer transaction.
+      // Avoid a whole jobs/files/mappings scan for every message in the thread.
+      this.sqlite.exec(`CREATE INDEX jobs_message_idx ON jobs(message_id);
+        CREATE INDEX files_message_idx ON files(message_id);
+        CREATE INDEX remote_thread_items_message_idx ON remote_thread_items(message_id) WHERE message_id IS NOT NULL;`);
+    });
+    this.applyMigration(2026121801, "storage-persistent-file-work", () => migrateStorageFileWork(this.sqlite));
+    this.applyMigration(2026121802, "foreground-upload-capacity", () => migrateUploadCapacity(this.sqlite));
+    this.applyMigration(2026121803, "storage-incremental-inventory", () => migrateStorageInventory(this.sqlite));
+    this.applyMigration(2026121804, "remote-result-deliveries", () => migrateRemoteResults(this.sqlite));
+    this.applyMigration(2026121805, "pending-voice-edits", () => migrateVoiceEdits(this.sqlite));
+    this.applyMigration(2026121806, "voice-transcription-token-usage", () => {
+      this.sqlite.exec("ALTER TABLE voice_transcriptions ADD COLUMN usage_json TEXT");
+    });
+    this.applyMigration(2026121901, "voice-submission-retries", () => migrateVoiceSubmissionRetries(this.sqlite));
+    this.applyMigration(2026121902, "pending-steer-targets", () => migratePendingSteerTargets(this.sqlite));
+    this.applyMigration(2026121903, "conversation-workflow-ownership", () => installConversationOwnership(this.sqlite));
+    this.applyMigration(2026121904, "reply-execution-selection", () => migrateReplySelections(this.sqlite));
     this.workflows = new WorkflowStore(this.sqlite);
     this.workflows.adoptLegacy();
     if (recoverJobs) {
@@ -2301,8 +2355,11 @@ export class AppDatabase {
   /** Caller owns the transaction, shared by startup, claim and every snapshot. */
   private repairControlledRemoteImports(conversationId?: string): number {
     let changed = 0;
-    const threads = this.sqlite.prepare(`SELECT DISTINCT conversation_id,executor_id,thread_id FROM remote_thread_items
-      WHERE (? IS NULL OR conversation_id=?)`).all(conversationId ?? null,conversationId ?? null) as Array<{conversation_id:string;executor_id:string;thread_id:string}>;
+    const threadQuery = "SELECT DISTINCT conversation_id,executor_id,thread_id FROM remote_thread_items";
+    const threads = (conversationId === undefined
+      ? this.sqlite.prepare(threadQuery).all()
+      : this.sqlite.prepare(threadQuery + " WHERE conversation_id=?").all(conversationId)
+    ) as Array<{conversation_id:string;executor_id:string;thread_id:string}>;
     for (const thread of threads) {
       const users = this.sqlite.prepare(`SELECT i.rowid AS mapping_rowid,i.*,m.content FROM remote_thread_items i
         JOIN messages m ON m.id=i.message_id WHERE i.conversation_id=? AND i.executor_id=? AND i.thread_id=? AND i.role='user' ORDER BY i.rowid`)
@@ -3173,7 +3230,7 @@ export class AppDatabase {
     // Retired native segments belong to the same visible conversation, but an
     // observer replay must not overwrite its current title/status/transcript.
     const lastEngine = conversation ? this.sqlite.prepare("SELECT engine_id,native_id FROM agent_engine_sessions WHERE conversation_id=? ORDER BY rowid DESC LIMIT 1").get(conversation.id) as { engine_id: string; native_id: string | null } | undefined : undefined;
-    if (conversation && lastEngine && (lastEngine.engine_id !== "codex" || lastEngine.native_id !== thread.id)) return { conversation, created: false, changed: false, importedMessages: 0, importedActivities: 0 };
+    if (conversation && lastEngine && (lastEngine.engine_id !== "codex" || lastEngine.native_id !== thread.id)) return { conversation, created: false, changed: false, importedMessages: 0, importedUserMessages: 0, importedActivities: 0 };
     const created = !conversation;
     const previousRemoteUpdatedAt = conversation?.remote_updated_at ?? 0;
     const previousTitle = conversation?.title;
@@ -3441,6 +3498,7 @@ export class AppDatabase {
         || (!controlledJobActive && (thread.updatedAt > previousRemoteUpdatedAt || conversation.title !== previousTitle
           || conversation.title_source !== previousTitleSource || thread.status !== previousExternalStatus)),
       importedMessages,
+      importedUserMessages,
       importedActivities,
     };
   }
@@ -3835,7 +3893,7 @@ export class AppDatabase {
   setAiConversationTitleIfDefault(id: string, title: string): boolean {
     const changed = this.sqlite.prepare(`
       UPDATE conversations SET title=?,title_source='ai',updated_at=?
-      WHERE id=? AND title_source='default' AND deleted_at IS NULL
+      WHERE id=? AND title_source='default' AND deleted_at IS NULL AND archived_at IS NULL AND deletion_state='active'
     `).run(title, new Date().toISOString(), id).changes > 0;
     return changed;
   }
@@ -3980,20 +4038,21 @@ export class AppDatabase {
     rawText: string; model: string; promptVersion: string; selectedTermIds?: string[]; createdAt?: string; clientRecordingId?: string | null;
     audio?: { relativePath: string; mimeType: string; bytes: number; sha256: string };
     provider?: "dashscope" | "openai"; usageSeconds?: number;
+    astraUsage?: import("./transcription-astra.js").AstraUsage;
   }): VoiceTranscriptionRow {
     const now = input.createdAt ?? new Date().toISOString();
     this.sqlite.prepare(`
       INSERT INTO voice_transcriptions(
         id,user_id,client_recording_id,conversation_id,project_id,raw_text,model,prompt_version,selected_terms_json,
-        audio_relative_path,audio_mime_type,audio_bytes,audio_sha256,audio_storage_state,audio_updated_at,created_at,provider,usage_seconds
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        audio_relative_path,audio_mime_type,audio_bytes,audio_sha256,audio_storage_state,audio_updated_at,created_at,provider,usage_seconds,usage_json
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       input.id, input.userId, input.clientRecordingId ?? null, input.conversationId ?? null, input.projectId ?? null,
       input.rawText.slice(0, 100_000), input.model, input.promptVersion,
       JSON.stringify((input.selectedTermIds ?? []).slice(0, 500)),
       input.audio?.relativePath ?? null, input.audio?.mimeType ?? null, input.audio?.bytes ?? null, input.audio?.sha256 ?? null,
       input.audio ? "local" : "none", input.audio ? now : null,
-      now, input.provider ?? "dashscope", input.usageSeconds ?? null,
+      now, input.provider ?? "dashscope", input.usageSeconds ?? null, input.astraUsage ? JSON.stringify(input.astraUsage) : null,
     );
     return this.sqlite.prepare("SELECT * FROM voice_transcriptions WHERE id=?").get(input.id) as VoiceTranscriptionRow;
   }
@@ -4006,36 +4065,80 @@ export class AppDatabase {
     return this.sqlite.prepare("SELECT * FROM voice_transcription_receipts WHERE user_id=? AND client_recording_id=?").get(userId, clientRecordingId) as VoiceTranscriptionReceiptRow | undefined;
   }
 
-  claimVoiceTranscriptionReceipt(input: { userId: string; clientRecordingId: string; audioSha256: string; audioBytes: number; now?: string }): VoiceTranscriptionReceiptRow {
+  claimVoiceTranscriptionReceipt(input: {
+    userId: string; clientRecordingId: string; audioSha256: string; audioBytes: number; now?: string; requestId?: string;
+    provider?: TranscriptionProvider; isolatedSwitch?: boolean; conversationId?: string | null;
+    projectId?: string | null; purpose?: "composer" | "search";
+  }): VoiceTranscriptionReceiptRow {
     const now = input.now ?? new Date().toISOString();
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
       const existing = this.getVoiceTranscriptionReceipt(input.userId, input.clientRecordingId);
+      if (input.provider !== undefined && !validVoiceProvider(input.provider)) throw new Error("语音转写服务无效。");
       if (!existing) {
-        this.sqlite.prepare("INSERT INTO voice_transcription_receipts(user_id,client_recording_id,audio_sha256,audio_bytes,state,attempts,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)")
-          .run(input.userId, input.clientRecordingId, input.audioSha256, input.audioBytes, "processing", 0, now, now);
+        if (input.isolatedSwitch) throw new Error("请先核对原录音的识别结果。");
+        this.sqlite.prepare(`INSERT INTO voice_transcription_receipts(user_id,client_recording_id,audio_sha256,audio_bytes,
+          state,attempts,created_at,updated_at,provider,conversation_id,project_id,purpose,request_id) VALUES(?,?,?,?,'processing',0,?,?,?,?,?,?,?)`)
+          .run(input.userId, input.clientRecordingId, input.audioSha256, input.audioBytes, now, now,
+            input.provider ?? null, input.conversationId ?? null, input.projectId ?? null, input.purpose ?? null, input.requestId ?? null);
       } else if (existing.audio_sha256 !== input.audioSha256 || existing.audio_bytes !== input.audioBytes) {
         throw new Error("同一录音 ID 对应了不同音频内容");
+      } else if ((existing.conversation_id && existing.conversation_id !== input.conversationId)
+        || (existing.project_id && existing.project_id !== input.projectId)
+        || (existing.purpose && existing.purpose !== input.purpose)) {
+        throw new Error("同一录音 ID 已用于其他会话、项目或用途。");
       } else if (existing.state === "failed") {
-        this.sqlite.prepare("UPDATE voice_transcription_receipts SET state='processing',attempts=attempts+1,last_error=NULL,updated_at=? WHERE user_id=? AND client_recording_id=?")
-          .run(now, input.userId, input.clientRecordingId);
+        // A browser may replay a POST after the failure response was lost.
+        // A fresh click has a different request ID. Legacy requests have none.
+        if (input.requestId && input.requestId === existing.request_id && !existing.interrupted) {
+          this.sqlite.exec("COMMIT");
+          return existing;
+        }
+        const provider = input.provider ?? existing.provider;
+        const switching = Boolean(existing.provider && provider !== existing.provider);
+        if ((switching && !input.isolatedSwitch) || ((switching || (input.isolatedSwitch && !existing.isolated_switch)) && !existing.can_switch))
+          throw new Error("这段录音不能切换转写服务。");
+        const resume = existing.interrupted && !switching && (!input.isolatedSwitch || !!existing.isolated_switch);
+        this.sqlite.prepare(`UPDATE voice_transcription_receipts SET state='processing',attempts=attempts+1,last_error=NULL,
+          provider=?,isolated_switch=?,retry_json=?,interrupted=0,request_id=?,conversation_id=COALESCE(conversation_id,?),
+          project_id=COALESCE(project_id,?),purpose=COALESCE(purpose,?),updated_at=?
+          WHERE user_id=? AND client_recording_id=? AND state='failed'`)
+          .run(provider, Number(!!(existing.isolated_switch || input.isolatedSwitch)), resume ? existing.retry_json : null,
+            input.requestId ?? null, input.conversationId ?? null, input.projectId ?? null, input.purpose ?? null, now, input.userId, input.clientRecordingId);
+      } else if (input.provider && existing.provider && input.provider !== existing.provider) {
+        throw new Error("同一录音 ID 已交给另一转写服务。");
       }
       this.sqlite.exec("COMMIT");
     } catch (error) { this.sqlite.exec("ROLLBACK"); throw error; }
     return this.getVoiceTranscriptionReceipt(input.userId, input.clientRecordingId)!;
   }
 
-  updateVoiceTranscriptionReceipt(input: { userId: string; clientRecordingId: string; state: "processing" | "succeeded" | "failed"; transcriptionId?: string | null; error?: string | null; now?: string }): void {
-    this.sqlite.prepare("UPDATE voice_transcription_receipts SET state=?,transcription_id=?,last_error=?,updated_at=? WHERE user_id=? AND client_recording_id=?")
-      .run(input.state, input.transcriptionId ?? null, input.error?.slice(0, 1_000) ?? null, input.now ?? new Date().toISOString(), input.userId, input.clientRecordingId);
+  updateVoiceTranscriptionReceipt(input: {
+    userId: string; clientRecordingId: string; state: "processing" | "succeeded" | "failed";
+    transcriptionId?: string | null; error?: string | null; now?: string; canSwitch?: boolean; expectedAttempt?: number;
+  }): void {
+    this.sqlite.prepare(`UPDATE voice_transcription_receipts SET state=?,transcription_id=?,last_error=?,updated_at=?,
+      retry_json=CASE WHEN ?='processing' THEN retry_json ELSE NULL END,interrupted=0,
+      can_switch=CASE WHEN ?=0 THEN 0 ELSE can_switch END
+      WHERE user_id=? AND client_recording_id=? AND state='processing' AND (? IS NULL OR attempts=?)`)
+      .run(input.state, input.transcriptionId ?? null, input.error?.slice(0, 1_000) ?? null, input.now ?? new Date().toISOString(),
+        input.state, Number(input.canSwitch !== false), input.userId, input.clientRecordingId, input.expectedAttempt ?? null, input.expectedAttempt ?? null);
   }
 
   recoverVoiceTranscriptionReceipts(now = new Date().toISOString()): number {
-    return Number(this.sqlite.prepare("UPDATE voice_transcription_receipts SET state='failed',last_error='语音识别进程中断，请重试',updated_at=? WHERE state='processing'").run(now).changes);
+    return Number(this.sqlite.prepare(`UPDATE voice_transcription_receipts SET state='failed',interrupted=1,
+      last_error='语音识别进程中断，请重试',updated_at=? WHERE state='processing'`).run(now).changes);
   }
 
   pruneVoiceTranscriptionReceipts(before: string): number {
-    return Number(this.sqlite.prepare("DELETE FROM voice_transcription_receipts WHERE updated_at<? AND state!='processing'").run(before).changes);
+    // An interrupted recording or a later edit clip can wait behind an
+    // earlier clip for longer than the normal receipt retention window.
+    return Number(this.sqlite.prepare(`DELETE FROM voice_transcription_receipts AS r
+      WHERE updated_at<? AND state!='processing' AND NOT EXISTS (
+        SELECT 1 FROM voice_submissions v WHERE v.user_id=r.user_id AND v.client_recording_id=r.client_recording_id
+        AND v.draft_attempt=r.attempts AND (v.state IN ('queued','processing')
+          OR (v.state='failed' AND v.pending_prompt_id IS NULL AND EXISTS(
+            SELECT 1 FROM voice_edit_clips WHERE submission_id=v.id))))`).run(before).changes);
   }
 
   validateVoiceTranscriptions(ids: string[], userId: string, conversationId?: string): boolean {
@@ -4048,29 +4151,43 @@ export class AppDatabase {
     });
   }
 
+  // A recording can start before the very first conversation exists. Once
+  // bound, neither an edited pending prompt nor a replay may move it.
+  canSubmitVoiceTranscriptions(ids: string[], userId: string, conversation: { id: string; project_id: string | null }): boolean {
+    return this.validateVoiceTranscriptions(ids, userId) && (!ids.length || !this.sqlite.prepare(`
+      SELECT 1 FROM voice_transcriptions WHERE id IN (SELECT value FROM json_each(?))
+      AND ((conversation_id IS NOT NULL AND conversation_id<>?) OR (project_id IS NOT NULL AND project_id IS NOT ?)) LIMIT 1`)
+      .get(JSON.stringify(ids), conversation.id, conversation.project_id));
+  }
+
   attachVoiceTranscriptions(input: {
     ids: string[]; userId: string; conversationId: string; messageId?: string | null; pendingPromptId?: string | null;
   }): number {
     const unique = [...new Set(input.ids)].slice(0, 20);
     if (unique.length === 0) return 0;
-    const conversation = this.getConversationForUser(input.conversationId, input.userId);
-    if (!conversation || !this.validateVoiceTranscriptions(unique, input.userId)) throw new Error("Invalid voice transcription association");
     const now = new Date().toISOString();
     const update = this.sqlite.prepare(`
       UPDATE voice_transcriptions SET conversation_id=?,project_id=?,message_id=?,pending_prompt_id=?,submitted_at=?
       WHERE id=? AND user_id=? AND submitted_at IS NULL
     `);
-    this.sqlite.exec("BEGIN IMMEDIATE");
+    // The send transaction also owns the draft, files, job and replay receipt.
+    // A nested attachment must not commit any of those independently.
+    const parent = this.sqlite.isTransaction;
+    if (!parent) this.sqlite.exec("BEGIN IMMEDIATE");
     try {
+      const conversation = this.getConversationForUser(input.conversationId, input.userId);
+      if (!conversation || !this.canSubmitVoiceTranscriptions(unique, input.userId, conversation))
+        throw new Error("Invalid voice transcription association");
       let changed = 0;
       for (const id of unique) changed += Number(update.run(
         input.conversationId, conversation.project_id, input.messageId ?? null, input.pendingPromptId ?? null,
         now, id, input.userId,
       ).changes);
-      this.sqlite.exec("COMMIT");
+      if (changed !== unique.length) throw new Error("Voice transcription association changed");
+      if (!parent) this.sqlite.exec("COMMIT");
       return changed;
     } catch (error) {
-      this.sqlite.exec("ROLLBACK");
+      if (!parent && this.sqlite.isTransaction) this.sqlite.exec("ROLLBACK");
       throw error;
     }
   }
@@ -4138,7 +4255,8 @@ export class AppDatabase {
   getVoiceLexiconManagementStats(userId: string): VoiceLexiconManagementStats {
     const transcriptions = this.sqlite.prepare(`
       SELECT count(CASE WHEN status='pending' THEN 1 END) AS pending,
-        count(CASE WHEN status='pending' AND message_id IS NOT NULL THEN 1 END) AS submitted_pending,
+        count(CASE WHEN status='pending' AND message_id IS NOT NULL AND attempts<${VOICE_REVIEW_MAX_ATTEMPTS} THEN 1 END) AS submitted_pending,
+        count(CASE WHEN status='pending' AND message_id IS NOT NULL AND attempts>=${VOICE_REVIEW_MAX_ATTEMPTS} THEN 1 END) AS suspended_reviews,
         count(CASE WHEN status='processing' THEN 1 END) AS processing,
         count(CASE WHEN status='processed' THEN 1 END) AS processed,
         count(CASE WHEN attempts>0 AND status='pending' THEN 1 END) AS failed_attempts
@@ -4165,6 +4283,7 @@ export class AppDatabase {
       SELECT count(1) AS pending,min(submitted_at) AS oldest
       FROM voice_transcriptions transcription
       WHERE transcription.user_id=? AND transcription.status='pending' AND transcription.message_id IS NOT NULL
+        AND transcription.attempts<${VOICE_REVIEW_MAX_ATTEMPTS}
         AND (transcription.next_attempt_at IS NULL OR transcription.next_attempt_at<=?)
         AND NOT EXISTS (
           SELECT 1 FROM jobs active WHERE active.conversation_id=transcription.conversation_id
@@ -4185,6 +4304,7 @@ export class AppDatabase {
       JOIN conversations conversation ON conversation.id=transcription.conversation_id
       JOIN messages message ON message.id=transcription.message_id
       WHERE transcription.user_id=? AND transcription.status='pending' AND conversation.deleted_at IS NULL
+        AND transcription.attempts<${VOICE_REVIEW_MAX_ATTEMPTS}
         AND (transcription.next_attempt_at IS NULL OR transcription.next_attempt_at<=?)
         ${cutoff}
         AND NOT EXISTS (
@@ -4221,7 +4341,8 @@ export class AppDatabase {
 
   markVoiceReviewsFailed(ids: string[], error: string, nextAttemptAt: string): void {
     const update = this.sqlite.prepare(`
-      UPDATE voice_transcriptions SET status='pending',attempts=attempts+1,last_error=?,next_attempt_at=?
+      UPDATE voice_transcriptions SET status='pending',attempts=attempts+1,last_error=?,
+        next_attempt_at=CASE WHEN attempts+1<${VOICE_REVIEW_MAX_ATTEMPTS} THEN ? ELSE NULL END
       WHERE id=? AND status='processing'
     `);
     this.sqlite.exec("BEGIN IMMEDIATE");
@@ -4763,18 +4884,19 @@ export class AppDatabase {
 
   addFiles(files: FileRow[], userId?: string, maximumStoredBytes = Number.MAX_SAFE_INTEGER): void {
     if (!files.length) return;
-    this.sqlite.exec("BEGIN IMMEDIATE");
+    const parent = this.sqlite.isTransaction;
+    if (!parent) this.sqlite.exec("BEGIN IMMEDIATE");
     try {
       if (userId) this.assertUserFileQuota(userId, files, maximumStoredBytes);
       for (const file of files) this.addFile(file);
-      this.sqlite.exec("COMMIT");
+      if (!parent) this.sqlite.exec("COMMIT");
     } catch (error) {
-      this.sqlite.exec("ROLLBACK");
+      if (!parent) this.sqlite.exec("ROLLBACK");
       throw error;
     }
   }
 
-  createResumableUpload(input: Omit<ResumableUploadRow, "offset" | "state" | "completed_at">, maximumStoredBytes: number): ResumableUploadRow {
+  createResumableUpload(input: Omit<ResumableUploadRow, "offset" | "state" | "completed_at">, maximumStoredBytes: number, admit?: () => void): ResumableUploadRow {
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
       const conversation = this.sqlite.prepare("SELECT user_id,archived_at,deleted_at FROM conversations WHERE id=?").get(input.conversation_id) as { user_id: string; archived_at: string | null; deleted_at: string | null } | undefined;
@@ -4787,6 +4909,7 @@ export class AppDatabase {
       if (this.sumStoredFileBytesForUser(input.user_id) + this.sumActiveResumableBytesForUser(input.user_id) + input.size > maximum) {
         throw new StorageQuotaExceededError();
       }
+      admit?.();
       this.sqlite.prepare(`
         INSERT INTO resumable_uploads(
           id,user_id,conversation_id,file_id,original_name,mime_type,size,offset,storage_name,final_name,state,created_at,updated_at,expires_at,completed_at
@@ -4903,12 +5026,12 @@ export class AppDatabase {
   }
 
   listFiles(conversationId?: string): FileRow[] {
-    if (conversationId) return this.sqlite.prepare("SELECT * FROM files WHERE conversation_id=? ORDER BY created_at,id").all(conversationId) as FileRow[];
-    return this.sqlite.prepare("SELECT * FROM files ORDER BY created_at,id").all() as FileRow[];
+    if (conversationId) return this.sqlite.prepare("SELECT * FROM files WHERE conversation_id=? ORDER BY created_at,rowid").all(conversationId) as FileRow[];
+    return this.sqlite.prepare("SELECT * FROM files ORDER BY created_at,rowid").all() as FileRow[];
   }
 
   listFilesForMessage(messageId: string): FileRow[] {
-    return this.sqlite.prepare("SELECT * FROM files WHERE message_id=? ORDER BY created_at,id").all(messageId) as FileRow[];
+    return this.sqlite.prepare("SELECT * FROM files WHERE message_id=? ORDER BY created_at,rowid").all(messageId) as FileRow[];
   }
 
   getReadingSourceForFile(fileId: string, userId: string): ReadingSourceRow | undefined {
@@ -5264,7 +5387,7 @@ export class AppDatabase {
     }
     const retainedVoiceIds = content.trim()
       ? [...new Set([...this.getComposerDraftVoiceTranscriptionIds(conversationId), ...voiceIds])].slice(-20) : [];
-    const now = new Date().toISOString();
+    const now = nextDraftRevision(existing?.updated_at);
     this.sqlite.prepare(`
       INSERT INTO composer_drafts(conversation_id,content,quote_excerpt,voice_transcription_ids_json,created_at,updated_at)
       VALUES(?,?,?,?,?,?)
@@ -5277,7 +5400,7 @@ export class AppDatabase {
   getComposerDraft(conversationId: string): ComposerDraftWithFiles | undefined {
     const draft = this.sqlite.prepare("SELECT * FROM composer_drafts WHERE conversation_id=?").get(conversationId) as ComposerDraftRow | undefined;
     if (!draft) return undefined;
-    const files = this.sqlite.prepare("SELECT * FROM files WHERE composer_draft_id=? ORDER BY created_at,id").all(conversationId) as FileRow[];
+    const files = this.sqlite.prepare("SELECT * FROM files WHERE composer_draft_id=? ORDER BY created_at,rowid").all(conversationId) as FileRow[];
     return { ...draft, files };
   }
 
@@ -5286,7 +5409,9 @@ export class AppDatabase {
   }
 
   touchComposerDraft(conversationId: string): void {
-    this.sqlite.prepare("UPDATE composer_drafts SET updated_at=? WHERE conversation_id=?").run(new Date().toISOString(), conversationId);
+    const previous = this.sqlite.prepare("SELECT updated_at FROM composer_drafts WHERE conversation_id=?").get(conversationId);
+    if (previous) this.sqlite.prepare("UPDATE composer_drafts SET updated_at=? WHERE conversation_id=?")
+      .run(nextDraftRevision(String(previous.updated_at)), conversationId);
   }
 
   pruneEmptyComposerDraft(conversationId: string): void {
@@ -5304,11 +5429,12 @@ export class AppDatabase {
     selection: StoredAgentSelection,
     quoteExcerpt: string | null,
     status: PendingPromptRow["status"] = "queued",
+    accepted?: () => void,
   ): PendingPromptWithFiles {
     const now = new Date().toISOString();
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
-      const next = this.sqlite.prepare("SELECT COALESCE(MAX(position),0)+1 AS value FROM pending_prompts WHERE conversation_id=? AND (status='queued' OR EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state<>'completed'))").get(conversationId) as { value: number };
+      const next = this.sqlite.prepare("SELECT COALESCE(MAX(position),0)+1 AS value FROM pending_prompts WHERE conversation_id=? AND (status='queued' OR steer_state IS NOT NULL OR EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state<>'completed'))").get(conversationId) as { value: number };
       this.sqlite.prepare(`
         INSERT INTO pending_prompts(id,conversation_id,content,quote_excerpt,agent_model,reasoning_effort,position,status,created_at,updated_at)
         VALUES(?,?,?,?,?,?,?,?,?,?)
@@ -5322,6 +5448,7 @@ export class AppDatabase {
         this.sqlite.prepare("UPDATE conversations SET updated_at=? WHERE id=?").run(now, conversationId);
         this.bumpConversationSidebarOrder(conversationId);
       }
+      accepted?.();
       this.sqlite.exec("COMMIT");
     } catch (error) {
       this.sqlite.exec("ROLLBACK");
@@ -5337,6 +5464,7 @@ export class AppDatabase {
     content: string,
     selection: StoredAgentSelection,
     quoteExcerpt: string | null,
+    accepted?: () => void,
   ): JobRow {
     const now = new Date().toISOString();
     this.sqlite.exec("BEGIN IMMEDIATE");
@@ -5355,6 +5483,7 @@ export class AppDatabase {
       `).run(jobId, conversationId, messageId, selection.model, selection.reasoningEffort, next.value, now, now);
       this.sqlite.prepare("UPDATE conversations SET updated_at=? WHERE id=?").run(now, conversationId);
       this.bumpConversationSidebarOrder(conversationId);
+      accepted?.();
       this.sqlite.exec("COMMIT");
     } catch (error) {
       this.sqlite.exec("ROLLBACK");
@@ -5365,7 +5494,7 @@ export class AppDatabase {
 
   createPendingPrompt(id: string, conversationId: string, content: string, selection: StoredAgentSelection, quoteExcerpt: string | null = null): PendingPromptWithFiles {
     const now = new Date().toISOString();
-    const next = this.sqlite.prepare("SELECT COALESCE(MAX(position),0)+1 AS value FROM pending_prompts WHERE conversation_id=? AND (status='queued' OR EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state<>'completed'))").get(conversationId) as { value: number };
+    const next = this.sqlite.prepare("SELECT COALESCE(MAX(position),0)+1 AS value FROM pending_prompts WHERE conversation_id=? AND (status='queued' OR steer_state IS NOT NULL OR EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state<>'completed'))").get(conversationId) as { value: number };
     this.sqlite.prepare(`
       INSERT INTO pending_prompts(id,conversation_id,content,quote_excerpt,agent_model,reasoning_effort,position,status,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,'queued',?,?)
@@ -5376,7 +5505,27 @@ export class AppDatabase {
   }
 
   private pendingVoice(id: string): PendingPromptWithFiles["voiceSubmission"] {
-    return this.sqlite.prepare("SELECT id,state,error,steer_state,steer_action,steer_error,slot_at,target_job_id FROM voice_submissions WHERE pending_prompt_id=?").get(id) as PendingPromptWithFiles["voiceSubmission"];
+    const row = this.sqlite.prepare(`SELECT id,state,error,steer_state,steer_action,steer_error,slot_at,target_job_id,
+      provider,retry_json,retry_version AS retryVersion,can_switch AS canSwitch,
+      (SELECT count(*) FROM voice_edit_clips e WHERE e.pending_id=voice_submissions.pending_prompt_id) AS total,
+      -- A second Stop request can finish before the first clip. Count its
+      -- exact durable transcript without moving it ahead in the merge order.
+      (SELECT count(*) FROM voice_edit_clips e WHERE e.pending_id=voice_submissions.pending_prompt_id AND
+        (e.transcript_id IS NOT NULL OR EXISTS (
+          SELECT 1 FROM voice_submissions s JOIN voice_transcriptions t
+            ON t.user_id=s.user_id AND t.client_recording_id=s.client_recording_id
+          WHERE s.id=e.submission_id AND s.user_id=voice_submissions.user_id
+            AND s.conversation_id=voice_submissions.conversation_id AND t.submitted_at IS NULL
+            AND (t.conversation_id IS NULL OR t.conversation_id=s.conversation_id)
+            AND t.audio_sha256=json_extract(s.audio_json,'$.sha256')
+            AND t.audio_bytes=json_extract(s.audio_json,'$.bytes')))) AS completed
+      FROM voice_submissions WHERE pending_prompt_id=?`).get(id) as (NonNullable<PendingPromptWithFiles["voiceSubmission"]> &
+        { retry_json: string | null; total: number; completed: number }) | undefined;
+    if (!row) return;
+    const { retry_json, total, completed, ...voice } = row;
+    const unbound = !voice.steer_state && !voice.steer_action && ["queued","processing","failed"].includes(voice.state);
+    return { ...voice, editable: Number(total > 0 || unbound), retry: readVoiceRetry(retry_json) ?? null,
+      ...(total > 0 ? { clipProgress: { total, completed } } : {}) };
   }
 
   pendingVoiceActionBusy(id: string): boolean {
@@ -5392,7 +5541,7 @@ export class AppDatabase {
   getPendingPrompt(id: string): PendingPromptWithFiles | undefined {
     const prompt = this.sqlite.prepare("SELECT * FROM pending_prompts WHERE id=?").get(id) as PendingPromptRow | undefined;
     if (!prompt) return undefined;
-    const files = this.sqlite.prepare("SELECT * FROM files WHERE pending_prompt_id=? ORDER BY created_at,id").all(id) as FileRow[];
+    const files = this.sqlite.prepare("SELECT * FROM files WHERE pending_prompt_id=? ORDER BY created_at,rowid").all(id) as FileRow[];
     return { ...prompt, files, voiceSubmission: this.pendingVoice(prompt.id) };
   }
 
@@ -5403,29 +5552,58 @@ export class AppDatabase {
       WHERE pending.id=? AND conversation.user_id=? AND conversation.deleted_at IS NULL
     `).get(id, userId) as PendingPromptRow | undefined;
     if (!prompt) return undefined;
-    return { ...prompt, voiceSubmission: this.pendingVoice(prompt.id), files: this.sqlite.prepare("SELECT * FROM files WHERE pending_prompt_id=? ORDER BY created_at,id").all(id) as FileRow[] };
+    return { ...prompt, voiceSubmission: this.pendingVoice(prompt.id), files: this.sqlite.prepare("SELECT * FROM files WHERE pending_prompt_id=? ORDER BY created_at,rowid").all(id) as FileRow[] };
   }
 
   listPendingPrompts(conversationId: string, status: PendingPromptRow["status"] = "queued"): PendingPromptWithFiles[] {
     const prompts = this.sqlite.prepare(`SELECT * FROM pending_prompts WHERE conversation_id=? AND (
-      (?='queued' AND (status='queued' OR steer_state IS NOT NULL OR EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state IN ('queued','processing','failed'))))
-      OR (?='editing' AND status='editing' AND steer_state IS NULL AND NOT EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state IN ('queued','processing','failed')))
+      (?='queued' AND voice_editor=0 AND (status='queued' OR steer_state IS NOT NULL OR EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state IN ('queued','processing','failed'))))
+      OR (?='editing' AND status='editing' AND steer_state IS NULL AND (voice_editor=1 OR NOT EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state IN ('queued','processing','failed'))))
     ) ORDER BY position,id`).all(conversationId, status, status) as PendingPromptRow[];
-    const files = this.sqlite.prepare("SELECT * FROM files WHERE conversation_id=? AND pending_prompt_id IS NOT NULL ORDER BY created_at,id").all(conversationId) as FileRow[];
+    const files = this.sqlite.prepare("SELECT * FROM files WHERE conversation_id=? AND pending_prompt_id IS NOT NULL ORDER BY created_at,rowid").all(conversationId) as FileRow[];
     return prompts.map((prompt) => ({ ...prompt, voiceSubmission: this.pendingVoice(prompt.id), files: files.filter((file) => file.pending_prompt_id === prompt.id) }));
   }
 
   beginEditingPendingPrompt(id: string): PendingPromptWithFiles | undefined {
     const prompt = this.getPendingPrompt(id);
-    if (!prompt || (prompt.status !== "queued" && prompt.steer_state !== "failed") || !this.pendingVoiceReady(id) || this.pendingVoiceActionBusy(id)) return undefined;
-    this.sqlite.prepare("UPDATE voice_submissions SET steer_state=NULL,steer_action=NULL,steer_error=NULL,slot_at=NULL,target_job_id=NULL WHERE pending_prompt_id=?").run(id);
-    this.sqlite.prepare("UPDATE pending_prompts SET status='editing',updated_at=?,steer_state=NULL,steer_error=NULL,target_job_id=NULL,steer_slot_at=NULL WHERE id=? AND (status='queued' OR steer_state='failed')").run(new Date().toISOString(), id);
+    if (prompt?.voiceSubmission?.editable && !prompt.voiceSubmission.steer_state && !prompt.voice_editor) {
+      this.sqlite.exec("BEGIN IMMEDIATE");
+      try {
+        const hold = this.sqlite.prepare("UPDATE pending_prompts SET voice_editor=1,steer_version=steer_version+1,updated_at=? WHERE id=? AND status='editing' AND voice_editor=0 AND updated_at=?")
+          .run(nextDraftRevision(prompt.updated_at), id, prompt.updated_at);
+        // Adopt a still-transcribing ordinary recording on its first edit.
+        // Its original callback will now commit via the same clip protocol,
+        // never by overwriting the editor with its stale text snapshot.
+        if (hold.changes) this.sqlite.prepare(`INSERT INTO voice_edit_clips(submission_id,pending_id,insert_at)
+          SELECT id,pending_prompt_id,? FROM voice_submissions WHERE id=? AND pending_prompt_id=?
+            AND state IN ('queued','processing','failed') AND steer_state IS NULL AND steer_action IS NULL
+            AND NOT EXISTS(SELECT 1 FROM voice_edit_clips WHERE pending_id=?)`)
+          .run(prompt.content.length, prompt.voiceSubmission.id, id, id);
+        this.sqlite.exec("COMMIT");
+        return hold.changes ? this.getPendingPrompt(id) : undefined;
+      } catch (error) { this.sqlite.exec("ROLLBACK"); throw error; }
+    }
+    if (!prompt || prompt.steer_continuation || (prompt.status !== "queued" && prompt.steer_state !== "failed") || !this.pendingVoiceReady(id) || this.pendingVoiceActionBusy(id)) return undefined;
+    this.sqlite.prepare(`UPDATE voice_submissions SET steer_state=NULL,steer_action=NULL,steer_error=NULL,
+      slot_at=CASE WHEN steer_state IS NULL AND steer_action IS NULL THEN slot_at END,target_job_id=NULL WHERE pending_prompt_id=?`).run(id);
+    this.sqlite.prepare("UPDATE pending_prompts SET status='editing',updated_at=?,steer_state=NULL,steer_error=NULL,target_job_id=NULL,steer_slot_at=NULL,target_pending_id=NULL,target_slot_at=NULL,steer_expired=0,steer_continuation=0,steer_version=steer_version+1 WHERE id=? AND (status='queued' OR steer_state='failed')").run(nextDraftRevision(prompt.updated_at), id);
     return this.getPendingPrompt(id);
   }
 
   restorePendingPrompt(id: string): PendingPromptWithFiles | undefined {
+    const previous = this.getPendingPrompt(id);
+    if (!previous) return undefined;
+    const now = nextDraftRevision(previous.updated_at);
+    if (previous.voice_editor) {
+      this.sqlite.exec("BEGIN IMMEDIATE");
+      try {
+        const saved = this.sqlite.prepare("UPDATE pending_prompts SET voice_editor=0,updated_at=? WHERE id=? AND status='editing' AND voice_editor=1").run(now, id);
+        if (saved.changes) publishVoiceEdit(this.sqlite, id);
+        this.sqlite.exec("COMMIT");
+        return saved.changes ? this.getPendingPrompt(id) : undefined;
+      } catch(error) { this.sqlite.exec("ROLLBACK"); throw error; }
+    }
     if (!this.pendingVoiceReady(id) || this.pendingVoiceActionBusy(id)) return undefined;
-    const now = new Date().toISOString();
     const result = this.sqlite.prepare("UPDATE pending_prompts SET status='queued',updated_at=? WHERE id=? AND status='editing' AND steer_state IS NULL").run(now, id);
     return result.changes ? this.getPendingPrompt(id) : undefined;
   }
@@ -5434,7 +5612,7 @@ export class AppDatabase {
     if (!this.pendingVoiceReady(id) || this.pendingVoiceActionBusy(id)) return undefined;
     const result = this.sqlite.prepare(`
       UPDATE pending_prompts SET content=?,quote_excerpt=?,agent_model=?,reasoning_effort=?,status='queued',updated_at=? WHERE id=? AND steer_state IS NULL
-    `).run(content, quoteExcerpt, selection.model, selection.reasoningEffort, new Date().toISOString(), id);
+    `).run(content, quoteExcerpt, selection.model, selection.reasoningEffort, nextDraftRevision(this.getPendingPrompt(id)?.updated_at), id);
     return result.changes ? this.getPendingPrompt(id) : undefined;
   }
 
@@ -5442,7 +5620,7 @@ export class AppDatabase {
     if (!this.pendingVoiceReady(id) || this.pendingVoiceActionBusy(id)) return undefined;
     const result = this.sqlite.prepare(`
       UPDATE pending_prompts SET content=?,quote_excerpt=?,agent_model=?,reasoning_effort=?,updated_at=? WHERE id=? AND status='editing' AND steer_state IS NULL
-    `).run(content, quoteExcerpt, selection.model, selection.reasoningEffort, new Date().toISOString(), id);
+    `).run(content, quoteExcerpt, selection.model, selection.reasoningEffort, nextDraftRevision(this.getPendingPrompt(id)?.updated_at), id);
     return result.changes ? this.getPendingPrompt(id) : undefined;
   }
 
@@ -5457,26 +5635,28 @@ export class AppDatabase {
     removeFileIds?: string[];
     userId?: string;
     maximumStoredBytes?: number;
+    acceptVoice?: () => void;
+    accepted?: () => void;
   }): PendingPromptWithFiles | undefined {
-    if (!this.pendingVoiceReady(input.id) || this.pendingVoiceActionBusy(input.id)) return undefined;
-    const now = new Date().toISOString();
+    if (this.pendingVoiceActionBusy(input.id)) return undefined;
+    const now = nextDraftRevision(input.expectedUpdatedAt);
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
       const current = this.sqlite.prepare(`
-        SELECT pending.conversation_id,conversation.user_id
+        SELECT pending.conversation_id,conversation.user_id,pending.voice_editor,pending.content
         FROM pending_prompts pending JOIN conversations conversation ON conversation.id=pending.conversation_id
         WHERE pending.id=? AND pending.status='editing' AND pending.steer_state IS NULL AND pending.updated_at=? AND conversation.deleted_at IS NULL
-      `).get(input.id, input.expectedUpdatedAt) as { conversation_id: string; user_id: string } | undefined;
-      if (!current) {
+      `).get(input.id, input.expectedUpdatedAt) as { conversation_id: string; user_id: string; content: string; voice_editor: number } | undefined;
+      if (!current || (!current.voice_editor && !this.pendingVoiceReady(input.id))) {
         this.sqlite.exec("ROLLBACK");
         return undefined;
       }
       const result = this.sqlite.prepare(`
         UPDATE pending_prompts
-        SET content=?,quote_excerpt=?,agent_model=?,reasoning_effort=?,status=?,updated_at=?
+        SET content=?,quote_excerpt=?,agent_model=?,reasoning_effort=?,status=?,updated_at=?,voice_editor=0
         WHERE id=? AND status='editing' AND updated_at=?
       `).run(input.content, input.quoteExcerpt, input.selection.model, input.selection.reasoningEffort,
-        input.nextStatus, now, input.id, input.expectedUpdatedAt);
+        current.voice_editor || input.acceptVoice ? "editing" : input.nextStatus, now, input.id, input.expectedUpdatedAt);
       if (!result.changes) {
         this.sqlite.exec("ROLLBACK");
         return undefined;
@@ -5500,6 +5680,10 @@ export class AppDatabase {
         }
         this.addFile(file);
       }
+      if (current.voice_editor) rebaseVoiceClips(this.sqlite, input.id, current.content, input.content);
+      input.acceptVoice?.();
+      if (current.voice_editor && !input.acceptVoice) publishVoiceEdit(this.sqlite, input.id);
+      input.accepted?.();
       this.sqlite.exec("COMMIT");
       return this.getPendingPrompt(input.id);
     } catch (error) {
@@ -5509,15 +5693,16 @@ export class AppDatabase {
   }
 
   reorderPendingPrompts(conversationId: string, orderedIds: string[]): PendingPromptWithFiles[] {
-    const current = this.listPendingPrompts(conversationId, "queued").map((prompt) => prompt.id);
+    const queued = this.listPendingPrompts(conversationId, "queued");
+    const current = queued.map((prompt) => prompt.id);
     if (current.length !== orderedIds.length || new Set(current).size !== new Set(orderedIds).size || current.some((id) => !orderedIds.includes(id))) {
       throw new Error("待发送队列已经变化，请刷新后重试");
     }
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
       const update = this.sqlite.prepare("UPDATE pending_prompts SET position=?,updated_at=? WHERE id=? AND conversation_id=? AND (status='queued' OR steer_state IS NOT NULL OR EXISTS (SELECT 1 FROM voice_submissions voice WHERE voice.pending_prompt_id=pending_prompts.id AND voice.state IN ('queued','processing','failed')))");
-      const now = new Date().toISOString();
-      orderedIds.forEach((id, index) => update.run(index + 1, now, id, conversationId));
+      const revisions = new Map(queued.map(prompt => [prompt.id, prompt.updated_at]));
+      orderedIds.forEach((id, index) => update.run(index + 1, nextDraftRevision(revisions.get(id)), id, conversationId));
       this.sqlite.exec("COMMIT");
     } catch (error) {
       this.sqlite.exec("ROLLBACK");
@@ -5802,53 +5987,42 @@ export class AppDatabase {
 
   listDispatchablePendingPrompts(limit = 100): PendingPromptWithFiles[] {
     const prompts = this.sqlite.prepare(`
-      SELECT pending.* FROM pending_prompts pending
-      JOIN conversations conversation ON conversation.id=pending.conversation_id
-      LEFT JOIN workflow_validation_dispatch verification ON verification.conversation_id=pending.conversation_id
-      WHERE (verification.conversation_id IS NULL OR verification.pending_prompt_id=pending.id)
-        AND pending.status='queued' AND conversation.deleted_at IS NULL AND conversation.external_status<>'running'
-        AND NOT EXISTS (SELECT 1 FROM voice_submissions voice JOIN pending_prompts blocked ON blocked.id=voice.pending_prompt_id
-          WHERE blocked.conversation_id=pending.conversation_id AND blocked.status IN ('queued','editing')
-          AND blocked.position<=pending.position AND (voice.state<>'completed' OR voice.steer_state IS NOT NULL)
-          AND NOT EXISTS (SELECT 1 FROM conversation_voice_operations v WHERE v.pending_id=pending.id AND v.source_seq>0))
-        AND NOT EXISTS (
-          SELECT 1 FROM jobs active
-          WHERE active.conversation_id=pending.conversation_id AND active.status IN ('queued','running')
-          AND (active.status='running' OR verification.pending_prompt_id IS NULL)
-          AND (active.status='running'
-            OR NOT EXISTS (SELECT 1 FROM conversation_voice_operations v WHERE v.pending_id=pending.id AND v.source_seq>0)
-            OR EXISTS (SELECT 1 FROM conversation_voice_operations v WHERE v.job_id=active.id AND v.source_seq>0))
-        )
-        AND (NOT EXISTS (
-          SELECT 1 FROM wake_plans wake
-          WHERE wake.conversation_id=pending.conversation_id AND wake.state='armed'
-        ) OR EXISTS (
-          SELECT 1 FROM conversation_voice_operations voice
-          WHERE voice.conversation_id=pending.conversation_id AND voice.pending_id=pending.id
-        ))
+      SELECT pending.* FROM workflow_dispatchable_prompts pending
       ORDER BY EXISTS (SELECT 1 FROM conversation_voice_operations v WHERE v.pending_id=pending.id AND v.source_seq>0) DESC,
         pending.position,pending.created_at,pending.id
       LIMIT ?
     `).all(Math.max(1, Math.min(500, limit))) as PendingPromptRow[];
-    return prompts.map((prompt) => this.getPendingPrompt(prompt.id)!).filter(Boolean);
+    return prompts.map((prompt) => this.getPendingPrompt(prompt.id)!).filter(p => p && (!p.steer_continuation || canContinueGuide(this, p)));
   }
 
   materializePendingPrompt(pendingId: string, messageId: string, jobId: string): JobRow | undefined {
-    const prompt = this.getPendingPrompt(pendingId);
-    if (!prompt || prompt.status !== "queued" || !this.pendingVoiceReady(pendingId)) return undefined;
-    if (prompt.voiceSubmission?.slot_at) messageId = pendingId;
     const now = new Date().toISOString();
     this.sqlite.exec("BEGIN IMMEDIATE");
     try {
+      const prompt = this.getPendingPrompt(pendingId);
+      if (!prompt || prompt.status !== "queued" || !this.pendingVoiceReady(pendingId)
+          || !pendingOwnerMatches(this, prompt.conversation_id, pendingId)
+          || (prompt.steer_continuation ? ((prompt.steer_state ?? prompt.voiceSubmission?.steer_state) !== "requested"
+              || !canContinueGuide(this, prompt))
+            : prompt.target_pending_id || prompt.steer_state || prompt.voiceSubmission?.steer_action || prompt.voiceSubmission?.steer_state)) {
+        this.sqlite.exec("ROLLBACK");
+        return undefined;
+      }
+      if (prompt.voiceSubmission?.slot_at || prompt.steer_continuation) messageId = pendingId;
       const scheduled = this.sqlite.prepare(`
         SELECT 1 AS value FROM wake_plans
         WHERE pending_prompt_id=? AND state='triggered'
         UNION ALL SELECT 1 AS value FROM recurring_runs WHERE pending_prompt_id=?
       `).get(pendingId, pendingId) as { value: number } | undefined;
+      const internal = isVoicePending(this,pendingId);
+      // A delayed text anchor may already have guides with reserved display
+      // timestamps. The first message must appear before those guides.
+      const anchored = this.sqlite.prepare("SELECT 1 FROM pending_prompts WHERE target_pending_id=? AND conversation_id=? LIMIT 1")
+        .get(pendingId,prompt.conversation_id);
       this.sqlite.prepare("INSERT INTO messages(id,conversation_id,role,content,quote_excerpt,is_scheduled,created_at,voice_delivery) VALUES(?,?,'user',?,?,?,?,?)")
         .run(messageId, prompt.conversation_id, prompt.content, prompt.quote_excerpt, scheduled ? 1 : 0,
-          prompt.voiceSubmission?.slot_at ?? now, prompt.voiceSubmission?.slot_at ? prompt.voiceSubmission.steer_action ?? "direct" : null);
-      if(isVoicePending(this,pendingId))this.sqlite.prepare('UPDATE messages SET is_internal=1 WHERE id=?').run(messageId);
+          prompt.voiceSubmission?.slot_at ?? prompt.steer_slot_at ?? (anchored ? prompt.created_at : now), prompt.voiceSubmission?.slot_at || prompt.steer_continuation ? "direct" : null);
+      if(internal)this.sqlite.prepare('UPDATE messages SET is_internal=1 WHERE id=?').run(messageId);
       this.sqlite.prepare("UPDATE files SET message_id=?,pending_prompt_id=NULL WHERE pending_prompt_id=?").run(messageId, pendingId);
       this.sqlite.prepare("UPDATE voice_transcriptions SET message_id=?,pending_prompt_id=NULL WHERE pending_prompt_id=?").run(messageId, pendingId);
       const next = this.sqlite.prepare("SELECT COALESCE(MAX(queue_seq),0)+1 AS value FROM jobs").get() as { value: number };
@@ -5862,6 +6036,13 @@ export class AppDatabase {
       this.sqlite.prepare("INSERT INTO para_job_context(job_id,snapshot) SELECT ?,snapshot FROM para_pending_context WHERE pending_id=?").run(jobId, pendingId);
       this.sqlite.prepare("UPDATE wake_plans SET job_id=?,pending_prompt_id=NULL,updated_at=? WHERE pending_prompt_id=?")
         .run(jobId, now, pendingId);
+      if (!scheduled && !internal) bindPendingSteers(this.sqlite, prompt, jobId, messageId);
+      if (prompt.steer_continuation) {
+        if (!this.workflows.ownsJob(prompt.conversation_id, jobId)
+            || !this.workflows.ownsJob(prompt.conversation_id, (prompt.target_job_id ?? prompt.voiceSubmission?.target_job_id)!))
+          throw new Error("Guide continuation changed task ownership");
+        this.sqlite.prepare("UPDATE voice_submissions SET steer_state=NULL,steer_error=NULL WHERE pending_prompt_id=?").run(pendingId);
+      }
       this.sqlite.prepare("DELETE FROM pending_prompts WHERE id=?").run(pendingId);
       this.sqlite.prepare("UPDATE conversations SET updated_at=? WHERE id=?").run(now, prompt.conversation_id);
       this.sqlite.exec("COMMIT");
@@ -5874,7 +6055,7 @@ export class AppDatabase {
 
   materializeSteeredPrompt(pendingId: string, messageId: string, delivery?: {jobId:string;turnId:string;claimedUpdatedAt?:string}): MessageRow | undefined {
     const prompt = this.getPendingPrompt(pendingId);
-    if (!prompt || !this.pendingVoiceReady(pendingId)) return undefined;
+    if (!prompt || !this.pendingVoiceReady(pendingId) || !pendingOwnerMatches(this, prompt.conversation_id, pendingId)) return undefined;
     if (delivery?.claimedUpdatedAt ? prompt.status !== 'editing' || prompt.updated_at !== delivery.claimedUpdatedAt : prompt.status !== 'queued' && prompt.steer_state !== 'sending') return undefined;
     if (prompt.voiceSubmission?.slot_at || prompt.steer_state) messageId = pendingId;
     const now = new Date().toISOString();
@@ -5890,7 +6071,12 @@ export class AppDatabase {
       this.sqlite.prepare("DELETE FROM pending_prompts WHERE id=?").run(pendingId);
       if (delivery) {
         const job = this.getJob(delivery.jobId);
-        if (!job || job.conversation_id !== prompt.conversation_id) throw new Error('Steer delivery ownership mismatch');
+        const bound = prompt.target_job_id ?? prompt.voiceSubmission?.target_job_id;
+        if (!job || job.conversation_id !== prompt.conversation_id || (bound && bound !== job.id)
+            || (prompt.target_pending_id && (bound !== job.id || (job.message_id !== prompt.target_pending_id &&
+                !this.sqlite.prepare("SELECT 1 FROM pending_delivery_receipts WHERE pending_id=? AND slot_at=? AND conversation_id=? AND job_id=? AND message_id=?")
+                  .get(prompt.target_pending_id,prompt.target_slot_at ?? null,prompt.conversation_id,job.id,job.message_id)))))
+          throw new Error('Steer delivery ownership mismatch');
         this.sqlite.prepare('INSERT INTO remote_steered_inputs(message_id,job_id,turn_id) VALUES(?,?,?)')
           .run(messageId,delivery.jobId,delivery.turnId);
         this.repairControlledRemoteImports(prompt.conversation_id);
@@ -6018,6 +6204,7 @@ export class AppDatabase {
     userId?: string,
     maximumStoredBytes = Number.MAX_SAFE_INTEGER,
     validateSource?: () => void,
+    accepted?: () => void,
   ): JobRow {
     const now = new Date().toISOString();
     this.sqlite.exec("BEGIN IMMEDIATE");
@@ -6043,6 +6230,7 @@ export class AppDatabase {
       );
       this.sqlite.prepare("UPDATE conversations SET updated_at=? WHERE id=?").run(message.created_at, message.conversation_id);
       this.bumpConversationSidebarOrder(message.conversation_id);
+      accepted?.();
       this.sqlite.exec("COMMIT");
       return this.getJob(id)!;
     } catch (error) {
@@ -6371,6 +6559,27 @@ export class AppDatabase {
     return this.sqlite.prepare("SELECT * FROM jobs WHERE conversation_id=? AND status IN ('queued','running') ORDER BY created_at DESC,id DESC LIMIT 1").get(conversationId) as JobRow | undefined;
   }
 
+  voiceDeliveryStates(conversationId: string): Record<string,string> {
+    // Reservation happens before executor startup. Only a turn receipt
+    // establishes that the engine accepted this input, including after reload.
+    const rows = this.sqlite.prepare(`SELECT j.message_id,j.status,
+        EXISTS(SELECT 1 FROM pending_delivery_receipts p WHERE p.pending_id=j.message_id
+          AND p.conversation_id=j.conversation_id AND p.job_id=j.id AND p.target_job_id IS NOT NULL) AS continuation,
+        CASE WHEN j.status='running' THEN
+          EXISTS (SELECT 1 FROM remote_controlled_turns t WHERE t.job_id=j.id)
+          OR EXISTS (SELECT 1 FROM job_attempt_state a WHERE a.job_id=j.id
+            AND json_extract(a.state_json,'$.acceptedTurnId') IS NOT NULL)
+        END AS accepted
+      FROM jobs j JOIN messages m ON m.id=j.message_id AND m.conversation_id=j.conversation_id
+      WHERE j.conversation_id=? AND m.voice_delivery IN ('direct','insert')
+      ORDER BY j.queue_seq`).all(conversationId) as {message_id:string;status:string;accepted:number;continuation:number}[];
+    return Object.fromEntries(rows.map(row => {
+      const status = row.status === "running" && !row.accepted ? "dispatching" : row.status;
+      return [row.message_id, row.continuation && ["queued","dispatching","running"].includes(status)
+        ? "continuation:" + status : status];
+    }));
+  }
+
   listActiveJobsForConversation(conversationId: string): JobRow[] {
     return this.sqlite.prepare("SELECT * FROM jobs WHERE conversation_id=? AND status IN ('queued','running') ORDER BY queue_seq,id").all(conversationId) as JobRow[];
   }
@@ -6416,7 +6625,7 @@ export class AppDatabase {
   stageJobFinalization(id: string, payload: JobFinalizationPayload): void {
     const result = this.sqlite.prepare(`
       UPDATE jobs SET finalization_state='staging',finalization_payload=?,finalization_error=NULL,updated_at=?
-      WHERE id=? AND status='running' AND finalization_state='staging'
+      WHERE id=? AND status IN ('running','delivering') AND finalization_state='staging'
     `).run(JSON.stringify(payload), new Date().toISOString(), id);
     if (!result.changes) {
       const existing = this.getJob(id);
@@ -6449,7 +6658,7 @@ export class AppDatabase {
       .run(parseReplyStatus(row.content), message.id, message.created_at, conversationId);
   }
 
-  finalizeJob(id: string, conversationId: string, payload: JobFinalizationPayload): void {
+  finalizeJob(id: string, conversationId: string, payload: JobFinalizationPayload, remoteQuota?: number): void {
     const job = this.getJob(id);
     if (!job || job.conversation_id !== conversationId) throw new Error("Job finalization target is invalid");
     if (["db_committed", "published"].includes(job.finalization_state)) return;
@@ -6462,10 +6671,36 @@ export class AppDatabase {
     try {
       const conversation = this.sqlite.prepare("SELECT deleted_at FROM conversations WHERE id=?").get(conversationId) as { deleted_at: string | null } | undefined;
       if (!conversation || conversation.deleted_at) throw new Error("Conversation is unavailable during finalization");
+      // The local executor and a late remote transfer both publish here. Check
+      // inside the write transaction so an accepted follow-up cannot race the
+      // status badge or leave a different result in a replayed finalization.
+      if (parseReplyStatus(payload.message.content) === "success") {
+        const owner = this.workflows.forEntity("job", id);
+        if (owner && this.workflows.hasAcceptedInput(owner.id)) {
+          const body = payload.message.content.replace(/^\uFEFF?\s*(?:\[(?:成功|已完成|已答复)\]\(#pp-status-success\)[ \t]*){1,8}/, "");
+          const content = "[处理中](#pp-status-pending) 本轮结果已保留，同一任务还有补充待处理。\n\n" + body;
+          payload = { ...payload, message: { ...payload.message, content } };
+        }
+      }
       this.sqlite.prepare(`
         INSERT OR IGNORE INTO messages(id,conversation_id,role,content,quote_excerpt,created_at)
         VALUES(?,?,?,?,?,?)
       `).run(payload.message.id, conversationId, payload.message.role, payload.message.content, payload.message.quote_excerpt ?? null, payload.message.created_at);
+      if (job.status === "delivering") {
+        const owner = this.getConversation(conversationId)?.user_id;
+        if (!owner || remoteQuota === undefined) throw new Error("Remote result ownership is unavailable");
+        if (!isHostRootUser(owner)) this.assertUserFileQuota(owner, payload.files, remoteQuota);
+        const matched = this.sqlite.prepare(`INSERT INTO remote_result_receipts(job_id,worker_id,delivery_id,expires_at)
+          SELECT job_id,worker_id,delivery_id,expires_at FROM remote_result_deliveries
+          WHERE job_id=? AND message_id=? AND state='verifying' AND received=total AND expires_at>?`).run(id, payload.message.id, Date.now());
+        if (!matched.changes) throw new Error("Remote result receipt is no longer valid");
+        this.sqlite.prepare("DELETE FROM remote_result_deliveries WHERE job_id=?").run(id);
+        this.sqlite.prepare("UPDATE messages SET content=? WHERE id=? AND conversation_id=? AND role='assistant'")
+          .run(payload.message.content, payload.message.id, conversationId);
+        this.sqlite.prepare("UPDATE conversations SET latest_reply_status=? WHERE id=? AND latest_reply_message_id=?")
+          .run(parseReplyStatus(payload.message.content), conversationId, payload.message.id);
+      }
+      if (payload.message.role === "assistant") bindReplySelection(this.sqlite, id, conversationId, payload.message.id);
       if (payload.finalChoice) {
         const binding = payload.finalChoice;
         // A steer may arrive while output files are being finalized.
@@ -6499,7 +6734,9 @@ export class AppDatabase {
       `).run(JSON.stringify(payload), now, id);
       this.sqlite.prepare(`
         UPDATE conversations
-        SET status='idle',has_unread_result=1,unread_anchor_message_id=COALESCE(unread_anchor_message_id,?),
+        SET status=CASE WHEN EXISTS(SELECT 1 FROM jobs WHERE conversation_id=conversations.id AND status='running')
+            THEN 'running' ELSE 'idle' END,
+          has_unread_result=1,unread_anchor_message_id=COALESCE(unread_anchor_message_id,?),
           last_active_at=CASE WHEN ?=1 THEN ? ELSE last_active_at END,updated_at=?
         WHERE id=?
       `).run(payload.message.id, payload.files.some((file) => file.kind === "output" && /^image\//i.test(file.mime_type)) ? 1 : 0, now, now, conversationId);
@@ -6559,7 +6796,7 @@ export class AppDatabase {
     } catch (error) { this.sqlite.exec("ROLLBACK"); throw error; }
   }
 
-  finishJob(id: string, conversationId: string, status: Exclude<JobStatus, "queued" | "running">, error: string | null = null, assistantNotice?: string): void {
+  finishJob(id: string, conversationId: string, status: Exclude<JobStatus, "queued" | "running" | "delivering">, error: string | null = null, assistantNotice?: string): void {
     const now = new Date().toISOString();
     const assistantNoticeId = assistantNotice ? crypto.randomUUID() : null;
     this.sqlite.exec("BEGIN IMMEDIATE");
@@ -6625,6 +6862,12 @@ export class AppDatabase {
       this.sqlite.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  lastEventMatches(jobId: string, eventType: string, payload: unknown): boolean {
+    const row = this.sqlite.prepare("SELECT event_type,payload FROM job_events WHERE job_id=? ORDER BY seq DESC LIMIT 1")
+      .get(jobId);
+    return !!row && row.event_type === eventType && row.payload === JSON.stringify(payload);
   }
 
   appendEvent(jobId: string, eventType: string, payload: unknown, trial?: StreamTrial, streamItem?: string): number {

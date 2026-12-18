@@ -84,12 +84,88 @@ export function snapshotNativeHistoryPage(home:string,m:NativeHistoryDefinition,
   }finally{if(fd!==undefined)fs.closeSync(fd);db.close();if(!complete)try{fs.unlinkSync(target);}catch{}}
 }
 export function nativeHistoryDigests(home:string,m:NativeHistoryDefinition):Record<string,NativeHistoryDigest>{
-  const db=open(home);try{db.exec('BEGIN');check(db,m);return Object.fromEntries(m.tables.map(t=>[t,digest(db,t,m.threadIds)]));}finally{db.close();}
+  const db=open(home);try{db.exec('BEGIN');const {added}=projection(db,m);return Object.fromEntries(m.tables.map(t=>[t,projectedDigest(db,t,m.threadIds,added[t])]));}finally{db.close();}
+}
+// The only supported forward projections add nullable fields. Verify both
+// the exact SQL reversal and the entire original migration prefix. Never
+// execute schema SQL from a manifest, or discard a populated new column.
+type Projection={history:NativeHistoryDefinition;added:Record<string,string[]>};
+function projection(db:DatabaseSync,m:NativeHistoryDefinition):Projection{
+  const reject=():never=>{throw new Error('native_history_engine_schema_incompatible');};
+  const schema=objects(db),schemaSha256=hash(JSON.stringify(schema));
+  if(schemaSha256===m.schemaSha256){check(db,m);return {history:m,added:{}};}
+  const tables=TABLES.filter(t=>schema.some(s=>s.type==='table' && s.name===t));
+  const migrations=[...selected(db,'_sqlx_migrations')];
+  if(hash(JSON.stringify(m.schema))!==m.schemaSha256 || JSON.stringify(m.tables)!==JSON.stringify(tables)
+    || ![10,11].includes(migrations.length) || migrations.some((row,i)=>row.version!==i+1 || row.success!==1))reject();
+  const added:Record<string,string[]>={};
+  let prior=schema;
+  for(let n=migrations.length;n>=10;n--){
+    const checksum=migrations[n-1].checksum;
+    const expected=n===11?'8f2255e6def60f62d25ab22149f032e89fda0966b6c1e8bbba77b58b56c388b266b5bd9ff89be690a51bb5f906eb5b10'
+      :'235f53959d17b0cbddb2d91311dc64864c07dc9a71a2da1350348dc0a8334fddfa9788811843d1b5b421eb1fb967ceb7';
+    if(!(checksum instanceof Uint8Array) || Buffer.from(checksum).toString('hex')!==expected)reject();
+    const table=n===11?'thread_history_projection_state':'thread_turns';
+    added[table]=n===11?['items_revision','items_revision_byte_offset']:['client_turn_id'];
+    const sql=prior.find(s=>s.name===table && s.type==='table')?.sql;
+    if(!sql)return reject();
+    const old=n===11?sql.replace(/, items_revision TEXT, items_revision_byte_offset INTEGER\)$/,')'):sql.replace(', client_turn_id TEXT,',',');
+    if(old===sql)reject();
+    prior=prior.map(s=>s.name===table && s.type==='table'?{...s,sql:old}:s);
+    if(hash(JSON.stringify(prior))!==m.schemaSha256)continue;
+    if(hash(migrations.slice(0,n-1).map(encode).join(''))!==m.migrationsSha256)reject();
+    const history={...m,schema,schemaSha256,migrationsSha256:hash(migrations.map(encode).join(''))};
+    check(db,history);
+    return {history,added};
+  }
+  return reject();
+}
+function originalRow(row:Row,fields:string[]=[],removing=false):Row{
+  for(const key of fields){
+    if(removing && row[key]!==null)throw new Error('native_history_engine_schema_incompatible');
+    delete row[key];
+  }
+  return row;
+}
+function projectedDigest(db:DatabaseSync,table:string,ids:string[],fields?:string[],removing=false):NativeHistoryDigest{
+  if(!fields)return digest(db,table,ids);
+  const sum=crypto.createHash('sha256');let rows=0;
+  for(const row of selected(db,table,ids)){sum.update(encode(originalRow(row,fields,removing)));rows++;}
+  return {rows,sha256:sum.digest('hex')};
+}
+// Compare all original columns and newly populated fields in one read snapshot.
+export function refreshPreparingHistory(home:string,m:NativeHistoryDefinition,expected:Record<string,NativeHistoryDigest>,
+  owner:{userId:string;threadIds:string[];engineVersion:string}){
+  const ids=[...new Set(owner.threadIds)].sort();
+  if(m.userId!==owner.userId || !ids.length || JSON.stringify(ids)!==JSON.stringify(m.threadIds))
+    throw new Error('native_history_engine_schema_incompatible');
+  const db=open(home);
+  try{
+    db.exec('BEGIN');
+    const {history,added}=projection(db,m);
+    if(history===m)return null;
+    history.engineVersion=owner.engineVersion;
+    let populated=false;
+    const tables=history.tables;
+    const digests:Record<string,NativeHistoryDigest>={};
+    for(const table of tables){
+      const before=crypto.createHash('sha256'),after=crypto.createHash('sha256');let rows=0;
+      for(const row of selected(db,table,ids)){
+        after.update(encode(row));rows++;
+        if(added[table]?.some(key=>row[key]!==null))populated=true;
+        originalRow(row,added[table]);
+        before.update(encode(row));
+      }
+      if(expected[table]?.rows!==rows || expected[table].sha256!==before.digest('hex'))throw new Error('native_history_rows_conflict');
+      digests[table]={rows,sha256:after.digest('hex')};
+    }
+    return {history,digests,populated};
+  }finally{db.close();}
 }
 export function removeNativeHistoryParts(home:string,m:NativeHistoryDefinition,expected:Record<string,NativeHistoryDigest>):void{
   const db=open(home,true);try{
-    db.exec('BEGIN IMMEDIATE');check(db,m);
-    for(const table of m.tables){const actual=digest(db,table,m.threadIds);if(actual.rows && JSON.stringify(actual)!==JSON.stringify(expected[table]))throw new Error('native_history_rows_conflict');}
+    db.exec('BEGIN IMMEDIATE');const {added}=projection(db,m);
+    for(const table of m.tables){const actual=projectedDigest(db,table,m.threadIds,added[table],true);if(actual.rows && JSON.stringify(actual)!==JSON.stringify(expected[table]))throw new Error('native_history_rows_conflict');}
     for(const table of [...m.tables].reverse())db.prepare(`DELETE FROM ${q(table)} WHERE thread_id IN (${m.threadIds.map(()=>'?').join(',')})`).run(...m.threadIds);
     db.exec('COMMIT');
   }catch(e){try{db.exec('ROLLBACK');}catch{}throw e;}finally{db.close();}
@@ -100,15 +176,15 @@ export async function restoreNativeHistoryPage(home:string,m:NativeHistoryDefini
   if(!m.tables.includes(page.table) || fs.statSync(file).size!==page.bytes)throw new Error('native_history_page_invalid');
   const db=open(home,true);let rows=0;const sum=crypto.createHash('sha256');
   try{
-    db.exec('BEGIN IMMEDIATE');check(db,m);const pk=keys(db,page.table);
-    const cols=(db.prepare(`PRAGMA table_info(${q(page.table)})`).all() as Array<{name:string}>).map(c=>c.name);
+    db.exec('BEGIN IMMEDIATE');const fields=projection(db,m).added[page.table];const pk=keys(db,page.table);
+    const cols=(db.prepare(`PRAGMA table_info(${q(page.table)})`).all() as Array<{name:string}>).map(c=>c.name).filter(key=>!fields?.includes(key));
     const get=db.prepare(`SELECT * FROM ${q(page.table)} WHERE ${pk.map(k=>`${q(k)} IS ?`).join(' AND ')}`);
     const insert=db.prepare(`INSERT INTO ${q(page.table)}(${cols.map(q).join(',')}) VALUES(${cols.map(()=>'?').join(',')})`);
     const input=readline.createInterface({input:fs.createReadStream(file),crlfDelay:Infinity});
     try{for await(const text of input){
       const row=decode(text);if(!m.threadIds.includes(String(row.thread_id)) || Object.keys(row).join(',')!==cols.join(','))throw new Error('native_history_page_identity');
       sum.update(text+'\n');rows++;const old=get.get(...pk.map(k=>row[k])) as Row|undefined;
-      if(old && encode(old)!==encode(row))throw new Error('native_history_rows_conflict');
+      if(old && encode(originalRow(old,fields))!==encode(row))throw new Error('native_history_rows_conflict');
       if(!old)insert.run(...cols.map(k=>row[k]));
     }}finally{input.close();}
     if(rows!==page.rows || sum.digest('hex')!==page.sha256)throw new Error('native_history_page_checksum');

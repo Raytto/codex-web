@@ -30,6 +30,7 @@ export type RemoteAttachment = {
 
 export type RemoteRunRequest = {
   jobId: string;
+  resultDeliveryId?: string;
   conversationId: string;
   projectRoot: string;
   codexThreadId: string | null;
@@ -124,11 +125,12 @@ export type RemoteWorkerUpdateResult = {
 export type RemoteCodexAccountsState = { accounts: CodexAccountView[]; activeAccountId: string };
 
 export type ServerToRemoteWorker =
+  | import("../remote-worker/src/result-wire.js").ResultControl
   | ({ type: "gemini_accounts"; requestId: string } & GeminiAccountRequest)
   | { type: "node_transfer"; spec: import("../remote-worker/src/node-transfer-types.js").TransferSpec }
   | { type: "credential_replace"; workerId: string; credentialId: string; token: string }
   | { type: "run_release"; jobId: string }
-  | { type: "authenticated"; workerId: string; heartbeatIntervalMs: number; migrationOnly?: boolean }
+  | { type: "authenticated"; workerId: string; heartbeatIntervalMs: number; migrationOnly?: boolean; resultDelivery?: 1 }
   | { type: "project_watch"; projects: Array<{ id: string; rootPath: string }> }
   | { type: "request_failed"; requestId?: string; message: string }
   | { type: "project_fs"; requestId: string; action: "list" | "create" | "validate" | "initialize"; path: string; name?: string; content?: string }
@@ -150,6 +152,7 @@ export type ServerToRemoteWorker =
   | { type: "heartbeat_ack"; at: string };
 
 export type RemoteWorkerToServer =
+  | import("../remote-worker/src/result-wire.js").ResultOffer
   | ({ type: "gemini_accounts_result"; requestId: string; ok: boolean; message?: string } & GeminiAccountResult)
   | { type: "credential_saved"; credentialId: string }
   | { type: "hello"; protocolVersion: number; workerId: string; machineName: string; enrollmentToken: string; platform: string; workerVersion: string; workerRelease?: string | null; workerCommit?: string | null; capabilities?: { completeWorkflows?: boolean; workerUpdate?: boolean; waitAutomation?: boolean; capacityConfig?: boolean; dynamicWaitTool?: boolean; agentTurnContext?: boolean; accountSkills?: boolean; titleAgent?: boolean; geminiTitleAgent?: boolean; deviceCredentials?: boolean; codexAccounts?: boolean; geminiAccounts?: boolean; geminiUsage?: boolean; geminiUsageCached?: boolean; geminiSteering?: boolean; threadRolloutSize?: boolean; threadLifecycle?: boolean; nodeTransfers?: boolean }; codexVersion: string; capacity: number }

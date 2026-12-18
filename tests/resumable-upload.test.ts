@@ -227,7 +227,7 @@ test("tus permission failure stays finalizing; concurrent retries and restart gr
   // A new service instance models loss of the in-memory completion lock.
   const { ResumableUploadService } = await import("../server/resumable-upload.js");
   const recovery = new ResumableUploadService({ db: f.instance.db, config: f.instance.config,
-    availableDiskBytes: () => Number.MAX_SAFE_INTEGER, maximumStoredBytesForUser: () => Number.MAX_SAFE_INTEGER });
+    maximumStoredBytesForUser: () => Number.MAX_SAFE_INTEGER });
   const recovered = await recovery.recover();
   assert.equal(recovered.finalized, 1);
   assert.equal(f.access(item.final).status, 0);

@@ -1,3 +1,6 @@
+import type { ResultOffer } from "../remote-worker/src/result-wire.js";
+import { RemoteResults } from "./remote-results.js";
+import { workerAtLeast } from "./remote-worker-version.js";
 import { steerNotReady } from "./steer-readiness.js";
 import { SqliteTelemetry, guardedCallback, reportBackgroundError, shortSqliteAttempt } from './sqlite-contention.js';
 import { ExecutionUncertainError } from "./execution-ownership.js";
@@ -50,7 +53,7 @@ export function remoteThreadSyncTimeoutMs(): number {
   return REMOTE_THREAD_SYNC_TIMEOUT_MAX_MS;
 }
 
-type Connection = { socket: WebSocket; workerId: string; capacity: number; lastHeartbeat: number; lastMessageAt: number; activeJobs: Set<string>; heartbeatSeen: boolean; waitAutomation: boolean; completeWorkflows: boolean; capacityConfig: boolean; dynamicWaitTool: boolean; agentTurnContext: boolean; accountSkills: boolean; titleAgent: boolean; geminiTitleAgent: boolean; codexAccounts: boolean; geminiAccounts: boolean; geminiUsage: boolean; geminiUsageCached: boolean; geminiSteering: boolean; threadRolloutSize: boolean; threadLifecycle: boolean; deviceCredentials: boolean; migrationOnly: boolean; accountSwitching: boolean; nodeTransfers: boolean };
+type Connection = { resultDelivery: boolean; credentialId?: string; initialOffers?: Set<string>; socket: WebSocket; workerId: string; capacity: number; lastHeartbeat: number; lastMessageAt: number; activeJobs: Set<string>; heartbeatSeen: boolean; waitAutomation: boolean; completeWorkflows: boolean; capacityConfig: boolean; dynamicWaitTool: boolean; agentTurnContext: boolean; accountSkills: boolean; titleAgent: boolean; geminiTitleAgent: boolean; codexAccounts: boolean; geminiAccounts: boolean; geminiUsage: boolean; geminiUsageCached: boolean; geminiSteering: boolean; threadRolloutSize: boolean; threadLifecycle: boolean; deviceCredentials: boolean; migrationOnly: boolean; accountSwitching: boolean; nodeTransfers: boolean };
 type BootstrapGrant = { platform: RemoteWorkerBootstrapPlatform; expiresAt: number };
 type PendingFs = { workerId: string; resolve(value: RemoteProjectFsResult): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
 type PendingRename = { workerId: string; resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
@@ -78,7 +81,7 @@ export type StoredArtifact = RemoteArtifact & { tempPath: string; sha256: string
 export type StoredFetchedArtifact = RemoteFetchedArtifact & { tempPath: string; sha256: string };
 export type RemoteUploadReservation = {
   id: string;
-  kind: "job" | "fetch";
+  kind: "job" | "fetch" | "result";
   ownerId: string;
   expectedSize: number;
   name: string;
@@ -86,15 +89,28 @@ export type RemoteUploadReservation = {
   temporaryPath: string;
   finalPath: string;
 };
+type RemoteExecutionResult = {
+  finalResponse: string; artifacts: StoredArtifact[]; delivery?: ResultOffer;
+  omittedArtifacts: NonNullable<Extract<TenantWorkerEvent, { type: "completed" }>["omittedArtifacts"]>;
+};
+export class RemoteReceiptPending extends ExecutionUncertainError {
+  constructor(readonly workerId: string, readonly deliveryId: string) {
+    super("远端执行状态尚未确认，正在等待原节点回连");
+  }
+}
 type PendingJob = {
   workerId: string;
+  deliveryId?: string;
+  previousTokenHashes?: string[];
+  credentialId?: string;
+  credentialRevoked?: boolean;
   transferToken: string;
   observedActive: boolean;
   inputFiles: Map<string, { row: FileRow; absolutePath: string }>;
   artifacts: Map<string, StoredArtifact>;
   activeUploads: Map<string, RemoteUploadReservation>;
   uploadedBytes: number;
-  resolve(value: { finalResponse: string; artifacts: StoredArtifact[]; omittedArtifacts: NonNullable<Extract<TenantWorkerEvent, { type: "completed" }>["omittedArtifacts"]> }): void;
+  resolve(value: RemoteExecutionResult): void;
   reject(error: Error): void;
   onThreadStarted(threadId: string): void;
   onProgress(payload: unknown): void;
@@ -107,11 +123,14 @@ type PersistedRemoteJob = {
   version: 1;
   jobId: string;
   workerId: string;
-  transferToken: string;
+  deliveryId?: string;
+  credentialId?: string;
+  transferToken?: string; // Pre-1.22.11 lease only.
+  transferTokenHashes?: string[];
   inputFileIds: string[];
   artifacts: StoredArtifact[];
   uploadedBytes: number;
-  terminalEvent?: Extract<TenantWorkerEvent, { type: "completed" | "failed" }>;
+  terminalEvent?: Extract<TenantWorkerEvent, { type: "completed" | "failed" }> & { delivery?: ResultOffer };
 };
 
 export type ExecutorView = {
@@ -159,6 +178,7 @@ export type ExecutorView = {
 };
 
 export class RemoteWorkerGateway extends EventEmitter {
+  readonly results: RemoteResults;
   private readonly server = new WebSocketServer({ noServer: true, maxPayload: REMOTE_WORKER_MAX_MESSAGE_BYTES });
   private readonly connections = new Map<string, Connection>();
   private readonly pendingRolloutSizes = new Map<string, { workerId: string; resolve(value: number | null): void; timer: ReturnType<typeof setTimeout> }>();
@@ -192,6 +212,19 @@ export class RemoteWorkerGateway extends EventEmitter {
       throw new Error("Remote Worker release package is missing from the production image");
     }
     this.telemetry = new SqliteTelemetry(db.sqlite);
+    this.results = new RemoteResults(db, config, {
+      send: (workerId, command) => {
+        const c = this.connections.get(workerId);
+        if (!c?.resultDelivery || c.migrationOnly || c.socket.readyState !== WebSocket.OPEN || !this.credentialActive(c)) return false;
+        this.send(c.socket, command);
+        return true;
+      },
+      changed: (jobId, event, messageId) => this.emit("result_changed", jobId, event, messageId),
+      late: (workerId, offer, messageId) => this.emit("late_result", workerId, offer, messageId),
+      track: task => {
+        if (!this.emit("result_task", task)) void task.catch(() => console.warn("Remote result verification interrupted"));
+      },
+    });
     for (const worker of db.listRemoteWorkers()) db.markRemoteWorkerOffline(worker.id);
     for (const worker of db.listRemoteWorkers()) this.maybeQueueAutomaticWorkerUpdate(worker.id);
     sweepOwnedStagingDirectories(config.dataRoot, "remote-worker-staging", (jobId) => {
@@ -212,7 +245,11 @@ export class RemoteWorkerGateway extends EventEmitter {
       if (pathname !== `${this.config.basePath}/api/remote-workers/connect`) { socket.destroy(); return; }
       this.server.handleUpgrade(request, socket, head, (ws) => this.server.emit("connection", ws, request));
     });
-    this.heartbeatTimer = setInterval(() => guardedCallback("worker_heartbeat_sweep", () => this.checkHeartbeats()), 15_000);
+    this.results.sweep();
+    this.heartbeatTimer = setInterval(() => guardedCallback("worker_heartbeat_sweep", () => {
+      this.checkHeartbeats();
+      this.results.sweep();
+    }), 15_000);
     this.heartbeatTimer.unref();
   }
 
@@ -567,6 +604,8 @@ export class RemoteWorkerGateway extends EventEmitter {
 
   revokeDeviceCredential(workerId: string): void {
     this.db.revokeRemoteWorkerDevice(workerId);
+    this.results.revoke(workerId);
+    for (const job of this.pendingJobs.values()) if (job.workerId === workerId) job.credentialRevoked = true;
     const connection = this.connections.get(workerId);
     this.connections.delete(workerId);
     this.db.markRemoteWorkerOffline(workerId);
@@ -641,13 +680,15 @@ export class RemoteWorkerGateway extends EventEmitter {
     });
   }
 
-  run(workerId: string, request: Omit<RemoteRunRequest, "transferToken" | "attachments">, inputs: Array<{ row: FileRow; absolutePath: string }>, callbacks: Pick<PendingJob, "onThreadStarted" | "onProgress" | "onContextUsage" | "onQuotaUsage">): Promise<{ finalResponse: string; artifacts: StoredArtifact[]; omittedArtifacts: NonNullable<Extract<TenantWorkerEvent, { type: "completed" }>["omittedArtifacts"]> }> {
+  run(workerId: string, request: Omit<RemoteRunRequest, "transferToken" | "attachments">, inputs: Array<{ row: FileRow; absolutePath: string }>, callbacks: Pick<PendingJob, "onThreadStarted" | "onProgress" | "onContextUsage" | "onQuotaUsage">): Promise<RemoteExecutionResult> {
     const connection = this.connection(workerId);
     if (this.pendingJobs.has(request.jobId)) return Promise.reject(new Error("远程任务已经存在"));
     const transferToken = crypto.randomBytes(32).toString("base64url");
     return new Promise((resolve, reject) => {
       const pending: PendingJob = {
         workerId, transferToken, observedActive: false, resolve, reject, ...callbacks,
+        deliveryId: connection.resultDelivery ? crypto.randomUUID() : undefined,
+        credentialId: connection.credentialId,
         inputFiles: new Map(inputs.map((input) => [input.row.id, input])),
         artifacts: new Map(),
         activeUploads: new Map(),
@@ -663,11 +704,11 @@ export class RemoteWorkerGateway extends EventEmitter {
         size: row.size,
         downloadPath: `/api/remote-worker-files/${encodeURIComponent(request.jobId)}/input/${encodeURIComponent(row.id)}`,
       }));
-      this.send(connection.socket, { type: "run", request: { ...request, transferToken, attachments } });
+      this.send(connection.socket, { type: "run", request: { ...request, transferToken, attachments, resultDeliveryId: pending.deliveryId } });
     });
   }
 
-  resume(jobId: string, workerId: string, callbacks: Pick<PendingJob, "onThreadStarted" | "onProgress" | "onContextUsage" | "onQuotaUsage">): Promise<{ finalResponse: string; artifacts: StoredArtifact[]; omittedArtifacts: NonNullable<Extract<TenantWorkerEvent, { type: "completed" }>["omittedArtifacts"]> }> {
+  resume(jobId: string, workerId: string, callbacks: Pick<PendingJob, "onThreadStarted" | "onProgress" | "onContextUsage" | "onQuotaUsage">): Promise<RemoteExecutionResult> {
     if (this.pendingJobs.has(jobId)) return Promise.reject(new Error("远程任务已经恢复"));
     const state = this.readRecoveryState(jobId);
     if (!state || state.workerId !== workerId) return Promise.reject(new Error("远程任务恢复租约不存在或不匹配"));
@@ -693,7 +734,11 @@ export class RemoteWorkerGateway extends EventEmitter {
     return new Promise((resolve, reject) => {
       const pending: PendingJob = {
         workerId,
-        transferToken: state.transferToken,
+        transferToken: crypto.randomBytes(32).toString("base64url"),
+        previousTokenHashes: state.transferTokenHashes ?? [credentialHash(state.transferToken!)],
+        credentialId: state.credentialId ?? this.db.listRemoteWorkerCredentials(workerId)
+          .find(key => key.state === "active" && key.issued_at <= job.updated_at)?.credential_id,
+        deliveryId: state.deliveryId,
         observedActive: false,
         resolve,
         reject,
@@ -703,14 +748,29 @@ export class RemoteWorkerGateway extends EventEmitter {
         activeUploads: new Map(),
         uploadedBytes: state.uploadedBytes,
       };
+      // Rewrite a pre-upgrade lease once, dropping its plaintext transfer secret.
+      if (state.transferToken) this.persistPendingJob(jobId, pending, state.terminalEvent);
       this.pendingJobs.set(jobId, pending);
       pending.disconnectTimer = setTimeout(() => this.failJob(jobId, new ExecutionUncertainError("远端执行退出尚未确认：远程电脑未在 90 秒内恢复该任务")), 90_000);
       this.updatePresence(workerId);
       if (state.terminalEvent) queueMicrotask(() => this.handleJobEvent(jobId, pending, state.terminalEvent!));
+      else if (state.deliveryId) {
+        // The first offer may have preceded restoration of this job's lease.
+        const connection = this.connections.get(workerId);
+        if (connection?.resultDelivery && !connection.migrationOnly && connection.socket.readyState === WebSocket.OPEN)
+          this.send(connection.socket, { type: "result_request", jobId, deliveryId: state.deliveryId });
+      }
     });
   }
 
   release(jobId: string): void {
+    const saved = this.readRecoveryState(jobId);
+    const offer = saved?.terminalEvent?.delivery;
+    if (saved && offer && saved.deliveryId === offer.deliveryId && ["completed", "cancelled"].includes(this.db.getJob(jobId)?.status ?? "")) {
+      this.results.recordTextReceipt(saved.workerId, jobId, offer.deliveryId);
+      const c = this.connections.get(saved.workerId);
+      if (c?.resultDelivery && !c.migrationOnly) this.send(c.socket, { type: "result_release", jobId, deliveryId: offer.deliveryId });
+    }
     const pending = this.pendingJobs.get(jobId);
     if (pending?.disconnectTimer) clearTimeout(pending.disconnectTimer);
     this.pendingJobs.delete(jobId);
@@ -735,6 +795,10 @@ export class RemoteWorkerGateway extends EventEmitter {
   ): Promise<string> {
     const pending = this.pendingJobs.get(jobId);
     if (!pending) return Promise.reject(new Error(steerNotReady));
+    // Missing transport here is known to precede any registration or send.
+    // A lost reply after socket.send remains uncertain and is never retried.
+    const live = this.connections.get(pending.workerId);
+    if (!live || live.socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error(steerNotReady));
     const connection = this.connection(pending.workerId);
     const requestId = crypto.randomUUID();
     for (const input of inputs) pending.inputFiles.set(input.row.id, input);
@@ -837,16 +901,31 @@ export class RemoteWorkerGateway extends EventEmitter {
     });
   }
 
+  private credentialActive(scope: { workerId: string; credentialId?: string }): boolean {
+    return Boolean(scope.credentialId && this.db.sqlite.prepare(`SELECT 1 FROM remote_worker_credentials
+      WHERE worker_id=? AND credential_id=? AND state='active' AND (expires_at IS NULL OR expires_at>?)`)
+      .get(scope.workerId, scope.credentialId, new Date().toISOString()));
+  }
+
+  private transferOwner(jobId: string, pending: PendingJob): boolean {
+    return !pending.credentialRevoked && this.credentialActive(pending) && Boolean(this.db.sqlite.prepare(`SELECT 1 FROM jobs j
+      JOIN conversations c ON c.id=j.conversation_id AND c.deleted_at IS NULL AND c.deletion_state='active'
+      JOIN projects p ON p.id=c.project_id AND p.user_id=c.user_id
+      JOIN users u ON u.id=c.user_id AND u.status='active'
+      JOIN remote_workers w ON w.id=? AND w.status<>'disabled'
+      WHERE j.id=? AND j.status='running' AND p.executor_id=?`).get(pending.workerId, jobId, remoteExecutorId(pending.workerId)));
+  }
+
   inputFile(jobId: string, fileId: string, token: string): { path: string; row: FileRow } | undefined {
     const pending = this.pendingJobs.get(jobId);
-    if (!pending || !safeEqual(pending.transferToken, token)) return undefined;
+    if (!pending || !validJobToken(pending, token) || !this.transferOwner(jobId, pending)) return undefined;
     const input = pending.inputFiles.get(fileId);
     return input ? { path: input.absolutePath, row: input.row } : undefined;
   }
 
   authorizeArtifactUpload(jobId: string, token: string): boolean {
     const pending = this.pendingJobs.get(jobId);
-    return Boolean(pending && isTransferScopeId(jobId) && safeEqual(pending.transferToken, token));
+    return Boolean(isTransferScopeId(jobId) && ((pending && !pending.deliveryId && validJobToken(pending, token) && this.transferOwner(jobId, pending)) || this.results.authorize(jobId, token)));
   }
 
   authorizeFetchedArtifactUpload(requestId: string, token: string): boolean {
@@ -856,7 +935,7 @@ export class RemoteWorkerGateway extends EventEmitter {
 
   beginArtifactUpload(jobId: string, token: string, name: string, mimeType: string, expectedSize: number): RemoteUploadReservation | undefined {
     const pending = this.pendingJobs.get(jobId);
-    if (!pending || !isTransferScopeId(jobId) || !safeEqual(pending.transferToken, token)) return undefined;
+    if (!pending || pending.deliveryId || !isTransferScopeId(jobId) || !validJobToken(pending, token) || !this.transferOwner(jobId, pending)) return undefined;
     if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > REMOTE_TRANSFER_MAX_FILE_BYTES) {
       throw new RemoteTransferError("远程结果文件大小无效。", 413, "REMOTE_FILE_TOO_LARGE");
     }
@@ -887,9 +966,11 @@ export class RemoteWorkerGateway extends EventEmitter {
   }
 
   async completeArtifactUpload(reservation: RemoteUploadReservation, size: number, sha256: string): Promise<RemoteArtifact | undefined> {
+    if (reservation.kind === "result") return this.results.complete(reservation, size, sha256);
     const pending = reservation.kind === "job" ? this.pendingJobs.get(reservation.ownerId) : undefined;
     if (!pending || pending.activeUploads.get(reservation.id)?.temporaryPath !== reservation.temporaryPath || size !== reservation.expectedSize) return undefined;
     await fs.promises.rename(reservation.temporaryPath, reservation.finalPath);
+    if (this.pendingJobs.get(reservation.ownerId) !== pending || !this.transferOwner(reservation.ownerId, pending)) return undefined;
     pending.activeUploads.delete(reservation.id);
     pending.uploadedBytes += size;
     const artifact: StoredArtifact = {
@@ -930,7 +1011,8 @@ export class RemoteWorkerGateway extends EventEmitter {
   }
 
   async abortUpload(reservation: RemoteUploadReservation): Promise<void> {
-    if (reservation.kind === "job") {
+    if (reservation.kind === "result") this.results.abort(reservation);
+    else if (reservation.kind === "job") {
       const pending = this.pendingJobs.get(reservation.ownerId);
       if (pending?.activeUploads.get(reservation.id)?.temporaryPath === reservation.temporaryPath) pending.activeUploads.delete(reservation.id);
     } else {
@@ -1011,6 +1093,7 @@ export class RemoteWorkerGateway extends EventEmitter {
       if (this.closing) return;
       this.telemetry.put(`presence:${authenticatedWorkerId}`, () => this.db.markRemoteWorkerOffline(authenticatedWorkerId!));
       this.armJobDisconnectTimers(authenticatedWorkerId);
+      this.results.disconnected(authenticatedWorkerId);
       for (const [requestId, pending] of this.pendingFileFetches) {
         if (pending.workerId !== authenticatedWorkerId) continue;
         clearTimeout(pending.timer);
@@ -1089,7 +1172,11 @@ export class RemoteWorkerGateway extends EventEmitter {
     };
     const worker = canEnroll ? this.db.enrollRemoteWorker(workerInput, tokenHash) : this.db.registerRemoteWorker(workerInput);
     if (credential) this.db.markRemoteWorkerCredentialUsed(hello.workerId, credential.credential_id);
+    const resultDelivery = hello.protocolVersion === REMOTE_WORKER_PROTOCOL_VERSION && workerAtLeast(hello.workerVersion, 1, 22, 11);
     this.connections.set(hello.workerId, {
+      resultDelivery,
+      credentialId: credential?.credential_id ?? (canEnroll ? this.db.activeRemoteWorkerCredential(tokenHash)?.credential_id : undefined),
+      initialOffers: resultDelivery ? new Set() : undefined,
       socket,
       workerId: hello.workerId,
       capacity: worker.capacity,
@@ -1118,6 +1205,7 @@ export class RemoteWorkerGateway extends EventEmitter {
       migrationOnly,
     });
     this.send(socket, { type: "authenticated", workerId: hello.workerId, heartbeatIntervalMs: 15_000,
+      ...(resultDelivery ? { resultDelivery: 1 as const } : {}),
       ...(migrationOnly && hello.capabilities?.deviceCredentials ? { migrationOnly: true } : {}) });
     if (migrationOnly && hello.capabilities?.deviceCredentials) {
       const credentialId = crypto.randomUUID();
@@ -1135,16 +1223,32 @@ export class RemoteWorkerGateway extends EventEmitter {
   private handleMessage(workerId: string, message: RemoteWorkerToServer): void {
     const currentConnection = this.connections.get(workerId);
     if (message.type === "credential_saved") {
-      if (this.db.promoteRemoteWorkerCredential(workerId, message.credentialId) && currentConnection?.migrationOnly) {
+      const promoted = this.db.promoteRemoteWorkerCredential(workerId, message.credentialId);
+      if (promoted && currentConnection) currentConnection.credentialId = message.credentialId;
+      if (promoted && currentConnection?.migrationOnly) {
         currentConnection.migrationOnly = false;
         this.db.markRemoteWorkerCredentialUsed(workerId, message.credentialId);
-        this.send(currentConnection.socket, { type: "authenticated", workerId, heartbeatIntervalMs: 15_000 });
+        this.send(currentConnection.socket, { type: "authenticated", workerId, heartbeatIntervalMs: 15_000,
+          ...(currentConnection.resultDelivery ? { resultDelivery: 1 as const } : {}) });
         this.refreshProjectWatches(remoteExecutorId(workerId));
       }
       this.emit("status", workerId);
       return;
     }
     if (currentConnection?.migrationOnly && !["heartbeat", "worker_update_ack", "worker_update_result"].includes(message.type)) return;
+    if (message.type === "result_offer") {
+      if (!currentConnection?.resultDelivery || !this.credentialActive(currentConnection)) return;
+      if (currentConnection.initialOffers && currentConnection.initialOffers.size < 64)
+        currentConnection.initialOffers.add(message.deliveryId);
+      if (this.results.offer(workerId, message)) return;
+      const pending = this.pendingJobs.get(message.jobId);
+      if (pending?.workerId === workerId && !pending.credentialRevoked && pending.deliveryId === message.deliveryId && message.manifest) {
+        if (pending.artifacts.size || pending.activeUploads.size) return;
+        this.handleJobEvent(message.jobId, pending, { type: "completed", finalResponse: message.manifest.finalResponse,
+          omittedArtifacts: message.manifest.omittedArtifacts, delivery: message });
+      }
+      return;
+    }
     if (message.type === "quota_usage") {
       if (!message.usage || (message.usage.remainingPercent !== null && (typeof message.usage.remainingPercent !== "number" || !Number.isFinite(message.usage.remainingPercent)))) return;
       const executorId = remoteExecutorId(workerId);
@@ -1179,7 +1283,13 @@ export class RemoteWorkerGateway extends EventEmitter {
       // connection the Worker removes a failed run before sending the terminal
       // event, so reconciling every heartbeat would mask the real error as a
       // reconnect failure and bypass the runner's retry policy.
-      if (firstHeartbeat) this.reconcileWorkerJobs(workerId, message.activeJobs);
+      if (firstHeartbeat) {
+        this.reconcileWorkerJobs(workerId, message.activeJobs);
+        if (connection?.resultDelivery && !connection.migrationOnly) {
+          this.results.connected(workerId, connection.initialOffers);
+          connection.initialOffers = undefined;
+        }
+      }
       if (connection) connection.heartbeatSeen = true;
       for (const jobId of message.retainedJobs ?? []) {
         const job = this.db.getJob(jobId);
@@ -1366,6 +1476,7 @@ export class RemoteWorkerGateway extends EventEmitter {
     if (message.type !== "event") return;
     const pending = this.pendingJobs.get(message.jobId);
     if (!pending || pending.workerId !== workerId) return;
+    if (pending.deliveryId && message.event.type === "completed") return;
     pending.observedActive = true;
     this.handleJobEvent(message.jobId, pending, message.event);
   }
@@ -1397,7 +1508,7 @@ export class RemoteWorkerGateway extends EventEmitter {
     }
   }
 
-  private handleJobEvent(jobId: string, pending: PendingJob, event: TenantWorkerEvent): void {
+  private handleJobEvent(jobId: string, pending: PendingJob, event: TenantWorkerEvent & { delivery?: ResultOffer }): void {
     if (event.type === "thread_started") pending.onThreadStarted(event.threadId);
     if (event.type === "context_usage") pending.onContextUsage(event.usage);
     if (event.type === "quota_usage") pending.onQuotaUsage(event.usage);
@@ -1418,6 +1529,7 @@ export class RemoteWorkerGateway extends EventEmitter {
       this.updatePresence(pending.workerId);
       pending.resolve({
         finalResponse: event.finalResponse,
+        ...(event.delivery ? { delivery: event.delivery } : {}),
         artifacts: [...pending.artifacts.values()],
         omittedArtifacts: event.omittedArtifacts ?? [],
       });
@@ -1442,7 +1554,8 @@ export class RemoteWorkerGateway extends EventEmitter {
       steer.reject(error);
     }
     this.updatePresence(pending.workerId);
-    pending.reject(error);
+    pending.reject(pending.deliveryId && error instanceof ExecutionUncertainError
+      ? new RemoteReceiptPending(pending.workerId, pending.deliveryId) : error);
   }
 
   private recoveryPath(jobId: string): string {
@@ -1457,11 +1570,15 @@ export class RemoteWorkerGateway extends EventEmitter {
       version: 1,
       jobId,
       workerId: pending.workerId,
-      transferToken: pending.transferToken,
+      deliveryId: pending.deliveryId,
+      credentialId: pending.credentialId,
+      transferTokenHashes: [...new Set([...(pending.previousTokenHashes ?? []), credentialHash(pending.transferToken)])].slice(0, 8),
       inputFileIds: [...pending.inputFiles.keys()],
       artifacts: [...pending.artifacts.values()],
       uploadedBytes: pending.uploadedBytes,
-      ...(terminalEvent ? { terminalEvent } : previous?.terminalEvent ? { terminalEvent: previous.terminalEvent } : {}),
+      ...(terminalEvent ? { terminalEvent } : previous?.terminalEvent && previous.workerId === pending.workerId
+        && previous.deliveryId === pending.deliveryId && previous.transferTokenHashes?.includes(credentialHash(pending.transferToken))
+        ? { terminalEvent: previous.terminalEvent } : {}),
     };
     fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
     const temporary = `${destination}.${crypto.randomUUID()}.tmp`;
@@ -1474,7 +1591,11 @@ export class RemoteWorkerGateway extends EventEmitter {
     try {
       const value = JSON.parse(fs.readFileSync(this.recoveryPath(jobId), "utf8")) as Partial<PersistedRemoteJob>;
       if (value.version !== 1 || value.jobId !== jobId || typeof value.workerId !== "string"
-        || typeof value.transferToken !== "string" || value.transferToken.length < 32
+        || (value.deliveryId !== undefined && !isTransferScopeId(value.deliveryId))
+        || (value.credentialId !== undefined && !isTransferScopeId(value.credentialId))
+        || (!(typeof value.transferToken === "string" && value.transferToken.length >= 32)
+          && !(Array.isArray(value.transferTokenHashes) && value.transferTokenHashes.length > 0 && value.transferTokenHashes.length <= 8
+            && value.transferTokenHashes.every(hash => typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash))))
         || !Array.isArray(value.inputFileIds) || !value.inputFileIds.every(isTransferScopeId)
         || !Array.isArray(value.artifacts) || !value.artifacts.every(validStoredArtifact)
         || !Number.isSafeInteger(value.uploadedBytes) || (value.uploadedBytes ?? -1) < 0) return undefined;
@@ -1577,7 +1698,7 @@ export class RemoteWorkerGateway extends EventEmitter {
 
   /** Queue and retry the formal Worker upgrade for every outdated capable node after deployment. */
   private maybeQueueAutomaticWorkerUpdate(workerId: string): void {
-    if (!this.config.containerized || !this.targetRelease) return;
+    if (!this.config.containerized || !this.targetRelease || this.targetRelease.manualUpdateOnly) return;
     const worker = this.db.getRemoteWorker(workerId);
     if (!worker?.worker_update_capable) return;
     const onTarget = worker.worker_version === REMOTE_WORKER_TARGET_VERSION
@@ -1601,7 +1722,7 @@ export class RemoteWorkerGateway extends EventEmitter {
     const connection = this.connections.get(workerId);
     const worker = this.db.getRemoteWorker(workerId);
     if (!connection || connection.socket.readyState !== WebSocket.OPEN || !connection.heartbeatSeen || !worker?.worker_update_capable) return;
-    if (connection.activeJobs.size > 0 || worker.active_jobs > 0 || this.transferBusy(remoteExecutorId(workerId))) return;
+    if (connection.activeJobs.size > 0 || worker.active_jobs > 0 || this.transferBusy(remoteExecutorId(workerId)) || this.results.busy(workerId)) return;
     if ([...this.pendingJobs.values()].some((job) => job.workerId === workerId)) return;
     if (this.db.countRunningJobsForExecutor(remoteExecutorId(workerId)) > 0) return;
     this.db.updateRemoteWorkerUpdate(workerId, "dispatching");
@@ -1669,6 +1790,14 @@ function validThreadSnapshot(thread: RemoteThreadSnapshot): boolean {
       && typeof activity.createdAt === "string"
       && activity.createdAt.length <= 80)
   );
+}
+
+function validJobToken(job: PendingJob, token: string): boolean {
+  if (job.credentialRevoked || !token) return false;
+  if (safeEqual(job.transferToken, token)) return true;
+  if (!job.previousTokenHashes?.length) return false;
+  const digest = credentialHash(token);
+  return job.previousTokenHashes.some(hash => safeEqual(hash, digest));
 }
 
 function safeEqual(left: string, right: string): boolean {

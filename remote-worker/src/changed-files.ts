@@ -21,13 +21,19 @@ export async function collectChangedFiles(
   const maximumFileBytes = options.maximumFileBytes ?? REMOTE_TRANSFER_MAX_FILE_BYTES;
   const maximumTotalBytes = options.maximumTotalBytes ?? REMOTE_TRANSFER_MAX_TOTAL_BYTES_PER_JOB;
   const maximumManifestItems = options.maximumManifestItems ?? 100;
-  const realProjectRoot = await fs.promises.realpath(projectRoot);
-  if (options.managedOutputRoot) {
-    const outputStat = await fs.promises.lstat(options.managedOutputRoot);
-    if (!outputStat.isDirectory() || outputStat.isSymbolicLink()) throw new Error("受管成品目录不是普通文件夹");
+  // A managed run has one authoritative delivery root, even when empty.
+  // An unavailable output directory must not opt a run into legacy collection.
+  const managed = options.managedOutputRoot !== undefined;
+  const root = options.managedOutputRoot ?? projectRoot;
+  if (managed) {
+    // Check both outputs/ and its per-job child. A replaced parent would
+    // otherwise pass a check of the final directory alone.
+    for (const directory of [path.dirname(root), root]) {
+      const stat = await fs.promises.lstat(directory);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("受管成品目录不是普通文件夹");
+    }
   }
-  const realOutputRoot = options.managedOutputRoot ? await fs.promises.realpath(options.managedOutputRoot) : undefined;
-  const allowedRoots = [realProjectRoot, ...(realOutputRoot ? [realOutputRoot] : [])];
+  const allowedRoot = await fs.promises.realpath(root);
   const omitted: OmittedArtifact[] = [];
   let unlisted = 0;
   const omit = (entry: OmittedArtifact) => {
@@ -38,13 +44,10 @@ export async function collectChangedFiles(
   let uploadedBytes = 0;
   let hasUploadedImage = false;
   const seen = new Set<string>();
-  const candidates = async function* () {
-    // Only this Job's explicit output directory is scanned. Shell-generated
-    // deliverables need not produce a Codex fileChange event.
-    if (realOutputRoot) yield* outputFiles(realOutputRoot);
-    yield* reportedFiles;
-  };
-  for await (const reported of candidates()) {
+  // No fileChange is required for shell-generated output. Do not even
+  // enumerate changes to project code, logs or inputs on a managed turn.
+  const candidates = managed ? outputFiles(allowedRoot) : reportedFiles;
+  for await (const reported of candidates) {
     if (reported.split(/[\\/]/).some(segment => segment.startsWith(".ppa-transfer-"))) continue;
     let absolute = path.isAbsolute(reported) ? reported : path.resolve(projectRoot, reported);
     // A declaration is protocol material. Collect it only with its HTML, even
@@ -53,17 +56,18 @@ export async function collectChangedFiles(
       absolute = absolute.slice(0, -PRESENTATION_SUFFIX.length);
       if (!/\.html?$/i.test(absolute)) continue;
     }
-    const displayPath = manifestPath(projectRoot, absolute, reported);
+    const displayPath = manifestPath(managed ? allowedRoot : projectRoot, absolute, reported);
     let realPath: string;
     try { realPath = await fs.promises.realpath(absolute); }
     catch { omit({ path: displayPath, reason: "missing" }); continue; }
+    if (!insideDirectory(allowedRoot, realPath)) { omit({ path: displayPath, reason: "outside_project" }); continue; }
+    if (managed && realPath !== absolute) { omit({ path: displayPath, reason: "not_file" }); continue; }
     if (seen.has(realPath)) continue;
     seen.add(realPath);
-    if (!allowedRoots.some((root) => insideDirectory(root, realPath))) { omit({ path: displayPath, reason: "outside_project" }); continue; }
     let stat: fs.Stats;
-    try { stat = await fs.promises.stat(realPath); }
+    try { stat = await fs.promises.lstat(realPath); }
     catch { omit({ path: displayPath, reason: "missing" }); continue; }
-    if (!stat.isFile()) { omit({ path: displayPath, reason: "not_file" }); continue; }
+    if (!stat.isFile() || (managed && stat.nlink > 1)) { omit({ path: displayPath, reason: "not_file" }); continue; }
     const members = [{ path: realPath, name: path.basename(absolute), size: stat.size }];
     if (/\.html?$/i.test(absolute)) {
       const declaration = `${absolute}${PRESENTATION_SUFFIX}`;
@@ -77,9 +81,11 @@ export async function collectChangedFiles(
         let declarationPath: string;
         try { declarationPath = await fs.promises.realpath(declaration); }
         catch { omit({ path: displayPath, reason: "missing" }); continue; }
-        if (!allowedRoots.some((root) => insideDirectory(root, declarationPath))) { omit({ path: displayPath, reason: "outside_project" }); continue; }
-        const declarationStat = await fs.promises.stat(declarationPath);
-        if (!declarationStat.isFile()) { omit({ path: displayPath, reason: "not_file" }); continue; }
+        if (!insideDirectory(allowedRoot, declarationPath)) { omit({ path: displayPath, reason: "outside_project" }); continue; }
+        const declarationStat = await fs.promises.lstat(declarationPath);
+        if (!declarationStat.isFile() || (managed && (declarationPath !== declaration || declarationStat.nlink > 1))) {
+          omit({ path: displayPath, reason: "not_file" }); continue;
+        }
         members.push({ path: declarationPath, name: `${path.basename(absolute)}${PRESENTATION_SUFFIX}`, size: declarationStat.size });
       }
     }

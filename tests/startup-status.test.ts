@@ -164,8 +164,22 @@ test(`a persisted ${retryKind ?? "legacy capacity"} retry keeps its reason acros
   let streamed = "";
   while (!streamed.includes("replay_complete")) streamed += new TextDecoder().decode((await reader.read()).value);
   streamed = "";
+  // Unchanged queue heartbeats must not broadcast a new event. Move the
+  // actual retry deadline, then check the persisted transition and live SSE.
+  const cursor = instance.db.listEvents(jobId).at(-1)!.seq;
   await instance.pumpQueue();
+  assert.equal(instance.db.listEvents(jobId).at(-1)!.seq, cursor);
+  instance.db.saveJobAttemptState(jobId, {
+    ...state, nextAttemptAt: new Date(Date.parse(state.nextAttemptAt!) + 30_000).toISOString(),
+  });
+  await instance.pumpQueue();
+  const changed = instance.db.listEvents(jobId).filter(event => event.seq > cursor);
+  assert.equal(changed.length, 1);
+  const label = (JSON.parse(changed[0].payload) as JobEvent).label!;
+  assert.notEqual(label, events.at(-1)!.label);
+  assert.match(label, expected);
   while (!streamed.includes('"status":"queued"')) streamed += new TextDecoder().decode((await reader.read()).value);
+  assert.ok(streamed.includes(label));
   assert.match(streamed, expected);
   if (retryKind === "routing") assert.doesNotMatch(streamed, /模型容量等待中/);
   await reader.cancel();

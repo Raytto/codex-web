@@ -1,6 +1,8 @@
 # 从基础安装到完整工作台
 
-[English](SETUP_GUIDE.en.md) · [首页快速安装](../README.md#快速开始) · [升级检查](UPGRADE_20261208.md)
+[English](SETUP_GUIDE.en.md) · [首页快速安装](../README.md#快速开始) · [升级检查](UPGRADE_20261218.md)
+
+> 升级前检查私有 `.env`。旧的 `OPENAI_TRANSCRIPTION_PROXY=direct` 已停用，请删除这一行或改为 `codex`，否则配置校验会拒绝启动。不用语音时，保持密钥和模型为空即可。使用 OpenAI 转写时，填写自己的 HTTP(S) 代理地址，或在 `codex` 模式下同时配置 `CODEX_PRIMARY_HTTP_PROXY` 和 `CODEX_BACKUP_HTTP_PROXY`（HTTP 地址带显式非默认端口）。Live 可另设 `CODEX_WEB_LIVE_PROXY_URL`，留空时也需要主备代理。后台词库复核需要执行环境的主备代理。这些路径均不自动改为直连。
 
 先完成一个能登录、能执行文字任务的最小安装，再逐项启用自己需要的能力。所有账号、路径、域名和密钥由安装者提供；仓库不附带登录态、项目内容、记忆、云盘或真实设备。下文的“设置”指 Codex Web 左下角的个人设置；宿主机、容器和远程电脑是不同执行位置。
 
@@ -135,3 +137,13 @@ continuation/callback/reply migrations, bounded transcription, recovery files an
 rollback. Optional integrations retain empty credentials and explicit setup.
 
 2026-12-13：基础安装命令与环境模板不变。个人设置新增按账号的语音识别选择；可选24小时存储策略须单独授权激活。参见[升级与验证](UPGRADE_20261213.md)。
+
+## 2026-12-18 upgrade / 本轮升级
+
+See [upgrade checks / 升级检查](UPGRADE_20261218.md): preserve instance data and matching rollback revision; title naming now requires an explicit `CWW_CONVERSATION_TITLE_MODEL` (empty disables it). Storage immediate release remains opt-in and is never enabled by an upgrade.
+
+## 文件存储选择
+
+**文件放在哪里？** 默认全部留在本机，无需配置云盘，读取不依赖外网，日常维护简单。磁盘紧张或历史附件很多时，可以[选择加密冷存储](STORAGE_LIFECYCLE.md#destination)，自己指定阿里云盘和专用目录。符合条件的旧文件可在核验后释放本地空间，重新打开时需要网络和解密密钥，恢复有延迟，云容量和流量可能收费。两种方案都要单独备份。
+
+本地安装跳过这一步。选择云盘时，在独立宿主上运行 `python3 deploy/configure-storage.py --help`，按上述指南准备专用目录、核对密钥、演练恢复。升级沿用现有配置，不能覆盖原密钥。

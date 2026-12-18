@@ -175,3 +175,73 @@ export function migrateStorageFinalVerification(db: DatabaseSync): void {
     );
   `);
 }
+
+/** A transactional outbox, not a cloud operation on the foreground writer.
+ * Only the Web migration installs business triggers. Host/CLI processes
+ * never create or migrate a production database. No scan during startup. */
+export function migrateStorageFileWork(db:DatabaseSync):void {
+  db.exec(`
+    ALTER TABLE storage_versions ADD COLUMN early_uploaded_at INTEGER;
+    ALTER TABLE storage_versions ADD COLUMN early_published_at INTEGER;
+    -- The old host and pinned monitor already understand usage_not_before.
+    -- Preserve first-use protection even if code rolls back after submission,
+    -- and never shorten an independently recorded observation hold.
+    CREATE TRIGGER storage_early_initial_hold AFTER UPDATE OF early_uploaded_at ON storage_versions
+      WHEN NEW.early_uploaded_at IS NOT NULL AND NEW.restored_at IS NULL
+      BEGIN
+        UPDATE storage_items SET usage_not_before=MAX(usage_not_before,last_used_at+retention_days*86400000)
+          WHERE id=NEW.item_id AND current_version=NEW.id AND user_id=NEW.user_id;
+      END;
+    CREATE TRIGGER storage_early_usage_hold AFTER UPDATE OF last_used_at,retention_days,usage_not_before ON storage_items
+      WHEN NEW.current_version IS NOT NULL AND NEW.usage_not_before<NEW.last_used_at+NEW.retention_days*86400000
+        AND EXISTS(SELECT 1 FROM storage_versions v WHERE v.id=NEW.current_version AND v.item_id=NEW.id
+          AND v.user_id=NEW.user_id AND v.early_uploaded_at IS NOT NULL AND v.restored_at IS NULL)
+      BEGIN
+        UPDATE storage_items SET usage_not_before=NEW.last_used_at+NEW.retention_days*86400000 WHERE id=NEW.id;
+      END;
+    CREATE TABLE storage_file_work (
+      kind TEXT NOT NULL, subject_id TEXT NOT NULL, user_id TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 1, queued_at INTEGER NOT NULL,
+      priority INTEGER NOT NULL, next_attempt_at INTEGER NOT NULL DEFAULT 0,
+      failures INTEGER NOT NULL DEFAULT 0, error TEXT,
+      PRIMARY KEY(kind,subject_id)
+    );
+    CREATE INDEX storage_file_work_due ON storage_file_work(kind,priority,next_attempt_at,queued_at);
+    CREATE INDEX storage_legacy_member_version ON storage_legacy_members(user_id,item_id,version_id);
+    CREATE INDEX storage_event_batch_item_active ON storage_event_batches(item_id) WHERE deleted_at IS NULL;
+    CREATE INDEX storage_replicas_version_active ON storage_replicas(version_id) WHERE released_at IS NULL;
+    CREATE INDEX storage_items_root ON storage_items(user_id,json_extract(locator_json,'$.root'),id)
+      WHERE json_valid(locator_json);
+  `);
+  const watch=(name:string,table:string,fields:string,kind:string,owner:string,condition:string)=>{
+    for(const op of ['INSERT','UPDATE']){
+      const changed=op==='INSERT'?'':kind==='item'?` AND (NEW.locator_json<>OLD.locator_json OR NEW.time_basis='write')`:` AND (${fields.split(',').map(f=>`NEW.${f} IS NOT OLD.${f}`).join(' OR ')})`;
+      db.exec(`CREATE TRIGGER storage_work_${name}_${op.toLowerCase()} AFTER ${op==='INSERT'?op:'UPDATE OF '+fields} ON ${table}
+        WHEN (${condition})${changed}
+        BEGIN
+          INSERT INTO storage_file_work(kind,subject_id,user_id,queued_at,priority)
+          VALUES('${kind}',NEW.id,${owner},CAST(unixepoch('subsec')*1000 AS INTEGER),1)
+          ON CONFLICT(kind,subject_id) DO UPDATE SET revision=revision+1,user_id=excluded.user_id,
+            priority=MIN(priority,1),next_attempt_at=0,failures=0,error=NULL;
+        END;`);
+    }
+  };
+  watch('file','files','conversation_id,relative_path,sha256,size,kind,pending_prompt_id,composer_draft_id','file',
+    '(SELECT user_id FROM conversations WHERE id=NEW.conversation_id)',"NEW.kind IN ('upload','output')");
+  watch('voice','voice_transcriptions','user_id,audio_relative_path,audio_sha256','voice','NEW.user_id',
+    'NEW.audio_relative_path IS NOT NULL');
+  watch('reader','reading_source_versions','user_id,normalized_root,status','reader','NEW.user_id',
+    "NEW.normalized_root IS NOT NULL AND NEW.status='ready'");
+  // A marker reaches this trigger even if the independent observer is
+  // still running the previous release. Reads and gap reconciliation do
+  // not enqueue uploads or renew object age.
+  watch('item','storage_items','locator_json,last_used_at,time_basis','item','NEW.user_id',
+    `NEW.kind IN ('file','image','library','reader','voice') AND NEW.scope!='agy-log'
+      AND CASE WHEN json_valid(NEW.locator_json) THEN (
+        json_extract(NEW.locator_json,'$.root') IN ('voice','library','native-images')
+        OR json_extract(NEW.locator_json,'$.root') LIKE 'reader:%'
+        OR json_extract(NEW.locator_json,'$.root') LIKE 'deliverable:%'
+        OR (json_extract(NEW.locator_json,'$.root') LIKE 'conversation:%' AND (
+          json_extract(NEW.locator_json,'$.path') LIKE 'uploads/%'
+          OR json_extract(NEW.locator_json,'$.path') LIKE 'outputs/%'))) ELSE 0 END`);
+}

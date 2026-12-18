@@ -73,6 +73,14 @@ export class AliyunChunkTransport implements ChunkTransport {
       if(!this.visible(remote))throw new Error('storage_cloud_upload_not_visible');
     }finally{fs.rmSync(dir,{recursive:true,force:true});}
   }
+  async commit(file:string,remote:string):Promise<string>{
+    this.remote(remote);
+    if(!this.reader?.config.writeRoot)throw new Error('storage_commit_transport_required');
+    await this.reader.putImmutable(file,remote,true);
+    const id=this.reader.fileId(remote);
+    if(!id)throw new Error('storage_commit_identity_missing');
+    return id;
+  }
   fileId(remote:string):string|undefined{return this.reader?.fileId(remote);}
   async get(remote:string,file:string,known?:{fileId?:string|null;bytes:number}):Promise<void> {
     this.remote(remote);if(fs.existsSync(file))throw new Error('storage_download_target_exists');

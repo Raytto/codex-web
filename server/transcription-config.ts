@@ -1,3 +1,5 @@
+import { voiceProxyUrl } from "./voice-egress.js";
+
 export type TranscriptionProvider = "dashscope" | "openai";
 
 export type TranscriptionConfig = {
@@ -6,7 +8,7 @@ export type TranscriptionConfig = {
   openaiTranscriptionBaseUrl: string;
   openaiTranscriptionApiKey: string;
   openaiTranscriptionApiKeyFile: string;
-  /** codex selects the existing primary/backup egress; direct must be explicit. */
+  /** Use managed egress or an explicit HTTP(S) CONNECT proxy. */
   openaiTranscriptionProxy: string;
   openaiTranscriptionLanguages: string[];
 };
@@ -24,12 +26,8 @@ export function loadTranscriptionConfig(overrides: Partial<TranscriptionConfig>)
     validBase = url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash;
   } catch { /* never echo a potentially credential-bearing value */ }
   if (!validBase) throw new Error("OPENAI_TRANSCRIPTION_BASE_URL must be an HTTPS base URL without credentials or query");
-  const proxy = overrides.openaiTranscriptionProxy ?? process.env.OPENAI_TRANSCRIPTION_PROXY ?? "direct";
-  if (!["codex", "direct"].includes(proxy)) {
-    let valid = false;
-    try { valid = ["http:", "https:"].includes(new URL(proxy).protocol); } catch { /* sanitized error below */ }
-    if (!valid) throw new Error("OPENAI_TRANSCRIPTION_PROXY must be codex, direct or an HTTP(S) proxy URL");
-  }
+  const proxy = overrides.openaiTranscriptionProxy ?? process.env.OPENAI_TRANSCRIPTION_PROXY ?? "codex";
+  if (proxy !== "codex") voiceProxyUrl(proxy);
   return {
     transcriptionProvider: provider,
     openaiTranscriptionModel: overrides.openaiTranscriptionModel ?? process.env.OPENAI_TRANSCRIPTION_MODEL ?? "",

@@ -1,3 +1,4 @@
+import { heavySample } from './verification-samples.js';
 import { renderInstanceHtml, loadPublicInstanceConfig } from "../server/instance-config.js";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -52,6 +53,7 @@ import { ApiError, fileThumbnailUrl, isApiErrorStatus, type Conversation, type J
 import { buildAgentSteerPrompt, buildAgentTurnPrompt, buildHostThreadInstructions, buildTenantProjectThreadInstructions, decideImageInput, isSupportedImageAttachment } from "../server/agent-context.js";
 import { containsPersonalContext, loadInitialPersonalContext, loadPersonalContext, loadPersonalContextForTurn, personalContextTokenCount, PERSONAL_CORE_TOKEN_BUDGET, PERSONAL_RETRIEVAL_TOKEN_BUDGET, stripPersonalContext } from "../server/personal-context.js";
 import { isSensitivePersonalMemory, PersonalMemoryExtractor, PersonalMemoryService, renderAutoMemory } from "../server/personal-memory.js";
+import { conversationTitleAgentArguments } from "../remote-worker/src/conversation-title-agent.js";
 import { CONVERSATION_TITLE_CODEX_MODEL, CONVERSATION_TITLE_REASONING_EFFORT, ConversationTitleService, codexConversationTitleArguments, extractTitleRequestText, normalizeConversationTitle } from "../server/conversation-title.js";
 import { buildProcessJournal } from "../src/process-journal.js";
 import { buildSubagentActivity } from "../src/subagent-activity.js";
@@ -472,10 +474,10 @@ test("remote Worker capacity zero means unlimited and is displayed explicitly", 
 test("mobile wake plan cards give copy and actions their own responsive rows", () => {
   const appSource = fs.readFileSync(path.join(process.cwd(), "src", "App.tsx"), "utf8");
   const styles = fs.readFileSync(path.join(process.cwd(), "src", "styles.css"), "utf8");
-  assert.match(appSource, /pendingActionMode=\{pendingPromptActionMode\(job, selectedModel, reasoningEffort, currentProject\?\.gemini_steering_capable\)\}/);
-  assert.match(appSource, /canRunPendingPromptImmediately\(actionMode, prompt\.agent_model, runningModel, prompt\.reasoning_effort, runningEffort\)\) && <button[^\n]+className="steer-action"/);
-  assert.match(appSource, /const actionLabel = actionMode === "steer" \? "引导" : "插入"/);
-  assert.match(appSource, /会话正在等待时间或事件，待发送任务会保持排队；可选择“插入”立即发送。/);
+  assert.match(appSource, /guideFor\(prompt, destination\)/);
+  assert.match(appSource, /className="steer-action"/);
+  assert.doesNotMatch(appSource, /立即插入|单独插入|插入发送|插入任务|引导新任务|["“]插入["”]/);
+  assert.match(appSource, /会话正在等待时间或事件。补充内容会保留，唤醒后继续处理。/);
   assert.match(appSource, /WakePlanCard[\s\S]*onEditWake/);
   assert.match(appSource, /disabled=\{Boolean\(busy\)\} onClick=\{onEdit\}>[\s\S]*编辑/);
   assert.match(appSource, /const \[editingPrompts, setEditingPrompts\] = useState\(true\)/);
@@ -518,7 +520,8 @@ test("main chat and reader use the shared conversation primitives", () => {
   const voiceSource = fs.readFileSync(path.join(process.cwd(), "src", "conversation", "ConversationVoiceInput.tsx"), "utf8");
   const voiceHookSource = fs.readFileSync(path.join(process.cwd(), "src", "conversation", "useVoiceInput.ts"), "utf8");
   assert.match(appSource, /import \{ ConversationVoicePanel \} from "\.\/conversation\/ConversationVoiceInput"/);
-  assert.match(appSource, /import \{ useVoiceInput \} from "\.\/conversation\/useVoiceInput"/);
+  assert.match(appSource, /import \{ useVoiceInput, VOICE_INPUT_LIMIT_MS \} from "\.\/conversation\/useVoiceInput"/);
+  assert.match(appSource, /maxDurationMs:\s*VOICE_INPUT_LIMIT_MS/);
   assert.match(appSource, /<ConversationMessageList[\s\S]*messageProps=/);
   assert.match(readerSource, /import \{ ConversationComposer \} from "\.\/conversation\/ConversationComposer"/);
   assert.match(readerSource, /import \{ ConversationMessageList \} from "\.\/conversation\/ConversationMessageList"/);
@@ -528,7 +531,8 @@ test("main chat and reader use the shared conversation primitives", () => {
   assert.match(readerSource, /formatConversationMessageDateTime/);
   assert.doesNotMatch(readerSource, /function ReaderVoiceInput|function ReaderMessage|function ReaderMarkdown/);
   assert.match(composerSource, /<SettingMenu[^>]*className="model"/);
-  assert.match(composerSource, /<ConversationVoiceInput[\s\S]*panelClassName=\{voicePanelClassName\}/);
+  assert.match(composerSource, /const voice = useVoiceInput\(/);
+  assert.match(composerSource, /<ConversationVoicePanel voice=\{voice\}[\s\S]*panelClassName=\{voicePanelClassName\}/);
   assert.match(composerSource, /export function ConversationComposerReference/);
   assert.match(composerSource, /data-reference-kind=\{reference\.kind \?\? "conversation"\}/);
   assert.match(composerSource, /quote\?\.trim\(\) \? \{ excerpt: quote \} : undefined/);
@@ -539,7 +543,10 @@ test("main chat and reader use the shared conversation primitives", () => {
   assert.match(readerSource, /canSend=\{Boolean\(input\.trim\(\) && selection\)\}/);
   assert.doesNotMatch(readerSource, /if \(!message \|\| !quote\.trim\(\)/);
   assert.doesNotMatch(readerSource, /canSend=\{Boolean\(input\.trim\(\) && quote\.trim\(\)/);
-  assert.match(serverSource, /limits: \{ files: 12, fields: 8, fileSize: config\.maxUploadFileBytes \}/);
+  const receiver = fs.readFileSync(path.join(process.cwd(), "server", "attachment-upload.ts"), "utf8");
+  assert.match(serverSource, /const upload = attachmentUpload\(uploadCapacity,\s*uploadDirectory,\s*config\.maxUploadFileBytes\)/);
+  assert.match(receiver, /const count\s*=\s*voiceEdit\s*\?\s*12\s*\+\s*MAX_VOICE_EDIT_CLIPS\s*:\s*12/);
+  assert.match(receiver, /limits:\s*\{\s*files:\s*count,\s*fields:\s*voiceEdit\s*\?\s*9\s*:\s*8,\s*fileSize:\s*maxFileBytes\s*\}\s*\}\)\.array\('files',\s*count\)/);
   assert.match(styles, /\.ask-agent-reference\.reader-ask-reference \{[^}]*width: fit-content;[^}]*max-width: min\(460px, 100%\);/);
   assert.doesNotMatch(styles, /\.ask-agent-reference\.reader-ask-reference \{[^}]*width: 100%;/);
   assert.match(voiceHookSource, /getUserMedia/);
@@ -604,7 +611,7 @@ test("main voice transcription is pinned to its recording conversation across sw
   assert.match(appSource, /if \(!active && voice\.state === "recording"\) voice\.finish\(false\)/);
   assert.match(appSource, /onVoiceSendAfterTranscription=\{\(conversationId, content, quoteExcerpt, voiceTranscriptionIds\)/);
   assert.match(appSource, /async function sendVoiceTranscription\(conversationId: string \| null/);
-  assert.match(appSource, /await api\.sendMessage\(conversationId, content, \[\], quoteExcerpt, true, voiceTranscriptionIds\)/);
+  assert.match(appSource, /await api\.sendMessage\(conversationId, content, \[\], quoteExcerpt, true, voiceTranscriptionIds,\s*undefined,\s*receipt\)/);
   assert.match(voiceSource, /sessionRef\.current = \{/);
   assert.match(voiceSource, /sessionCallbacksRef\.current\?\.onSendAfterTranscription/);
   assert.match(voiceSource, /conversationId: session\.conversationId/);
@@ -861,9 +868,14 @@ test("workspace uses one compact top bar with new-conversation and pin actions",
   const styles = fs.readFileSync(path.join(process.cwd(), "src", "styles.css"), "utf8");
   assert.match(appSource, /className="workspace-header workspace-context-header"/);
   assert.match(appSource, /className="maintenance-state"[\s\S]*maintenanceStatusLabel\(maintenancePhase, maintenanceStatus\)[\s\S]*LoaderCircle/);
-  assert.match(appSource, /serverInstanceIdRef\.current !== status\.instanceId[\s\S]*voiceInputActiveRef\.current \|\| realtimeVoiceActiveRef\.current \|\| instanceReloadDeferredRef\.current[\s\S]*setInstanceReloadDeferred\(true\)[\s\S]*source\.close\(\)[\s\S]*window\.location\.reload\(\)/);
+  assert.doesNotMatch(appSource, /serverInstanceIdRef/);
+  assert.equal(appSource.match(/window\.location\.reload\(\)/g)?.length, 1);
+  assert.match(appSource, /watchClientUpdate\(BASE_PATH, api.systemStatus/);
   assert.match(appSource, /canApplyDeferredInstanceReload\([\s\S]*syncedDraftSignature[\s\S]*window\.location\.reload\(\)/);
-  assert.match(appSource, /onVoiceActivityChange=\{\(active\) => \{ voiceInputActiveRef\.current = active; setVoiceInputActive\(active\); \}\}/);
+  // Recognition protects the unsaved draft, only physical capture blocks calls.
+  assert.match(appSource, /voiceInputActiveRef\.current = active; setVoiceInputActive\(Boolean\(mic\)\)/);
+  assert.match(appSource, /voiceActive: voiceInputActiveRef\.current \|\| realtimeVoiceActiveRef\.current/);
+  assert.match(appSource, /voice\.uploading, voice\.starting \|\| voice\.state === "recording"\)/);
   assert.match(appSource, /new EventSource\(`\$\{BASE_PATH\}\/api\/system\/events`\)/);
   assert.match(appSource, /source\.onerror = \(\) => \{ void refreshSystemStatus\(\); \}/);
   assert.match(appSource, /maintenancePhaseRef\.current !== "idle" \|\| deploymentPhaseIsActive\(deploymentPhaseRef\.current\) \|\| source\.readyState !== EventSource\.OPEN[\s\S]*refreshSystemStatus/);
@@ -899,12 +911,15 @@ test("voice input defers an instance reload until its result is durable", () => 
   assert.equal(canApplyDeferredInstanceReload({ ...base, input: "", currentDraftSignature: "", syncedDraftSignature: undefined }), true);
 });
 
-test("voice input explains the ten-minute recording limit before transcription starts", () => {
-  const appSource = fs.readFileSync(path.join(process.cwd(), "src", "App.tsx"), "utf8");
+test("composer, PARA and opportunity feedback share the same recording limit notice", () => {
+  for (const entry of ["App.tsx", "para-voice-field.tsx", "opportunities.tsx"]) {
+    const source = fs.readFileSync(path.join(process.cwd(), "src", entry), "utf8");
+    assert.match(source, /maxDurationMs:\s*VOICE_INPUT_LIMIT_MS/);
+  }
   const voiceSource = fs.readFileSync(path.join(process.cwd(), "src", "conversation", "useVoiceInput.ts"), "utf8");
   const voiceViewSource = fs.readFileSync(path.join(process.cwd(), "src", "conversation", "ConversationVoiceInput.tsx"), "utf8");
-  assert.match(appSource, /maxDurationMs: 10 \* 60 \* 1000/);
-  assert.match(voiceSource, /已达到 10 分钟录音上限，正在识别…/);
+  assert.match(voiceSource, /current.maxDurationMs \?\? VOICE_INPUT_LIMIT_MS/);
+  assert.match(voiceSource, /scheduleVoiceLimit\(recorder, limit/);
   assert.match(voiceViewSource, /className="voice-notice" role="status"/);
 });
 
@@ -1274,7 +1289,7 @@ test("selected message text can be quoted into a focused Agent question", () => 
   assert.match(appSource, /className="ask-agent-reference"/);
   assert.match(appSource, /setAskAgentQuote\(normalized\.slice/);
   assert.doesNotMatch(appSource, /buildAskAgentDraft/);
-  assert.match(appSource, /api\.sendMessage\(id, message, useComposerDraft \? \[\] : files, askAgentQuote, useComposerDraft, voiceTranscriptionIds\)/);
+  assert.match(appSource, /api\.sendMessage\(id, message, useComposerDraft \? \[\] : files, askAgentQuote, useComposerDraft, voiceTranscriptionIds,\s*undefined,\s*receipt\)/);
   assert.match(appSource, /className="message-reference"/);
   assert.match(appSource, /focusRequest=\{composerFocusRequest\}/);
   assert.match(styles, /\.ask-agent-selection \{[^}]*position: fixed;[^}]*touch-action: manipulation/);
@@ -1711,13 +1726,15 @@ test("Codex title agent is Luna low, ephemeral, schema-constrained, and receives
   assert.match(captured.prompt, /动宾结构|动宾/);
   assert.match(captured.prompt, /Codex Web|codex-web|命名规则\.txt|优化任务命名逻辑/);
   assert.doesNotMatch(captured.prompt, /引用的背景|https?:|secret/);
-  assert.equal(CONVERSATION_TITLE_CODEX_MODEL, "gpt-5.6-luna");
+  assert.equal(CONVERSATION_TITLE_CODEX_MODEL, "");
+  assert.throws(() => codexConversationTitleArguments("schema.json", "output.json"), /not configured/);
   assert.equal(CONVERSATION_TITLE_REASONING_EFFORT, "low");
-  const args = codexConversationTitleArguments("schema.json", "output.json");
+  const args = codexConversationTitleArguments("schema.json", "output.json", "synthetic-title-model");
+  assert.deepEqual(conversationTitleAgentArguments("schema.json", "output.json", "synthetic-title-model"), args);
   assert.ok(args.includes("features.view_image=false"));
   assert.ok(!args.includes("tools.view_image=false"));
   assert.ok(args.includes("--ephemeral"));
-  assert.ok(args.includes("gpt-5.6-luna"));
+  assert.ok(args.includes("synthetic-title-model"));
   assert.ok(args.includes('model_reasoning_effort="low"'));
   assert.ok(args.includes('history.persistence="none"'));
   assert.ok(args.includes("--output-schema"));
@@ -2110,7 +2127,7 @@ test("personal context requires an enabled per-user library and stays bounded", 
   fs.writeFileSync(path.join(personal, "PROFILE.md"), "# 用户画像\n\n## 稳定背景\n\n稳定事实\n\n## 游戏产品\n\n游戏领域事实", "utf8");
   assert.equal(loadPersonalContext(root), undefined);
   fs.writeFileSync(path.join(personal, "ENABLED"), "schema=v1\n", "utf8");
-  fs.writeFileSync(path.join(personal, "PREFERENCES.md"), `# 偏好\n\n## 沟通与解释\n\n默认中文。${"甲".repeat(8_000)}`, "utf8");
+  fs.writeFileSync(path.join(personal, "PREFERENCES.md"), `# 偏好\n\n## 沟通与解释\n\n默认中文。${"甲".repeat(heavySample("memory") ? 8_000 : 512)}`, "utf8");
   fs.symlinkSync(path.join(personal, "PROFILE.md"), path.join(personal, "NOW.md"));
   const loaded = loadPersonalContext(root);
   assert.match(loaded ?? "", /稳定事实/);
@@ -4841,7 +4858,13 @@ test("owner can fetch any readable remote file into the normal deliverable downl
   assert.equal(fetchRequests, 3);
 });
 
-test("remote Worker output uploads keep large JSON files on the raw streaming transfer path", async (context) => {
+const stressWorkerUpload = heavySample("remote", "transfer");
+test(stressWorkerUpload
+  ? "remote Worker output uploads keep large JSON files on the raw streaming transfer path"
+  : "remote Worker output uploads keep small JSON and YAML on the raw streaming transfer path", async (context) => {
+  const payloadSize = stressWorkerUpload ? 128 * 1024 * 1024 : 256;
+  const fileCount = stressWorkerUpload ? 256 : 2;
+  const yaml = Buffer.from("version: 1\nmessage: 流式上传\n");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cww-remote-json-output-test-"));
   const enrollmentToken = "test-remote-worker-enrollment-token";
   const instance = createApp({ basePath: "",
@@ -4859,6 +4882,9 @@ test("remote Worker output uploads keep large JSON files on the raw streaming tr
   const workerId = crypto.randomUUID();
   instance.db.createRemoteWorkerEnrollment(crypto.createHash("sha256").update(enrollmentToken).digest("hex"), new Date(Date.now() + 60_000).toISOString());
   const socket = new WebSocket(`${origin.replace(/^http/, "ws")}/api/remote-workers/connect`);
+  // Authenticate and finish uploading on distinct promises. A failed PUT
+  // must reject the case even after the hello promise has already resolved.
+  const transfer = Promise.withResolvers<void>();
   const authenticated = new Promise<void>((resolve, reject) => {
     socket.once("error", reject);
     socket.once("open", () => socket.send(JSON.stringify({
@@ -4869,9 +4895,9 @@ test("remote Worker output uploads keep large JSON files on the raw streaming tr
       const message = JSON.parse(raw.toString()) as { type: string; request?: { jobId: string; transferToken: string } };
       if (message.type === "authenticated") resolve();
       if (message.type !== "run" || !message.request) return;
-      const chunk = Buffer.alloc(1024 * 1024, 0x78);
-      const bodySize = 128 * chunk.length + 11;
-      function* chunks() { yield Buffer.from('{"data":"'); for (let i = 0; i < 128; i++) yield chunk; yield Buffer.from('"}'); }
+      const chunk = Buffer.alloc(stressWorkerUpload ? 1024 * 1024 : 64, 0x78);
+      const bodySize = payloadSize + 11;
+      function* chunks() { yield Buffer.from('{"data":"'); for (let offset = 0; offset < payloadSize; offset += chunk.length) yield chunk; yield Buffer.from('"}'); }
       const hash = crypto.createHash("sha256");
       for (const part of chunks()) hash.update(part);
       const expectedHash = hash.digest("hex");
@@ -4902,21 +4928,29 @@ test("remote Worker output uploads keep large JSON files on the raw streaming tr
           message.request!.jobId, message.request!.transferToken, "fifth.txt", "text/plain", 0,
         ), (error: unknown) => error instanceof Error && "code" in error && error.code === "REMOTE_UPLOAD_CONCURRENCY_LIMIT");
         for (const reservation of [...reservations, fourth]) await instance.remoteWorkers.abortUpload(reservation);
-        // Cross both former limits (20 Worker / 32 gateway), including the new boundary.
-        for (let index = 1; index < 256; index += 1) {
-          const small = await fetch(`${origin}/api/remote-worker-files/${message.request!.jobId}/output`, {
-            method: "PUT", headers: { authorization: `Bearer ${message.request!.transferToken}`, "content-type": "text/plain", "x-file-name": `result-${index}.txt` }, body: String(index),
-          });
-          assert.equal(small.status, 201, `result ${index + 1} must be accepted`);
-          await small.arrayBuffer();
-        }
-        const overflow = await fetch(`${origin}/api/remote-worker-files/${message.request!.jobId}/output`, {
-          method: "PUT", headers: { authorization: `Bearer ${message.request!.transferToken}`, "content-type": "text/plain", "x-file-name": "overflow.txt" }, body: "",
+        const yamlResponse = await fetch(`${origin}/api/remote-worker-files/${message.request!.jobId}/output`, {
+          method: "PUT", headers: { authorization: `Bearer ${message.request!.transferToken}`, "content-type": "application/yaml", "x-file-name": "result.yaml" }, body: yaml,
         });
-        assert.equal(overflow.status, 429);
-        assert.equal((await overflow.json() as { code: string }).code, "REMOTE_FILE_COUNT_LIMIT");
+        assert.equal(yamlResponse.status, 201);
+        const yamlUpload = await yamlResponse.json() as { artifact: { sha256: string } };
+        assert.equal(yamlUpload.artifact.sha256, crypto.createHash("sha256").update(yaml).digest("hex"));
+        if (stressWorkerUpload) {
+          // Cross both former limits (20 Worker / 32 gateway) and exercise overflow.
+          for (let index = 2; index < fileCount; index += 1) {
+            const small = await fetch(`${origin}/api/remote-worker-files/${message.request!.jobId}/output`, {
+              method: "PUT", headers: { authorization: `Bearer ${message.request!.transferToken}`, "content-type": "text/plain", "x-file-name": `result-${index}.txt` }, body: String(index),
+            });
+            assert.equal(small.status, 201, `result ${index + 1} must be accepted`);
+            await small.arrayBuffer();
+          }
+          const overflow = await fetch(`${origin}/api/remote-worker-files/${message.request!.jobId}/output`, {
+            method: "PUT", headers: { authorization: `Bearer ${message.request!.transferToken}`, "content-type": "text/plain", "x-file-name": "overflow.txt" }, body: "",
+          });
+          assert.equal(overflow.status, 429);
+          assert.equal((await overflow.json() as { code: string }).code, "REMOTE_FILE_COUNT_LIMIT");
+        }
         socket.send(JSON.stringify({ type: "event", jobId: message.request?.jobId, event: { type: "completed", finalResponse: "done" } }));
-      })().catch(reject);
+      })().then(transfer.resolve, transfer.reject);
     });
   });
   await authenticated;
@@ -4939,14 +4973,17 @@ test("remote Worker output uploads keep large JSON files on the raw streaming tr
   instance.db.createJob(jobId, conversation.id, messageId, { model: "gpt-5", reasoningEffort: "medium" });
   instance.db.updateJob(jobId, "running");
   instance.db.updateConversation(conversation.id, { status: "running" });
-  const result = await instance.remoteWorkers.run(workerId, {
+  const run = instance.remoteWorkers.run(workerId, {
     jobId, conversationId: conversation.id, projectRoot: "E:\\workspace\\work", codexThreadId: null, prompt: "test",
     selection: { model: "gpt-5", reasoningEffort: "medium" }, optionalCapabilities: DEFAULT_OPTIONAL_AGENT_CAPABILITIES,
   }, [], { onThreadStarted: () => {}, onProgress: () => {}, onContextUsage: () => {}, onQuotaUsage: () => {} });
+  const [result] = await Promise.all([run, transfer.promise]);
   assert.equal(result.finalResponse, "done");
-  assert.equal(result.artifacts.length, 256);
+  assert.equal(result.artifacts.length, fileCount);
   assert.equal(result.artifacts[0]?.name, "analysis.json");
-  assert.equal(result.artifacts[0]?.size, 128 * 1024 * 1024 + 11);
+  assert.equal(result.artifacts[0]?.size, payloadSize + 11);
+  assert.equal(result.artifacts[1]?.name, "result.yaml");
+  assert.deepEqual(fs.readFileSync(result.artifacts[1]!.tempPath), yaml);
   assert.match(result.artifacts[0]!.sha256, /^[0-9a-f]{64}$/);
   assert.equal(fs.statSync(result.artifacts[0]!.tempPath).size, result.artifacts[0]!.size);
   const recoveryPath = path.join(root, "data", "remote-worker-recovery", `${jobId}.json`);
@@ -4955,8 +4992,9 @@ test("remote Worker output uploads keep large JSON files on the raw streaming tr
     onThreadStarted: () => {}, onProgress: () => {}, onContextUsage: () => {}, onQuotaUsage: () => {},
   });
   assert.equal(resumed.finalResponse, "done");
-  assert.equal(resumed.artifacts.length, 256);
+  assert.equal(resumed.artifacts.length, fileCount);
   assert.equal(resumed.artifacts[0]?.sha256, result.artifacts[0]?.sha256);
+  assert.deepEqual(fs.readFileSync(resumed.artifacts[1]!.tempPath), yaml);
   instance.remoteWorkers.release(jobId);
   assert.equal(fs.existsSync(recoveryPath), false);
 });
@@ -5410,7 +5448,7 @@ test("remote Worker update waits for an idle heartbeat and succeeds only after v
   assert.equal(instance.remoteWorkers.canRun(`remote:${workerId}`), true);
 });
 
-test("production automatically queues an outdated capable Worker after deployment", async (context) => {
+for (const manualUpdateOnly of [false, true]) test(`production Worker rollout honors manualUpdateOnly=${manualUpdateOnly}`, async (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cww-remote-worker-auto-update-test-"));
   const releaseRoot = path.join(root, "release");
   const enrollmentToken = "test-remote-worker-auto-update-enrollment-token";
@@ -5422,7 +5460,7 @@ test("production automatically queues an outdated capable Worker after deploymen
   const sha256 = crypto.createHash("sha256").update(archive).digest("hex");
   fs.writeFileSync(path.join(releaseRoot, "manifest.json"), JSON.stringify({
     format: "codex-web-remote-worker-release-manifest-v1", version: REMOTE_WORKER_TARGET_VERSION,
-    ref: REMOTE_WORKER_TARGET_REF, commit, platform: "win32-x64",
+    ref: REMOTE_WORKER_TARGET_REF, commit, platform: "win32-x64", ...(manualUpdateOnly ? { manualUpdateOnly } : {}),
     archive: { fileName, sha256, size: archive.length },
   }));
   const instance = createApp({ basePath: "",
@@ -5453,6 +5491,10 @@ test("production automatically queues an outdated capable Worker after deploymen
     socket.on("message", (raw) => {
       const message = JSON.parse(raw.toString()) as { type: string; targetVersion?: string; targetRef?: string };
       if (message.type === "authenticated") socket.send(JSON.stringify({ type: "heartbeat", activeJobs: [] }));
+      if (message.type === "heartbeat_ack" && manualUpdateOnly) {
+        assert.equal(instance.db.getRemoteWorkerUpdate(workerId), undefined);
+        assert.equal(instance.remoteWorkers.requestWorkerUpdate(`remote:${workerId}`).accepted, true);
+      }
       if (message.type === "worker_update" && message.targetVersion && message.targetRef) {
         clearTimeout(timer);
         resolve({ targetVersion: message.targetVersion, targetRef: message.targetRef });
@@ -5685,7 +5727,7 @@ test("first-message Codex naming is audited independently and never overwrites a
   assert.ok(instance.db.listEvents(submitted.body.job.id).some((event) => event.event_type === "conversation_title"));
   const audits = instance.db.listConversationTitleAudits(automaticId);
   assert.equal(audits.length, 1);
-  assert.equal(audits[0].model, "gpt-5.6-luna");
+  assert.equal(audits[0].model, "");
   assert.equal(audits[0].reasoning_effort, "low");
   assert.equal(audits[0].status, "succeeded");
   assert.equal(audits[0].applied, 1);
@@ -5978,6 +6020,15 @@ test("composer drafts and attachments survive browser sessions and are consumed 
     .send({ content: "  尚未写完\n第二行  ", quoteExcerpt: "引用片段" }).expect(200);
   assert.equal(saved.body.composerDraft.content, "  尚未写完\n第二行  ");
   assert.equal(saved.body.composerDraft.quote_excerpt, "引用片段");
+  const stale = await secondDraftWrite("失效的草稿", null).expect(412);
+  assert.equal(stale.body.conflict, true);
+  assert.equal(stale.body.composerDraft.content, saved.body.composerDraft.content);
+  await secondDraftWrite(saved.body.composerDraft.content, saved.body.composerDraft.updated_at).expect(200);
+  function secondDraftWrite(content: string, expectedUpdatedAt: string | null) {
+    return firstBrowser.put(`/api/conversations/${conversationId}/draft`)
+      .set("X-CSRF-Token", firstLogin.body.csrfToken)
+      .send({content, quoteExcerpt:"引用片段", expectedUpdatedAt});
+  }
   const draftOnlyList = await firstBrowser.get("/api/conversations").expect(200);
   assert.equal(draftOnlyList.body.conversations.find((conversation: { id: string }) => conversation.id === conversationId).has_pending_work, 0);
 
@@ -6016,12 +6067,21 @@ test("composer drafts and attachments survive browser sessions and are consumed 
     .attach("files", Buffer.from("final attachment"), { filename: "final.txt", contentType: "text/plain" })
     .expect(201);
   const finalFileId = finalUpload.body.composerDraft.files[0].id as string;
-  await secondBrowser.post(`/api/conversations/${conversationId}/messages`)
-    .set("X-CSRF-Token", secondLogin.body.csrfToken)
-    .field("message", "另一台设备继续写")
-    .field("quoteExcerpt", "")
-    .field("useComposerDraft", "true")
-    .expect(202);
+  const revision = finalUpload.body.composerDraft.updated_at;
+  const postSaved = (version:string, ids:string[], body="另一台设备继续写") =>
+    secondBrowser.post(`/api/conversations/${conversationId}/messages`)
+      .set("X-CSRF-Token", secondLogin.body.csrfToken)
+      .field("message",body).field("quoteExcerpt","").field("useComposerDraft","true")
+      .field("draftReceipt",JSON.stringify({revision:version,fileIds:ids}));
+  await postSaved(saved.body.composerDraft.updated_at,[finalFileId]).expect(412);
+  await postSaved(revision,[finalFileId],"迟到的旧文字").expect(412);
+  await postSaved(revision,[]).expect(412);
+  await postSaved(revision,[uploadedFile.id]).expect(412);
+  assert.equal(instance.db.getComposerDraft(conversationId)?.files[0].id,finalFileId);
+  assert.equal(instance.db.listMessages(conversationId).length,0);
+  await postSaved(revision,[finalFileId]).expect(202);
+  await postSaved(revision,[finalFileId]).expect(412);
+  assert.equal(instance.db.listPendingPrompts(conversationId).length,0);
 
   assert.equal(instance.db.getComposerDraft(conversationId), undefined);
   const messages = instance.db.listMessages(conversationId);
@@ -6062,11 +6122,12 @@ test("composer drafts and attachments survive browser sessions and are consumed 
   const fileOnly = await firstBrowser.post("/api/conversations").set("X-CSRF-Token", firstLogin.body.csrfToken)
     .send({ reuseEmpty: false }).expect(201);
   const fileOnlyId = fileOnly.body.conversation.id as string;
-  await firstBrowser.post(`/api/conversations/${fileOnlyId}/draft/files`)
+  const only = await firstBrowser.post(`/api/conversations/${fileOnlyId}/draft/files`)
     .set("X-CSRF-Token", firstLogin.body.csrfToken)
     .attach("files", Buffer.from("needs instruction"), { filename: "needs-instruction.txt", contentType: "text/plain" }).expect(201);
   const awaitingInstruction = await firstBrowser.post(`/api/conversations/${fileOnlyId}/messages`)
     .set("X-CSRF-Token", firstLogin.body.csrfToken)
+    .field("draftReceipt",JSON.stringify({revision:only.body.composerDraft.updated_at,fileIds:[only.body.uploadedFiles[0].id]}))
     .field("message", "").field("useComposerDraft", "true").expect(202);
   assert.equal(awaitingInstruction.body.needsInstruction, undefined);
   assert.ok(awaitingInstruction.body.job);
@@ -6108,6 +6169,12 @@ test("file-only submissions execute, preserve drafts and queue edits, and reject
   assert.equal(instance.db.getPendingPrompt(pid)?.status,'queued');
   await firstBrowser.put(`/api/conversations/${conversationId}/pending-prompts/${pid}`).set(headers).field("message","").expect(409);
   await firstBrowser.post(`/api/conversations/${conversationId}/pending-prompts/${pid}/edit`).set(headers).expect(200);
+  const editPath = `/api/conversations/${conversationId}/pending-prompts/${pid}`;
+  const oldRevision = { expectedUpdatedAt: "2000-01-01T00:00:00.000Z" };
+  await firstBrowser.post(editPath + "/restore").set(headers).send(oldRevision).expect(409);
+  await firstBrowser.delete(editPath).set(headers).send(oldRevision).expect(409);
+  assert.equal(instance.db.getPendingPrompt(pid)?.status, "editing");
+  assert.equal(instance.db.getPendingPrompt(pid)?.files.length, 2);
   await firstBrowser.post(`/api/conversations/${conversationId}/pending-prompts/${pid}/restore`).set(headers).expect(200);
   const detail=await firstBrowser.get(`/api/conversations/${conversationId}`).expect(200);
   assert.equal(detail.body.pendingPrompts[0].files.length,2);
@@ -6355,7 +6422,8 @@ test("maintenance status is pushed to every connected client and clears automati
 
   fs.writeFileSync(marker, "legacy marker content", "utf8");
   const legacyStatus = await fetch(`${origin}/api/system/status`, { headers: { Cookie: cookie! } }).then((response) => response.json()) as { instanceId: string; maintenance: boolean; maintenancePhase: string; message: string; maintenanceWait: null };
-  const { instanceId, ...legacyPayload } = legacyStatus;
+  const { instanceId, clientRevision, ...legacyPayload } = legacyStatus as typeof legacyStatus & {clientRevision?: string};
+  if (clientRevision !== undefined) assert.match(clientRevision, /^[0-9a-f]{64}$/);
   assert.match(instanceId, /^[0-9a-f-]{36}$/);
   assert.deepEqual(legacyPayload, { maintenance: true, maintenancePhase: "active", message: "Codex Web 正在维护，已提交的任务会安全排队并在维护结束后继续。", maintenanceWait: null, deployment: null });
   fs.rmSync(marker);

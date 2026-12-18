@@ -29,9 +29,11 @@ test("new-node defaults stay available without erasing Google preferences or exi
     reasoningEfforts: [{ id: "low", label: "Low" }, { id: "high", label: "High" }], defaults: googleSelection,
   };
   let hostAuthenticated = true;
+  let delayCatalog: (() => Promise<void>) | undefined;
   t.mock.method(instance.runner, "geminiAccounts", async (_userId: string, operation: GeminiAccountRequest, executorId: string) => {
     assert.equal(operation.action, "catalog");
     assert.ok([HOST_EXECUTOR_ID, remoteExecutor].includes(executorId));
+    await delayCatalog?.();
     return { catalog: executorId === HOST_EXECUTOR_ID && hostAuthenticated ? googleCatalog : null };
   });
   t.mock.method(instance.runner, "claudeAccounts", async (_userId: string, operation: { action: string }, executorId: string) => {
@@ -73,6 +75,24 @@ test("new-node defaults stay available without erasing Google preferences or exi
     assert.deepEqual({ recent: instance.db.getAgentSelectionPreference(HOST_ROOT_USER_ID), pinned: instance.db.getNewConversationAgentSelection(HOST_ROOT_USER_ID) }, preferences,
       "reading a node and creating its conversation must not rewrite either saved preference");
   }
+
+  // Catalog lookup can outlast a selection PUT. Repairing the stale, removed
+  // Codex model must not overwrite the user's newer selection in storage.
+  const stale = (await create(hostProject.id).expect(201)).body.conversation;
+  instance.db.updateConversation(stale.id, { agentSelection: { model: "gpt-retired", reasoningEffort: "low" } });
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  delayCatalog = () => { started.resolve(); return release.promise; };
+  const delayed = owner.get(`/api/agent-options?conversationId=${stale.id}`).expect(200).then(response => response.body);
+  await started.promise;
+  try {
+    await owner.put(`/api/conversations/${stale.id}/agent-selection`).set("X-CSRF-Token", csrf).send(googleSelection).expect(200);
+  } finally {
+    delayCatalog = undefined;
+    release.resolve();
+  }
+  assert.deepEqual((await delayed).selection, googleSelection);
+  assert.equal(instance.db.getConversation(stale.id)?.agent_model, googleSelection.model);
 
   const existing = (await create(hostProject.id).expect(201)).body.conversation;
   const queued = instance.db.createJob(crypto.randomUUID(), existing.id, undefined, googleSelection);

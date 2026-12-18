@@ -1,3 +1,4 @@
+import { coldFixtureClock } from './cold-fixture-clock.js';
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -61,7 +62,7 @@ test("voice audio persists with ownership metadata and round-trips through encry
   const row = db.createVoiceTranscription({ id: transcriptionId, userId: LEGACY_USER_ID, rawText: "会话", model: "test", promptVersion: "test", createdAt: createdAt.toISOString(), audio: persisted });
   assert.equal(row.audio_storage_state, "local"); assert.equal(row.audio_relative_path, persisted.relativePath);
 
-  const roots = defaultColdStorageRoots({ dataRoot, databasePath: path.join(dataRoot, "codex-web.sqlite"), age: fakeAge(tools), aliyunpan: fakeAliyun(tools, cloud), ageRecipient, ageIdentity, relayDir: path.join(root, "relay"), downloadDir: path.join(root, "downloads"), voiceIsolationRoot: path.join(root, "isolated"), driveId: "test-drive" });
+  const roots = defaultColdStorageRoots({ dataRoot, databasePath: path.join(dataRoot, "codex-web.sqlite"), age: fakeAge(tools), aliyunpan: fakeAliyun(tools, cloud), ageRecipient, ageIdentity, relayDir: path.join(root, "relay"), downloadDir: path.join(root, "downloads"), voiceIsolationRoot: path.join(root, "isolated"), driveId: "test-drive", retryWait: coldFixtureClock(t) });
   assert.equal(listVoiceRecordingCandidates(roots)[0]?.eligible, true);
   assert.throws(() => restoreVoiceRecording(roots, transcriptionId, crypto.randomUUID()), /账号不匹配/);
   const archived = archiveVoiceRecording(roots, transcriptionId);

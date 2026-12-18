@@ -1,3 +1,5 @@
+import { heavySample } from './verification-samples.js';
+import { withSqliteWriter } from './with-sqlite-writer.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,17 +26,24 @@ function fixture(t: { after(fn: () => void): void }) {
  return {root,db,c,j,identity,event};
 }
 
-test('a real external write lock exceeds 30 seconds: durable progress drains once and the event loop stays live',{timeout:50_000},async t=>{
+const longWriter = heavySample('queue', 'sqlite');
+test(longWriter
+ ? 'a real external write lock exceeds 30 seconds: durable progress drains once and the event loop stays live'
+ : 'a real external write lock: durable progress drains once and the event loop stays live',
+ {timeout:50_000},async t=>{
  const {root,db,j,identity,event}=fixture(t); const queue=new SqliteJobEventQueue(db.sqlite,{journal:identity}); t.after(()=>queue.close());
- const child=spawn(process.execPath,['--input-type=module','-e',`import {DatabaseSync} from 'node:sqlite';const d=new DatabaseSync(process.argv[1]);d.exec('BEGIN IMMEDIATE');process.stdout.write('locked');setTimeout(()=>{d.exec('COMMIT');d.close()},32000);`,path.join(root,'codex-web.sqlite')],{stdio:['ignore','pipe','pipe']});
- const exit=once(child,'exit');await once(child.stdout,'data');
- let ticks=0;const timer=setInterval(()=>ticks++,50);t.after(()=>clearInterval(timer));
- queue.enqueue(()=>db.appendEvent(j.id,'progress',event(1).data),event(1));
- queue.enqueue(()=>db.appendEvent(j.id,'progress',event(2).data),event(2));
- const wait=queue.waitFor(Promise.resolve('one execution'));
- await delay(30_500);assert.ok(ticks>400);assert.equal(db.listEvents(j.id).length,0);
- assert.equal(fs.readdirSync(identity.directory).filter(x=>x.endsWith('.sqlite')).length,1);
- assert.equal(await wait,'one execution');assert.equal((await exit)[0],0);
+ let wait!:Promise<string>;
+ await withSqliteWriter(path.join(root,'codex-web.sqlite'), longWriter ? 32_000 : 600, async()=>{
+  let ticks=0;const timer=setInterval(()=>ticks++,50);t.after(()=>clearInterval(timer));
+  queue.enqueue(()=>db.appendEvent(j.id,'progress',event(1).data),event(1));
+  queue.enqueue(()=>db.appendEvent(j.id,'progress',event(2).data),event(2));
+  wait=queue.waitFor(Promise.resolve('one execution'));
+  await delay(longWriter ? 30_500 : 550);
+  assert.ok(ticks > (longWriter ? 400 : 7), `event loop made only ${ticks} ticks while locked`);
+  assert.equal(db.listEvents(j.id).length,0);
+  assert.equal(fs.readdirSync(identity.directory).filter(x=>x.endsWith('.sqlite')).length,1);
+ });
+ assert.equal(await wait,'one execution');
  assert.deepEqual(db.listEvents(j.id).map(e=>JSON.parse(e.payload).detail),['step 1','step 2']);
  assert.equal(fs.readdirSync(identity.directory).length,0);
 });

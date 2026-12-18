@@ -1,3 +1,4 @@
+process.env.CWW_NATIVE_AUDIO_MODEL = "fixture-audio";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -12,6 +13,8 @@ import { createApp } from "../server/app.js";
 import { selectTranscriptionKeywords, TranscriptionService } from "../server/transcription.js";
 import { VoiceSubmissionService } from "../server/voice-submissions.js";
 import { resolveVoiceRecordingPath } from "../server/voice-recording.js";
+import { HOST_ROOT_USER_ID } from "../server/host-root-user.js";
+import { parseAstraTranscript } from "../server/transcription-astra.js";
 
 function fixture(t: test.TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "voice-send-test-"));
@@ -57,6 +60,39 @@ test("OpenAI submission uses account enabled terms, excludes later messages, per
   const next={...f.input,recordingId:crypto.randomUUID()}; service.accept(next);await service.pump();
   assert.equal(f.db.getVoiceTranscriptionByClientRecordingId(LEGACY_USER_ID,next.recordingId)?.provider,"dashscope");
   assert.equal(f.db.getVoiceTranscriptionByClientRecordingId(LEGACY_USER_ID,next.recordingId)?.model,f.config.dashscopeModel);
+});
+
+test("owner queue persists only actual Astra metering and deduplicates retries by recording ID", async t => {
+  const f = fixture(t);
+  const now = new Date().toISOString();
+  f.config.transcriptionProvider = "openai";
+  f.db.createUser({ id: HOST_ROOT_USER_ID, username:"host", display_name:"Host", password_hash:"unused", role:"owner", status:"active", created_at:now, updated_at:now });
+  const project = f.db.createProject(crypto.randomUUID(), HOST_ROOT_USER_ID, "Project", path.join(f.root, "project"));
+  const conversation = f.db.createConversation(crypto.randomUUID(),"Owner",undefined,HOST_ROOT_USER_ID,project.id);
+  const input = { ...f.input, conversation };
+  let calls = 0;
+  const service = new VoiceSubmissionService(f.config, f.db, { audioRoot: f.audioRoot, transcribe: async (_,__, options) => {
+    assert.equal(options?.userId,HOST_ROOT_USER_ID);
+    calls++;
+    const result = parseAstraTranscript({status:"completed",model:"fixture-audio",reasoning:{effort:"low"},
+      output:[{type:"message",role:"assistant",content:[{type:"output_text",text:"尾句"}]}],
+      usage:{input_tokens:24617,output_tokens:45,input_tokens_details:{cache_write_tokens:24498},output_tokens_details:{reasoning_tokens:0},
+        untrusted:"do not retain"}});
+    options?.onUsage?.(1200);
+    options?.onAstraUsage?.(result.usage);
+    return result.text;
+  } }, () => {}, () => {});
+  const accepted = service.accept(input)!;
+  await service.pump();
+  const row = f.db.getVoiceTranscriptionByClientRecordingId(HOST_ROOT_USER_ID, input.recordingId)!;
+  assert.equal(row.model,"fixture-audio");
+  assert.equal(row.provider,"openai");
+  assert.equal(row.usage_seconds,1200);
+  assert.deepEqual(JSON.parse(row.usage_json!), {model:"fixture-audio",effort:"low",inputTokens:24617,outputTokens:45,cacheWriteTokens:24498,reasoningTokens:0});
+  assert.match(f.db.getPendingPrompt(accepted.id)!.content, /typed context\n尾句/);
+  assert.equal(service.accept(input)?.id,accepted.id);
+  await service.pump();
+  assert.equal(calls,1);
 });
 
 test("new voice submission recovers prior recognized draft links after reload and retries only once", t => {
@@ -110,8 +146,11 @@ test("accepted voice preserves draft attachments, blocks execution and later inp
   const later = f.db.createPendingPrompt(crypto.randomUUID(), f.input.conversation.id, "later", f.input.selection);
   assert.deepEqual(f.db.listDispatchablePendingPrompts(), []);
   assert.equal(f.db.materializePendingPrompt(accepted.id, crypto.randomUUID(), crypto.randomUUID()), undefined);
-  assert.equal(f.db.beginEditingPendingPrompt(accepted.id), undefined);
   assert.equal(f.db.restorePendingPrompt(accepted.id), undefined);
+  assert.equal(f.db.beginEditingPendingPrompt(accepted.id)?.voice_editor, 1);
+  assert.equal(f.db.beginEditingPendingPrompt(accepted.id), undefined, "the same item cannot be reopened twice");
+  assert.equal(f.db.restorePendingPrompt(accepted.id)?.voice_editor, 0);
+  assert.deepEqual(f.db.listDispatchablePendingPrompts(), []);
   assert.equal(f.db.updateEditingPendingPrompt(accepted.id, "must not replace accepted input", f.input.selection), undefined);
   assert.equal(f.db.getConversation(f.input.conversation.id)?.has_pending_work, 1);
   f.db.sqlite.prepare("INSERT INTO para_pending_context(pending_id,snapshot) VALUES(?,?)").run(accepted.id, '{"accepted":true}');
@@ -189,8 +228,11 @@ test("recognition failure retains audio, retry is explicit and tenant ownership 
   f.db.setTranscriptionProvider(LEGACY_USER_ID, "dashscope");
   assert.equal(f.db.getTranscriptionProvider(crypto.randomUUID(), "openai"), "openai");
   assert.equal(service.retry(LEGACY_USER_ID, accepted.id), true);
+  await service.pump();
+  assert.equal(f.db.getPendingPrompt(accepted.id)?.voiceSubmission?.state, "failed");
+  assert.equal(service.retry(LEGACY_USER_ID, accepted.id, "dashscope", row.id, 1), true);
   await service.pump(); assert.equal(f.db.getPendingPrompt(accepted.id)?.voiceSubmission?.state, "completed");
-  assert.deepEqual(attempts, ["openai", "dashscope"]);
+  assert.deepEqual(attempts, ["openai", "openai", "dashscope"]);
   assert.equal(f.db.getVoiceTranscriptionByClientRecordingId(LEGACY_USER_ID, f.input.recordingId)?.provider, "dashscope");
 });
 
@@ -220,23 +262,39 @@ test("real upload API returns202 while ASR is pending; refresh shows saved statu
   const csrf = login.body.csrfToken;
   await agent.post(`/api/conversations/${conversation.id}/draft/files`).set("X-CSRF-Token", csrf).attach("files", Buffer.from("attachment text"), "context.txt").expect(201);
   const id = crypto.randomUUID();
-  const send = () => agent.post(`/api/conversations/${conversation.id}/voice-messages`).set("X-CSRF-Token", csrf)
+  const draft=instance.db.getComposerDraft(conversation.id)!;
+  const guard={revision:draft.updated_at,fileIds:draft.files.map(file=>file.id)};
+  const send = (receipt:typeof guard & {receiptOnly?:boolean}=guard) => agent.post(`/api/conversations/${conversation.id}/voice-messages`).set("X-CSRF-Token", csrf)
+    .field("draftReceipt",JSON.stringify(receipt))
     .field("clientRecordingId", id).field("message", "typed input").field("quoteExcerpt", "quoted text")
     .attach("audio", Buffer.from("fake audio"), { filename: "recording.webm", contentType: "audio/webm" });
+  await send({...guard,fileIds:[]}).expect(412);
+  await send({...guard,revision:"stale"}).expect(412);
+  await send({...guard,receiptOnly:true}).expect(412);
+  assert.equal(instance.db.listPendingPrompts(conversation.id).length,0);
+  assert.equal(instance.db.getComposerDraft(conversation.id)?.files.length,1);
   const accepted = await send().expect(202); assert.equal(accepted.body.accepted, true);
   await agent.post(`/api/conversations/${conversation.id}/pending-prompts/${accepted.body.pendingPrompt.id}/restore`).set("X-CSRF-Token", csrf).expect(409);
   await agent.put(`/api/conversations/${conversation.id}/pending-prompts/${accepted.body.pendingPrompt.id}`).set("X-CSRF-Token", csrf).field("message", "cannot edit during recognition").expect(409);
   const refreshed = await agent.get(`/api/conversations/${conversation.id}`).expect(200);
   assert.ok(["queued", "processing"].includes(refreshed.body.pendingPrompts[0].voiceSubmission.state));
   assert.equal(refreshed.body.pendingPrompts[0].files[0].original_name, "context.txt");
-  assert.equal((await send().expect(202)).body.pendingPrompt.id, accepted.body.pendingPrompt.id);
-  const steer = () => agent.post(`/api/conversations/${conversation.id}/pending-prompts/${accepted.body.pendingPrompt.id}/steer`).set("X-CSRF-Token", csrf);
-  const armed = await steer().expect(202);
-  assert.equal(armed.body.mode, "deferred");
-  assert.equal(armed.body.pendingPrompt.voiceSubmission.steer_state, "requested");
-  await steer().expect(202);
-  assert.equal((await agent.get(`/api/conversations/${conversation.id}`).expect(200)).body.pendingPrompts[0].voiceSubmission.steer_state, "requested");
+  const ghost=instance.db.saveComposerDraft(conversation.id,"typed input","quoted text")!;
+  await send({...guard,receiptOnly:true}).expect(202);
+  assert.equal(instance.db.getComposerDraft(conversation.id)?.updated_at,ghost.updated_at);
+  await send({revision:ghost.updated_at,fileIds:[]}).expect(202);
+  assert.equal(instance.db.getComposerDraft(conversation.id),undefined);
+  instance.db.saveComposerDraft(conversation.id,"下一份草稿",null);
+  const replay=await send({...guard,receiptOnly:true}).expect(202);
+  assert.equal(replay.body.pendingPrompt.id,accepted.body.pendingPrompt.id);
+  assert.equal(replay.body.replay,true);
+  assert.equal(replay.body.composerDraft.content,"下一份草稿");
+  assert.equal(instance.db.getComposerDraft(conversation.id)?.content,"下一份草稿");
+  assert.equal(instance.db.listPendingPrompts(conversation.id).length,1);
+  assert.equal(instance.db.listActiveJobsForConversation(conversation.id).length, 0);
   resolve("accepted transcript"); await instance.waitForBackgroundTasks();
+  assert.equal(instance.db.getNextDispatchablePendingPrompt()?.id, accepted.body.pendingPrompt.id);
+  assert.ok(instance.db.materializePendingPrompt(accepted.body.pendingPrompt.id, crypto.randomUUID(), crypto.randomUUID()));
   assert.equal(instance.db.getPendingPrompt(accepted.body.pendingPrompt.id), undefined);
   const messages = instance.db.listMessages(conversation.id);
   assert.equal(messages.length, 1); assert.equal(messages[0].content, "typed input\naccepted transcript");
@@ -327,14 +385,16 @@ test("API defers running-turn steering, rejects incompatible models, and never s
   const id = receipt.body.pendingPrompt.id, url = `/api/conversations/${conversation.id}/pending-prompts/${id}`;
   instance.db.sqlite.prepare("UPDATE jobs SET agent_model='antigravity:test' WHERE id=?").run(job.id);
   await agent.post(url + "/steer").set("X-CSRF-Token", csrf).expect(409);
-  assert.equal(instance.db.getPendingPrompt(id)?.voiceSubmission?.steer_state, null);
+  assert.equal(instance.db.getPendingPrompt(id)?.steer_expired, 1);
   instance.db.sqlite.prepare("UPDATE jobs SET agent_model=? WHERE id=?").run(conversation.agent_model, job.id);
   let calls = 0;
   instance.runner.steer = async (jobId, text) => {
     calls++; assert.equal(jobId, job.id); assert.match(text, /typed context\nrecognized/); assert.match(text, /quote/);
     entered(); await delivered; return "turn-fixture";
   };
-  await agent.post(url + "/steer").set("X-CSRF-Token", csrf).expect(202);
+  await agent.post(url + "/steer").set("X-CSRF-Token", csrf).expect(409);
+  await agent.post(url + "/steer").set("X-CSRF-Token", csrf)
+    .send({action:"steer",targetJobId:job.id,expectedSteerVersion:instance.db.getPendingPrompt(id)?.steer_version}).expect(202);
   await agent.post(url + "/steer").set("X-CSRF-Token", csrf).expect(202); assert.equal(calls, 0);
   resolve("recognized"); await delivering;
   await agent.delete(url).set("X-CSRF-Token", csrf).expect(409);
@@ -419,4 +479,70 @@ test("ordinary steer survives a queued target and an unready executor, holds FIF
     assert.deepEqual(db.listMessages(conversation.id).map(m => [m.id,m.voice_delivery]), [[first.id,"steer"],[second.id,"steer"]]);
     assert.equal(db.listActiveJobsForConversation(conversation.id).length, 1);
   } finally { recovered.stop(); await recovered.wait(); db.close(); }
+});
+
+for (const firstReady of [true,false]) test(`idle direct voice receives both guides in order across concurrent pumps and restart, firstReady=${firstReady}`,async t=>{
+  const f=fixture(t), cid=f.input.conversation.id, id=()=>crypto.randomUUID();
+  const deliver=async (item:{id:string})=>f.db.materializePendingPrompt(item.id,id(),id());
+  const service=new VoiceSubmissionService(f.config,f.db,{audioRoot:f.audioRoot,transcribe:async (_file,context)=>{
+    if(!firstReady && context?.draftText?.startsWith("A")) throw Error("retry A");
+    return "recognized";
+  }},()=>{},()=>{},deliver);
+  const fileId=id();
+  f.db.saveComposerDraft(cid,"A",f.input.quote);
+  f.db.addFile({id:fileId,conversation_id:cid,message_id:null,composer_draft_id:cid,original_name:"fixture.txt",
+    relative_path:"uploads/fixture.txt",mime_type:"text/plain",size:3,kind:"upload",created_at:new Date().toISOString()});
+  const a=service.accept({...f.input,content:"A"})!;
+  if(firstReady) await service.pump();
+  const guide=(content:string)=>{
+    const item=service.accept({...f.input,recordingId:id(),content})!;
+    return service.requestSteer(LEGACY_USER_ID,item.id,"steer",null,{id:a.id,slotAt:a.voiceSubmission!.slot_at!});
+  };
+  const b=guide("B"), c=guide("C");
+  await Promise.all([service.pump(),service.pump()]);
+  service.stop();
+  assert.deepEqual(f.db.listActiveJobsForConversation(cid),[]);
+  const db=new AppDatabase(f.config.dataRoot,undefined,false);
+  t.after(()=>db.close());
+  const received:string[]=[];
+  const resumed=new VoiceSubmissionService(f.config,db,{audioRoot:f.audioRoot,transcribe:async ()=>"retried"},()=>{},()=>{},
+    async item=>{
+      received.push(item.id);
+      const target=item.voiceSubmission!.target_job_id!;
+      assert.equal(db.getJob(target)?.message_id,a.id);
+      assert.ok(db.materializeSteeredPrompt(item.id,id(),{jobId:target,turnId:id()}));
+    });
+  if(!firstReady) {
+    db.reorderPendingPrompts(cid,[c.id,b.id,a.id]);
+    assert.ok(resumed.retry(LEGACY_USER_ID,a.id));
+  }
+  assert.equal(db.voiceDeliveryStates(cid)[a.id],undefined);
+  await resumed.pump();
+  assert.equal(db.listDispatchablePendingPrompts()[0]?.id,a.id);
+  assert.ok(db.materializePendingPrompt(a.id,id(),id()));
+  assert.equal(f.db.materializePendingPrompt(a.id,id(),id()),undefined);
+  assert.equal(db.getFile(fileId)?.message_id,a.id);
+  assert.equal(db.voiceDeliveryStates(cid)[a.id],"queued");
+  await Promise.all([resumed.pump(),resumed.pump()]);
+  assert.equal(resumed.accept({...f.input,content:"A"}),null);
+  assert.deepEqual(db.listActiveJobsForConversation(cid).map(j=>j.message_id),[a.id]);
+  const [job]=db.listRunnableQueuedJobs();
+  assert.equal(job.agent_model,f.input.selection.model);
+  db.updateJob(job.id,"running");
+  assert.equal(db.voiceDeliveryStates(cid)[a.id],"dispatching");
+  db.sqlite.prepare("INSERT INTO remote_controlled_turns VALUES(?,?,?,?,?,?)").run("remote:test","thread",id(),job.id,"accepted",new Date().toISOString());
+  assert.equal(f.db.voiceDeliveryStates(cid)[a.id],"running");
+  const deadline=Date.now()+3000;
+  while(received.length<2 && Date.now()<deadline) await new Promise(r=>setTimeout(r,25));
+  await resumed.wait();
+  assert.deepEqual(received,[b.id,c.id]);
+  for(const item of [a,b,c]){
+    assert.equal(db.getMessage(item.id)?.created_at,item.voiceSubmission?.slot_at);
+    assert.equal(db.getMessage(item.id)?.quote_excerpt,"quote");
+    assert.equal(db.sqlite.prepare("SELECT count(*) n FROM voice_transcriptions WHERE message_id=?").get(item.id)?.n,1);
+  }
+  db.finishJob(job.id,cid,"completed");db.workflows.settled(job.id);
+  assert.equal(db.voiceDeliveryStates(cid)[a.id],"completed");
+  assert.equal(db.listPendingPrompts(cid).length,0);
+  resumed.stop();
 });

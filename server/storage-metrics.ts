@@ -1,20 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
-import type {DatabaseSync} from 'node:sqlite';
+import {randomUUID} from 'node:crypto';
 import type {StorageHost} from './storage-host.js';
 import type {StorageItem} from './storage-catalog.js';
 import {STORAGE_DAY,STORAGE_GIB} from './storage-lifecycle-policy.js';
 import {nativeWarmCopies} from './storage-cache.js';
 
-export function largeStorageWriteBlocked(db:DatabaseSync,roots:string[],bytes:number):boolean{
- if(bytes<=8*1024**2)return false;
- const row=db.prepare("SELECT value_json,updated_at FROM storage_scan_state WHERE name='watermark'").get();
- // A failed observer must not leave a stale software high-water latch forever.
- // Physical free-space protection always runs; normal observations run /15m.
- if(row && Number(row.updated_at)>Date.now()-30*60_000 && JSON.parse(String(row.value_json)).level==='high')return true;
- return roots.some(root=>{try{const d=fs.statfsSync(root);return d.bavail*d.bsize-bytes<d.blocks*d.bsize*.1;}catch{return true;}});
-}
 function allocated(file:string):number{
  if(!fs.existsSync(file))return 0;
  if(!path.isAbsolute(file)||fs.realpathSync(file)!==path.resolve(file))throw new Error('storage_metrics_path_alias');
@@ -28,7 +20,7 @@ export function disjointStorageRoots(roots:string[]):string[]{
 }
 export function measureStorage(host:StorageHost,input:{stateRoot:string;sharedRoots?:string[]}):Record<string,unknown>{
  if(!path.isAbsolute(input.stateRoot) || fs.realpathSync(input.stateRoot)!==path.resolve(input.stateRoot))throw new Error('storage_metrics_root_invalid');
- const now=host.catalog.now(),accounts:Array<Record<string,unknown>>=[],nativeCopies=nativeWarmCopies(host);let accounted=0;
+ const now=host.catalog.now(),accounts:Array<Record<string,unknown>&{id:string}>=[],nativeCopies=nativeWarmCopies(host);let accounted=0;
  const legacyRoots=[host.legacyRoots.isolationRoot,host.legacyRoots.voiceIsolationRoot,(host.legacyRoots as {readerIsolationRoot?:string}).readerIsolationRoot].filter(Boolean) as string[];
  for(const user of host.db.prepare('SELECT id,username FROM users ORDER BY id').all()){
   const id=String(user.id);let localBytes=0,isolatedBytes=0,backlogBytes=0,oldestDueAt:number|null=null,hotBytes=0;
@@ -64,18 +56,20 @@ export function measureStorage(host:StorageHost,input:{stateRoot:string;sharedRo
    isolatedAllocatedBytes:isolatedBytes,releasedAllocatedBytes:scalar("SELECT COALESCE(SUM(bytes),0) n FROM storage_audit WHERE user_id=? AND action='physically_released'"),
    backlogLogicalBytes:backlogBytes,oldestDueAt,hotAllocatedBytes:hotBytes,
    nativeWarmHistoryLogicalBytes:nativeCopies.filter(v=>v.userId===id).reduce((n,v)=>n+v.historyLogicalBytes,0),restore,
-   localProtectionPolicy:host.catalog.local24h?'cloud-readback-24h-v1':'legacy-isolation-v1',
+   localProtectionPolicy:host.catalog.immediate?'committed-v1':host.catalog.local24h?'cloud-readback-24h-v1':'legacy-isolation-v1',
    finalQueue:host.catalog.local24h?host.db.prepare('SELECT kind,state,COUNT(*) objects,MIN(next_attempt_at) nextAttemptAt,MIN(queued_at) oldestQueuedAt FROM storage_final_queue WHERE user_id=? GROUP BY kind,state').all(id):null,
    pendingUploadChunks:host.db.prepare('SELECT COUNT(*) chunks,COALESCE(SUM(plaintext_bytes),0) plaintextBytes,COALESCE(SUM(ciphertext_bytes),0) ciphertextBytes FROM storage_chunk_uploads WHERE user_id=?').get(id),
    stageCountsOverlap:true,
    lastSuccessfulArchiveAt:host.db.prepare("SELECT MAX(at) at FROM storage_audit WHERE user_id=? AND action='isolated'").get(id)!.at,
    blocked:host.db.prepare('SELECT reason,COUNT(*) n,MIN(first_seen_at) firstSeenAt FROM storage_issues WHERE user_id=? AND resolved_at IS NULL GROUP BY reason').all(id)};
   const growth:Record<string,unknown>={};for(const days of [7,30]){
-   const previous=host.db.prepare('SELECT metrics_json,at FROM storage_measurements WHERE user_id=? AND at<=? ORDER BY at DESC LIMIT 1').get(id,now-days*STORAGE_DAY);
+   // A legacy interrupted sample could leave account rows without its shared total.
+   const previous=host.db.prepare(`SELECT m.metrics_json,m.at FROM storage_measurements m
+     JOIN storage_measurements total ON total.at=m.at AND total.user_id='__shared__'
+     WHERE m.user_id=? AND m.at<=? ORDER BY m.at DESC LIMIT 1`).get(id,now-days*STORAGE_DAY);
    growth[`${days}Days`]=previous?{from:previous.at,allocatedBytes:localBytes-Number(JSON.parse(String(previous.metrics_json)).localAllocatedBytes)}:null;
   }
   const record={...metric,growth};accounts.push(record);accounted+=localBytes;
-  host.db.prepare('INSERT OR REPLACE INTO storage_measurements VALUES(?,?,?)').run(now,id,JSON.stringify(record));
  }
  const total=disjointStorageRoots([input.stateRoot,...(input.sharedRoots??[])]).reduce((n,p)=>n+allocated(p),0);
  const disk=fs.statfsSync(input.stateRoot),available=disk.bavail*disk.bsize,reserve=disk.blocks*disk.bsize*.1;
@@ -84,15 +78,34 @@ export function measureStorage(host:StorageHost,input:{stateRoot:string;sharedRo
   cloudVerifiedCiphertextBytes:Number(host.db.prepare('SELECT COALESCE(SUM(ciphertext_bytes),0) n FROM storage_chunks').get()!.n),
   sharedCloudVerifiedCiphertextBytes:Number(host.db.prepare("SELECT COALESCE(SUM(ciphertext_bytes),0) n FROM storage_chunks WHERE user_id='__shared__'").get()!.n),
   legacyVerifiedCiphertextBytes:Number(host.db.prepare('SELECT COALESCE(SUM(archive_bytes),0) n FROM (SELECT remote_drive,remote_path,MAX(archive_bytes) archive_bytes FROM storage_legacy_generations GROUP BY remote_drive,remote_path)').get()!.n)};
- host.db.prepare("INSERT INTO storage_scan_state VALUES('watermark',?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at").run(JSON.stringify(watermark),now);
- host.db.prepare('INSERT OR REPLACE INTO storage_measurements VALUES(?,?,?)').run(now,'__shared__',JSON.stringify(watermark));
  const growth:Record<string,unknown>={};for(const days of [7,30]){
   const prior=host.db.prepare("SELECT metrics_json,at FROM storage_measurements WHERE user_id='__shared__' AND at<=? ORDER BY at DESC LIMIT 1").get(now-days*STORAGE_DAY);
   growth[`${days}Days`]=prior?{from:prior.at,allocatedBytes:total-Number(JSON.parse(String(prior.metrics_json)).totalAllocatedBytes)}:null;
  }
- host.db.prepare(`DELETE FROM storage_measurements WHERE at<? AND (user_id,at) NOT IN (SELECT user_id,MAX(at) FROM storage_measurements GROUP BY user_id,CAST(at/86400000 AS INTEGER))`).run(now-7*STORAGE_DAY);
+ // Keep du, filesystem probes, aggregate queries and encoding outside the writer lock.
+ // A timeout while surveying any root leaves the last complete sample untouched.
+ const samples=accounts.map(account=>[account.id,JSON.stringify(account)] as const);
+ const shared=JSON.stringify(watermark);
+ const recordSample=host.db.prepare('INSERT OR REPLACE INTO storage_measurements VALUES(?,?,?)');
+ const publish=host.db.prepare("INSERT INTO storage_scan_state VALUES('watermark',?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at");
+ host.catalog.transaction(()=>{
+  for(const [id,json] of samples)recordSample.run(now,id,json);
+  recordSample.run(now,'__shared__',shared);
+  publish.run(shared,now);
+ },'storage_measurement_publish');
+ // Keep the last complete daily batch even if a legacy partial row was recorded later.
+ host.db.prepare(`DELETE FROM storage_measurements WHERE at<?
+   AND (user_id,at) NOT IN (SELECT user_id,MAX(at) FROM storage_measurements GROUP BY user_id,CAST(at/86400000 AS INTEGER))
+   AND at NOT IN (SELECT MAX(at) FROM storage_measurements WHERE user_id='__shared__' GROUP BY CAST(at/86400000 AS INTEGER))`).run(now-7*STORAGE_DAY);
  host.db.prepare('DELETE FROM storage_measurements WHERE at<?').run(now-90*STORAGE_DAY);
  host.db.prepare('DELETE FROM storage_audit WHERE at<?').run(now-180*STORAGE_DAY);
  const result={at:now,finishedAt:Date.now(),accounts,shared:watermark,growth,units:'bytes; allocated uses stat blocks/du; native history cache is serialized logical bytes; cloud bytes never equal local releases',gib:STORAGE_GIB};
- fs.writeFileSync(path.join(host.roots.lifecycleRoot!,'last-measurement.json'),JSON.stringify(result,null,2)+'\n',{mode:0o600});return result;
+ const target=path.join(host.roots.lifecycleRoot!,'last-measurement.json');
+ const temporary=target+'.'+randomUUID()+'.tmp';
+ const fd=fs.openSync(temporary,'wx',0o600);
+ try{
+  try{fs.writeFileSync(fd,JSON.stringify(result,null,2)+'\n');}finally{fs.closeSync(fd);}
+  fs.renameSync(temporary,target);
+ }finally{fs.rmSync(temporary,{force:true});}
+ return result;
 }

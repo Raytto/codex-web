@@ -143,3 +143,223 @@ test('destroy cancels an in-flight range body before waiting for the async itera
  const ended=new Promise<void>(resolve=>{stream.once('close',resolve);});stream.on('error',()=>{});stream.resume();
  await started;stream.destroy();await ended;assert.equal(cancelled,true);
 });
+
+test('immutable recovery resumes only the exact uploaded part after a lost acknowledgement or 409',async t=>{
+ const {createHash}=await import('node:crypto');
+ const content=Buffer.from('synthetic catalog receipt');
+ const hash=(alg:string)=>createHash(alg).update(content).digest('hex');
+ const metadata={name:'receipt',file_id:'file',type:'file',drive_id:'test',parent_file_id:'folder',size:0,
+   status:'uploading',content_hash_name:'sha1',content_hash:hash('sha1')};
+ const part={part_number:1,part_size:content.length,etag:'"'+hash('md5').toUpperCase()+'"'};
+ const parts={file_id:'file',upload_id:'upload',uploaded_parts:[part],next_part_number_marker:''};
+ for(const mode of ['lost','409','wrong-etag','wrong-size','wrong-upload','wrong-drive','commit-parent','wrong-hash','wrong-parent','pagination','duplicate','available','empty','no-proof']){
+  let uploads=0,commits=0,creates=0;
+  const f=fixture(t,async(url,init)=>{
+   const endpoint=String(url).split('/').pop(),body=typeof init?.body==='string'?JSON.parse(init.body):{};
+   if(endpoint==='list')return Response.json({items:body.parent_file_id==='root'?[{file_id:'folder',name:'test',type:'folder'}]:[]});
+   if(endpoint==='create'||endpoint==='getUploadUrl'){
+    if(endpoint==='create')creates++;
+    return Response.json({file_id:'file',upload_id:'upload',part_info_list:[{part_number:1,upload_url:'https://test.aliyuncs.com/upload'}]});
+   }
+   if(endpoint==='upload'){
+    for await(const _ of init!.body as unknown as AsyncIterable<Buffer>){/* consume */}
+    uploads++;if(mode==='409'||mode==='no-proof')return new Response('',{status:409});
+    if(uploads===1)throw Error('synthetic lost PUT response');
+    return new Response('',{status:200});
+   }
+   if(endpoint==='get')return Response.json({...metadata,...(mode==='available'?{size:content.length,status:'available'}:{}),
+     ...(mode==='wrong-hash'?{content_hash:'other'}:{}),...(mode==='wrong-parent'?{parent_file_id:'elsewhere'}:{})});
+   if(endpoint==='listUploadedParts'){
+    assert.equal(body.upload_id,'upload');assert.equal(body.file_id,'file');
+    return Response.json({...parts,...(mode==='wrong-drive'?{drive_id:'elsewhere'}:{}),...(mode==='wrong-upload'?{upload_id:'elsewhere'}:{}),
+     ...(mode==='pagination'?{next_part_number_marker:'2'}:{}),
+     uploaded_parts:mode==='empty'||mode==='no-proof'?[]:mode==='duplicate'?[part,part]:
+       [{...part,...(mode==='wrong-etag'?{etag:'bad'}:{}),...(mode==='wrong-size'?{part_size:1}:{})}]});
+   }
+   if(endpoint==='complete'){commits++;return Response.json({file_id:'file',size:content.length,content_hash:hash('sha1'),...(mode==='commit-parent'?{parent_file_id:'elsewhere'}:{})});}
+   throw Error('unexpected '+endpoint);
+  });
+  const file=path.join(f.root,'receipt');fs.writeFileSync(file,content);
+  const put=()=>f.reader.putImmutable(file,'/test/receipt');
+  if(mode!=='409' && mode!=='no-proof')await assert.rejects(put(),/upload_network/);
+  if(['lost','409','available','empty'].includes(mode)){
+   await put();assert.equal(f.reader.fileId('/test/receipt'),'file');
+   assert.equal(commits,mode==='available'?0:1);assert.equal(fs.readdirSync(path.join(f.root,'intents')).length,0);
+  }else{
+   await assert.rejects(put(),mode==='commit-parent'?/storage_cloud_upload_commit_mismatch/:/storage_upload_|storage_cloud_upload_http_409/);
+   assert.equal(commits,mode==='commit-parent'?1:0);assert.equal(fs.readdirSync(path.join(f.root,'intents')).length,1);
+  }
+  assert.equal(creates,1);assert.equal(uploads,mode==='empty'?2:1);assert.deepEqual(fs.readFileSync(file),content);
+ }
+});
+
+test('strict receipt rejects a successful part followed by a sparse complete and uploading shell, then resumes by available hash',async t=>{
+ const hash='a9993e364706816aba3e25717850c26c9cd0d89d';
+ let available=false,uploads=0,complete=0;
+ const f=fixture(t,async(url,init)=>{
+  const endpoint=String(url).split('/').pop(),body=typeof init?.body==='string'?JSON.parse(init.body):{};
+  if(endpoint==='list')return Response.json({items:body.parent_file_id==='root'?[{file_id:'folder',name:'test',type:'folder'}]:[]});
+  if(endpoint==='create')return Response.json({file_id:'file',upload_id:'upload',part_info_list:[{part_number:1,upload_url:'https://test.aliyuncs.com/upload'}]});
+  if(endpoint==='upload'){
+   for await(const _ of init!.body as unknown as AsyncIterable<Buffer>){/* consume */}
+   uploads++;return new Response('',{status:200});
+  }
+  if(endpoint==='complete'){complete++;return Response.json({file_id:'file',size:3});}
+  if(endpoint==='get')return Response.json({drive_id:'test',parent_file_id:'folder',type:'file',name:'receipt',file_id:'file',size:available?3:0,
+    status:available?'available':'uploading',content_hash:hash,content_hash_name:'sha1'});
+  if(endpoint==='listUploadedParts')return Response.json({file_id:'file',upload_id:'upload',uploaded_parts:[]});
+  throw Error('unexpected '+endpoint);
+ });
+ const source=path.join(f.root,'source');fs.writeFileSync(source,'abc');
+ await assert.rejects(f.reader.putImmutable(source,'/test/receipt',true),/commit_pending/);
+ assert.equal(f.reader.fileId('/test/receipt'),undefined);assert.equal(fs.readdirSync(path.join(f.root,'intents')).length,1);
+ available=true;await f.reader.putImmutable(source,'/test/receipt',true);
+ await f.reader.assertPresent('/test/receipt',3,'file');
+ assert.equal(uploads,1);assert.equal(complete,1);assert.equal(fs.readdirSync(path.join(f.root,'intents')).length,0);
+});
+test('a deduplicated create with no PUT URL must resolve the journaled available object',async t=>{
+ for(const matching of [true,false]){
+  const f=fixture(t,async(url,init)=>{
+   const endpoint=String(url).split('/').pop(),body=typeof init?.body==='string'?JSON.parse(init.body):{};
+   if(endpoint==='list')return Response.json({items:body.parent_file_id==='root'?[{file_id:'folder',name:'test',type:'folder'}]:[]});
+   if(endpoint==='create')return Response.json({file_id:'file',upload_id:'upload',rapid_upload:true});
+   if(endpoint==='get')return Response.json({drive_id:'test',parent_file_id:'folder',type:'file',name:'receipt',file_id:'file',size:3,
+    status:'available',content_hash:matching?'a9993e364706816aba3e25717850c26c9cd0d89d':'wrong',content_hash_name:'sha1'});
+   throw Error('unexpected '+endpoint);
+  });
+  const file=path.join(f.root,'source');fs.writeFileSync(file,'abc');
+  const put=f.reader.putImmutable(file,'/test/receipt',true);
+  if(matching){await put;assert.equal(f.reader.fileId('/test/receipt'),'file');}
+  else await assert.rejects(put,/resume_identity/);
+ }
+});
+
+test('one complete chunk prefix listing per owner, fresh leaf checks and no cached ambiguous prefix',async t=>{
+ let prefixes=0,leaves=0;
+ const folder=(name:string,id:string)=>({name,file_id:id,type:'folder'});
+ const f=fixture(t,(async (url,init)=>{
+   assert.ok(String(url).endsWith('/list'));
+   const {parent_file_id:parent,marker}=JSON.parse(String(init!.body));
+   if(parent==='root')return Response.json({items:[folder('test','base')]});
+   if(parent==='base')return Response.json({items:[folder('owner1','1'),folder('owner2','2')]});
+   if(parent==='1'||parent==='2')return Response.json({items:[folder('chunks',parent+'-chunks')]});
+   if(parent.endsWith('-chunks')){
+     prefixes++;
+     return marker?Response.json({items:[folder('bb',parent+'-bb'),folder('cc','duplicate')]})
+      :Response.json({items:[folder('aa',parent+'-aa'),folder('cc','conflict')],next_marker:'2'});
+   }
+   leaves++;
+   return Response.json({items:[{name:'object',file_id:parent+'-file',type:'file',status:'available',size:3}]});
+ }) as typeof fetch);
+ const source=path.join(f.root,'file');fs.writeFileSync(source,'abc');
+ for (const owner of [1,2]){
+   for(const shard of ['aa','bb','aa']){
+     const dest='/test/owner'+owner+'/chunks/'+shard+'/object';
+     await f.reader.putImmutable(source,dest);
+     assert.equal(f.reader.fileId(dest),owner+'-chunks-'+shard+'-file');
+   }
+ }
+ assert.equal(prefixes,4);assert.equal(leaves,6);
+ await assert.rejects(f.reader.putImmutable(source,'/test/owner1/chunks/cc/object'),/ambiguous/);
+ assert.equal(prefixes,6);assert.equal(leaves,6);
+});
+test('a transient background lookup retries once with pacing, uncertain create is not replayed',async t=>{
+ let reads=0,writes=0;
+ const f=fixture(t,(async (url,init)=>{
+   if(String(url).endsWith('/getDownloadUrl')){
+     if(++reads===1 || reads>2)throw new TypeError('offline');
+     return Response.json({url:'https://test.aliyuncs.com/object',size:12});
+   }
+   if(String(url).endsWith('/list')){
+     const root=JSON.parse(String(init!.body)).parent_file_id==='root';
+     return Response.json({items:root?[{name:'test',file_id:'base',type:'folder'}]:[]});
+   }
+   writes++;throw new TypeError('lost receipt');
+ }) as typeof fetch);
+ await f.reader.assertPresent('/test/file',12,'known');
+ assert.equal(reads,2);assert.deepEqual(f.waits,[1000]);
+ await assert.rejects(f.reader.assertPresent('/test/file',12,'other'),/storage_cloud_api_network/);
+ assert.equal(reads,4);
+ const source=path.join(f.root,'source');fs.writeFileSync(source,'data');
+ await assert.rejects(f.reader.putImmutable(source,'/test/new',true),/storage_cloud_api_network/);
+ assert.equal(writes,1);assert.equal(fs.existsSync(source),true);
+});
+
+test('committed generated names use atomic refuse without listing history and resume by checked ID',async t=>{
+ const sha1='a9993e364706816aba3e25717850c26c9cd0d89d';
+ const history='catalog-20261218T055514139Z';
+ const paths=['recovery/'+history+'.json.gz.age','recovery/'+history+'-receipt.json',
+   'owner/chunks/aa/'+'a'.repeat(64)+'-'+'e'.repeat(64)+'.gz.age'];
+ for(const relative of paths){
+  let calls=0,leaves=0,created=0,gets=0,uploads=0;
+  const names=relative.split('/'),name=names.pop()!,parent=names.at(-1)!;
+  const f=fixture(t,async(url,init)=>{
+   calls++;
+   const endpoint=String(url).split('/').pop(),body=typeof init?.body==='string'?JSON.parse(init.body):{};
+   if(endpoint==='list'){
+    if(body.parent_file_id===parent){leaves++;throw Error('history scanned');}
+    const child=body.parent_file_id==='root'?'test':names[names.indexOf(body.parent_file_id)+1];
+    return Response.json({items:[{file_id:child,name:child,type:'folder'}]});
+   }
+   if(endpoint==='create'){
+    created++;assert.equal(body.check_name_mode,'refuse');assert.equal(body.parent_file_id,parent);assert.equal(body.name,name);
+    return Response.json({file_id:'file',upload_id:'upload',part_info_list:[{part_number:1,upload_url:'https://test.aliyuncs.com/upload'}]});
+   }
+   if(endpoint==='upload'){for await(const _ of init!.body as unknown as AsyncIterable<Buffer>){/* consume */}uploads++;return new Response('');}
+   if(endpoint==='complete')throw Error('lost completion receipt');
+   if(endpoint==='get'){
+    gets++;return Response.json({drive_id:'test',parent_file_id:parent,name,file_id:'file',type:'file',size:3,status:'available',content_hash_name:'sha1',content_hash:sha1});
+   }
+   throw Error('unexpected '+endpoint);
+  });
+  const local=path.join(f.root,'source'),remote='/test/'+relative;
+  fs.writeFileSync(local,'abc');
+  await assert.rejects(f.reader.putImmutable(local,remote,true),/storage_cloud_api_network/);
+  assert.equal(f.reader.fileId(remote),undefined);
+  await f.reader.putImmutable(local,remote,true);
+  await f.reader.assertPresent(remote,3,'file');
+  assert.equal(calls,names.length+5);
+  assert.deepEqual([leaves,created,uploads,gets],[0,1,1,1]);assert.ok(f.waits.every(ms=>ms>=1000));
+  assert.equal(fs.readdirSync(path.join(f.root,'intents')).length,0);
+ }
+});
+
+test('an uncertain generated create reconciles all pages, never deletes or takes an unverified object',async t=>{
+ const name='catalog-20261218T055514139Z-receipt.json',remote='/test/recovery/'+name;
+ for(const which of ['ambiguous','hash','partial','moved','existing','available']){
+  let creates=0,pages=0,unexpected=0;
+  const f=fixture(t,async(url,init)=>{
+   const endpoint=String(url).split('/').pop(),body=typeof init?.body==='string'?JSON.parse(init.body):{};
+   if(endpoint==='list'){
+    if(body.parent_file_id!=='recovery'){
+     const dir=body.parent_file_id==='root'?'test':'recovery';
+     return Response.json({items:[{file_id:dir,type:'folder',name:dir}]});
+    }
+    pages++;
+    const found={file_id:'same',name,type:'file',size:3,status:which==='partial'?'uploading':'available',
+      content_hash_name:'sha1',content_hash:which==='hash'?'wrong':'a9993e364706816aba3e25717850c26c9cd0d89d'};
+    if(!body.marker)return Response.json({items:which==='ambiguous'?[{...found,file_id:'other'}]:[],next_marker:'last'});
+    return Response.json({items:[found]});
+   }
+   if(endpoint==='create'){
+    creates++;
+    if(which==='existing'||which==='moved')return Response.json({file_id:'wrong',upload_id:'wrong',
+     exist:which==='existing',parent_file_id:which==='moved'?'other':'recovery'});
+    return new Response('',{status:409});
+   }
+   unexpected++;throw Error('unwanted mutation');
+  });
+  const file=path.join(f.root,'source');fs.writeFileSync(file,'abc');
+  const put=()=>f.reader.putImmutable(file,remote,true);
+  await assert.rejects(put(),/http_409|create_identity/);
+  assert.equal(f.reader.fileId(remote),undefined);
+  if(which==='moved'||which==='existing'){assert.equal(unexpected,0);continue;}
+  if(which==='available'){await put();assert.equal(f.reader.fileId(remote),'same');}
+  else {
+   await assert.rejects(put(),/ambiguous|existing_mismatch|requires_reconciliation/);
+   assert.equal(f.reader.fileId(remote),undefined);
+   assert.equal(fs.readdirSync(path.join(f.root,'intents')).length,1);
+  }
+  assert.deepEqual([creates,pages,unexpected],[1,2,0]);
+ }
+});

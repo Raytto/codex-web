@@ -95,7 +95,7 @@ test("first queued Gemini and Codex requests use the same Codex title engine", a
   assert.equal(instance.db.getJob(gemini.body.job.id)?.agent_model, model);
   const geminiAudit = instance.db.listConversationTitleAudits(geminiId);
   assert.equal(geminiAudit.length, 1);
-  assert.equal(geminiAudit[0].model, "gpt-5.6-luna");
+  assert.equal(geminiAudit[0].model, "");
   assert.equal(geminiAudit[0].reasoning_effort, "low");
   assert.equal(instance.db.getConversation(geminiId)?.title_source, "ai");
   assert.equal(titleCalls.mock.callCount(), 1);
@@ -128,7 +128,13 @@ test("first queued Gemini and Codex requests use the same Codex title engine", a
     assert.equal(fs.existsSync(attachment), true);
     await owner.post(`/api/conversations/${codexId}/pending-prompts/${pendingId}/steer`).set("X-CSRF-Token", csrf).expect(409);
     assert.equal(steerCalls.mock.callCount(), 0);
-    assert.deepEqual(instance.db.getPendingPrompt(pendingId), saved);
+    const held = instance.db.getPendingPrompt(pendingId)!;
+    assert.equal(held.steer_expired, 1);
+    assert.equal(held.steer_state, "failed");
+    assert.equal(held.content, saved.content);
+    assert.equal(held.agent_model, saved.agent_model);
+    assert.deepEqual(held.files, saved.files);
+    assert.equal(instance.db.materializePendingPrompt(held.id,crypto.randomUUID(),crypto.randomUUID()), undefined);
     assert.equal(fs.readFileSync(attachment, "utf8"), "region,total\nA,10");
     assert.deepEqual(instance.db.listMessages(codexId).map(message => message.content), ["整理季度销售记录"]);
 
@@ -140,7 +146,7 @@ test("first queued Gemini and Codex requests use the same Codex title engine", a
     assert.equal(steerCalls.mock.callCount(), 1);
     assert.equal(instance.db.getPendingPrompt(sameModelId), undefined);
     assert.deepEqual(instance.db.listMessages(codexId).map(message => message.content), ["整理季度销售记录", "继续整理销售记录"]);
-    assert.deepEqual(instance.db.getPendingPrompt(pendingId), saved, "steering Codex leaves the Gemini request queued");
+    assert.deepEqual(instance.db.getPendingPrompt(pendingId), held, "steering Codex leaves the Gemini request held for review");
   });
   await t.test("AGY steering preserves attachment ownership, records same Job and retries idempotently", async () => {
     instance.db.updateJob(gemini.body.job.id, "running");
@@ -158,17 +164,29 @@ test("first queued Gemini and Codex requests use the same Codex title engine", a
     assert.equal(instance.db.getFile(saved.files[0]!.id)?.message_id, response.body.message.id);
     assert.equal(instance.db.sqlite.prepare('SELECT job_id FROM remote_steered_inputs WHERE message_id=?').get(response.body.message.id)!.job_id, gemini.body.job.id);
   });
-  await t.test("a changed effort remains queued instead of being silently ignored by live steering", async () => {
+  await t.test("different effort stays on the queued item until explicit guidance inherits the running Codex turn", async () => {
     const effort = available.body.models.find((entry: { id: string }) => entry.id === codexModel).reasoningEfforts.find((entry: string) => entry !== codexEffort);
     assert.ok(effort);
-    const steerCalls = t.mock.method(instance.runner, "steer", async () => "must-not-dispatch");
+    const target = codex.body.job.id;
+    const steerCalls = t.mock.method(instance.runner, "steer", async (jobId: string, content: string) => {
+      assert.equal(jobId, target);
+      assert.equal(content, "用不同深度继续");
+      return "codex-inherited-effort";
+    });
     const pending = await owner.post(`/api/conversations/${codexId}/messages`).set("X-CSRF-Token", csrf)
       .send({ message: "用不同深度继续", model: codexModel, reasoningEffort: effort }).expect(202);
     const saved = instance.db.getPendingPrompt(pending.body.pendingPrompt.id)!;
-    const response = await owner.post(`/api/conversations/${codexId}/pending-prompts/${saved.id}/steer`).set("X-CSRF-Token", csrf).expect(409);
-    assert.match(response.body.error, /思考深度/);
+    assert.equal(saved.reasoning_effort, effort);
     assert.equal(steerCalls.mock.callCount(), 0);
-    assert.deepEqual(instance.db.getPendingPrompt(saved.id), saved);
+    const response = await owner.post(`/api/conversations/${codexId}/pending-prompts/${saved.id}/steer`).set("X-CSRF-Token", csrf).expect(200);
+    assert.equal(response.body.mode, "steer");
+    assert.equal(steerCalls.mock.callCount(), 1);
+    assert.equal(instance.db.getPendingPrompt(saved.id), undefined);
+    assert.equal(instance.db.getJob(target)?.reasoning_effort, codexEffort);
+    assert.equal(instance.db.getMessage(response.body.message.id)?.content, saved.content);
+    const receipts = instance.db.sqlite.prepare("SELECT job_id FROM remote_steered_inputs WHERE message_id=?").all(response.body.message.id);
+    assert.deepEqual(receipts.map(row => row.job_id), [target]);
+    assert.deepEqual(instance.db.listActiveJobsForConversation(codexId).map(job => job.id), [target]);
   });
 
 });

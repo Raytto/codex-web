@@ -14,7 +14,9 @@ Job-scoped MCP credentials are passed in process environment, never written into
 
 ## Naming and limitations
 
-Gemini automatic naming is disabled until `CWW_ANTIGRAVITY_TITLE_MODEL` and `CWW_ANTIGRAVITY_TITLE_EFFORT` are explicitly configured to values in that node's authenticated catalog. Configure the same settings in the server/optional bridge and each relevant Worker process. The naming agent uses a temporary empty workspace with no tools or project skills; manual titles win. No production model choices are shipped.
+Automatic conversation naming uses a separate Codex request even when the conversation runs on Gemini or another engine. Set `CWW_CONVERSATION_TITLE_MODEL` to a model available to the executor on the server and each relevant Worker. Changing the conversation model does not change that setting. The older Antigravity title options do not select the default naming path. Manual titles take precedence. If naming fails, check the executor’s access. The retry API is restricted to a host operator and an eligible failed remote title audit. It never reruns the main task.
+
+会话命名独立使用 Codex。请在服务器及相关执行节点配置可用的 `CWW_CONVERSATION_TITLE_MODEL`。切换正文模型不影响命名。手工标题优先。只有宿主操作员可通过接口对符合条件的远端失败记录单独重试命名。
 
 Gemini messages sent during execution queue for the next request. Images are supplied as file paths; this does not claim preloaded visual input. Successful completion requires both a formal result and successful process exit. Started requests are not automatically replayed after uncertain failure. Platform deletion removes local managed records and owned Codex segments; vendor Gemini history requires the official client. Deleting a node-local Gemini account removes that account's local configuration.
 

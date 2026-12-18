@@ -2,13 +2,13 @@ import { BASE_PATH } from "./api";
 import {createContext,useContext,useEffect,useRef,useState,type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
 import {Phone,PhoneOff,Mic,MicOff,Pause,Play,VolumeX,MessageSquare,ArrowUpRight} from 'lucide-react';
-import {request} from './api';
+import {ApiError,request} from './api';
 import {VoiceCaptureHealth,useCallAudioSession} from './voice-media-lifecycle';
 import {VoiceRecovery} from './voice-recovery';
 import {VOICE_PROTOCOL_VERSION, VOICE_REFRESH_MESSAGE, verifyVoiceWorklet, isPhysicalRecoveryReason} from './voice-protocol';
 import {startCallRingback} from './call-ringback';
 import './conversation-voice.css';
-const post=<T,>(url:string,body:unknown={})=>request<T>(url,{method:'POST',body:JSON.stringify(body)});
+const post=<T,>(url:string,body:unknown={})=>request<T>(url,{method:'POST',body:JSON.stringify(body)},{timeoutMs:15000});
 type Availability={available:boolean;reason?:string;conversationId?:string;title?:string;activeConversationId?:string|null};
 type Owner={id:string;title:string};
 type Controls={selectedId:string|null;owner:Owner|null;available:boolean;connected:boolean;state:string;body:boolean;status:string;error:string;busy:boolean;muted:boolean;inputLevel:number;outputLevel:number;execution:string;mediaIssue:boolean;notice:string;restore:()=>void;preview:(open:boolean)=>void;start:()=>void;takeover:()=>void;resume:()=>void;pause:()=>void;end:()=>void;mute:()=>void;stop:()=>void;chat:()=>void;show:()=>void};
@@ -29,6 +29,14 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
   const [holdingFloor,setHoldingFloor]=useState(false);
     const generation = useRef(0);
     const dialogueId = useRef(crypto.randomUUID());
+    const retryOnline = useRef<(()=>void)|null>(null);
+    const lastRemote = useRef(0);
+    useEffect(()=>{
+        const wake=()=>{if(navigator.onLine && !document.hidden)retryOnline.current?.();};
+        window.addEventListener('online',wake);
+        document.addEventListener('visibilitychange',wake);
+        return ()=>{window.removeEventListener('online',wake);document.removeEventListener('visibilitychange',wake);};
+    },[]);
     const socket = useRef<WebSocket | null>(null), ctx = useRef<AudioContext | null>(null), stream = useRef<MediaStream | null>(null), capture = useRef<AudioWorkletNode | null>(null), playback = useRef<AudioWorkletNode | null>(null), intentional = useRef(false), retry = useRef(0), reconnect = useRef<ReturnType<typeof setTimeout> | null>(null), alive = useRef(true), activeCall = useRef(false), currentMuted = useRef(false), ready = useRef(false);
     const recoveryState=useRef<VoiceRecovery|null>(null),transportTimer=useRef<ReturnType<typeof setInterval>|null>(null),pendingPing=useRef(0);
 
@@ -43,7 +51,7 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
         captureGap.current??=since;setMediaIssue(true);setInputLevel(0);
         setNotice(`从 ${new Date(captureGap.current).toLocaleTimeString()} 起音频采集中断；这段话可能未采集，请恢复后重复。`);
     }
-    function cleanupAudio() {mediaCleanup.current?.();mediaCleanup.current=null;mediaResume.current=null;setMediaIssue(false);if(transportTimer.current)clearInterval(transportTimer.current);transportTimer.current=null;recoveryState.current?.disconnected();recoveryState.current=null;stopRingback();setInputLevel(0);setOutputLevel(0);setBuffering(false);setHoldingFloor(false);ready.current = false; activeCall.current = false; clearAudio(); playback.current?.disconnect(); playback.current=null; capture.current?.disconnect(); capture.current = null; stream.current?.getTracks().forEach(t => t.stop()); stream.current = null; void ctx.current?.close(); ctx.current = null; }
+    function cleanupAudio() {pendingPing.current=0;mediaCleanup.current?.();mediaCleanup.current=null;mediaResume.current=null;setMediaIssue(false);if(transportTimer.current)clearInterval(transportTimer.current);transportTimer.current=null;recoveryState.current?.disconnected();recoveryState.current=null;stopRingback();setInputLevel(0);setOutputLevel(0);setBuffering(false);setHoldingFloor(false);ready.current = false; activeCall.current = false; clearAudio(); playback.current?.disconnect(); playback.current=null; capture.current?.disconnect(); capture.current = null; stream.current?.getTracks().forEach(t => t.stop()); stream.current = null; void ctx.current?.close(); ctx.current = null; }
     function send(v: unknown) { if (socket.current?.readyState === WebSocket.OPEN)
         socket.current.send(JSON.stringify(v)); }
     function play(delta: string, seq: number, callId:string, recoveryId:number) {
@@ -65,8 +73,10 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
         if(ticket.protocolVersion!==VOICE_PROTOCOL_VERSION)throw new Error(VOICE_REFRESH_MESSAGE);
         const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}${ticket.path}`, ['pp-dot', ticket.ticket]);
         socket.current = ws;
+        lastRemote.current=performance.now();
         ws.onmessage = e => {
             if(epoch!==generation.current||socket.current!==ws)return;
+            lastRemote.current=performance.now();
             const event = JSON.parse(e.data);
             if (event.type === 'status') {
                 if(event.recoveryId!==undefined&&event.recoveryId!==recoveryState.current?.recoveryId)return;
@@ -89,7 +99,7 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
                 if (event.state === 'ended') {
                     stopRingback();
                     ready.current = false;
-                    if (!['upstream_disconnected', 'transport_error', 'server_shutdown'].includes(event.reason)) {
+                    if (!['upstream_disconnected', 'transport_error', 'server_shutdown','startup_timeout','connection_failed','slow_client'].includes(event.reason)) {
                         intentional.current = true;
                         cleanupAudio();
                     }
@@ -128,15 +138,32 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
             stopRingback();setError('通话连接中断，正在核对恢复。'); } };
     }
     function recover() {
+        if(intentional.current || !alive.current)return;
+        const lost=socket.current;
+        socket.current=null;
+        lost?.close();
         reportCaptureGap(Date.now());
         cleanupAudio();
-        if(!intentional.current&&alive.current&&retry.current<3){
-            const attempt=retry.current++,epoch=generation.current;setState('reconnecting');
-            setError('连接中断，旧播报已停止。正在恢复；若刚才的话未被识别，请重复。');
-            reconnect.current=setTimeout(()=>{if(epoch===generation.current&&!intentional.current)void start(false,true,true);},1500*2**attempt);
-        }else if(alive.current){setState(intentional.current?'ended':'failed');setError('通话连接未能恢复。请重试连接；后台任务保持原状态。');}
+        if(reconnect.current)clearTimeout(reconnect.current);
+        retryOnline.current=null;
+        if(retry.current>=7){
+            setState('failed');setError('通话连接未能恢复。请重试连接，后台任务保持原状态。');
+            return;
+        }
+        const attempt=retry.current++,epoch=generation.current;
+        setState('reconnecting');
+        setError(navigator.onLine?'连接中断，正在恢复。请核对最后一句，未识别的内容需要重说。':'网络已断开，联网后将尝试接续通话。');
+        const resume=()=>{
+            if(epoch!==generation.current||intentional.current||!alive.current||retryOnline.current!==resume)return;
+            if(reconnect.current)clearTimeout(reconnect.current);
+            reconnect.current=null;retryOnline.current=null;
+            if(!navigator.onLine){recover();return;}
+            void start(false,true,true);
+        };
+        retryOnline.current=resume;
+        reconnect.current=setTimeout(resume,Math.min(15000,1500*2**attempt));
     }
-    async function start(takeover = false, resume=false, automatic=false) { if (busyRef.current)return;if(recordingBusy){setError('请先结束录音输入，再继续实时通话。');return;} if(!resume&&!takeover){if(!availability?.available||!conversationId)return;captureGap.current=null;setNotice('');dialogueId.current=crypto.randomUUID();currentMuted.current=false;setMuted(false);setExecution('');callConversation.current={id:conversationId,title:availability.title??'当前会话'};setCallOwner(callConversation.current);}if(!callConversation.current)return;onActivityChange(true);busyRef.current=true;generation.current++;const epoch=generation.current;setBusy(true);setCallControls(true); setError(''); intentional.current = false; if(!automatic)retry.current = 0; setState('connecting'); setWaiting(false); try {
+    async function start(takeover = false, resume=false, automatic=false) { if (busyRef.current)return;if(recordingBusy){setError('请先结束录音输入，再继续实时通话。');return;} if(!resume&&!takeover){if(!availability?.available||!conversationId)return;captureGap.current=null;setNotice('');dialogueId.current=crypto.randomUUID();currentMuted.current=false;setMuted(false);setExecution('');callConversation.current={id:conversationId,title:availability.title??'当前会话'};setCallOwner(callConversation.current);}if(!callConversation.current)return;retryOnline.current=null;if(reconnect.current)clearTimeout(reconnect.current);onActivityChange(true);busyRef.current=true;generation.current++;const epoch=generation.current;setBusy(true);setCallControls(true); setError(''); intentional.current = false; if(!automatic)retry.current = 0; setState('connecting'); setWaiting(false); try {
         cleanupAudio();
         let captureHealth:VoiceCaptureHealth|null=null;
         const audio = new AudioContext();
@@ -256,13 +283,26 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
             health.check(Date.now());
             if(socket.current?.readyState!==WebSocket.OPEN)return;
             const now=performance.now();
-            if(pendingPing.current&&now-pendingPing.current>15000){transport.freeze();output.port.postMessage({type:'invalidate',reason:'upstream_unresponsive'});pendingPing.current=0;}
+            if(pendingPing.current&&now-pendingPing.current>15000){
+                pendingPing.current=0;
+                if(now-lastRemote.current>15000){
+                    // No gateway pongs or media. An upstream resync sent over
+                    // this dead browser socket could never receive its ack.
+                    transport.freeze();recover();return;
+                }
+            }
             if(!pendingPing.current){pendingPing.current=now;send({type:'ping',at:now});}
         },1000);
         await connect(takeover);
     }
     catch (e) {
         if(epoch!==generation.current)return;
+        if(automatic && !intentional.current && (e instanceof TypeError ||
+            (e instanceof ApiError && (e.status===0 || e.status===408 || e.status===429 || e.status>=500)) ||
+            (e instanceof Error && (e.name==='AbortError' || e.name==='TimeoutError' || /网络|连接超时|请求超时/.test(e.message))))){
+            recover();
+            return;
+        }
         intentional.current = true;
         cleanupAudio();
         setState('failed');
@@ -271,7 +311,7 @@ export function ConversationVoiceProvider({conversationId,enabled,recordingBusy,
     finally {
         if(epoch===generation.current){setBusy(false);busyRef.current=false;}
     } }
-    function hangup(paused=false) {generation.current++;busyRef.current=false;setBusy(false); intentional.current = true;if(reconnect.current)clearTimeout(reconnect.current);send({type:'diagnostic',reason:paused?'user_pause':'user_end'});send({type:'hangup'});socket.current?.close();socket.current=null;cleanupAudio();setState(paused?'paused':'ended');if(!paused){onActivityChange(false);setCallControls(false);setCallOwner(null);callConversation.current=null;}}
+    function hangup(paused=false) {retryOnline.current=null;generation.current++;busyRef.current=false;setBusy(false); intentional.current = true;if(reconnect.current)clearTimeout(reconnect.current);send({type:'diagnostic',reason:paused?'user_pause':'user_end'});send({type:'hangup'});socket.current?.close();socket.current=null;cleanupAudio();setState(paused?'paused':'ended');if(!paused){onActivityChange(false);setCallControls(false);setCallOwner(null);callConversation.current=null;}}
     function toggleMute(){const v=!currentMuted.current;currentMuted.current=v;setMuted(v);stream.current?.getAudioTracks().forEach(t=>t.enabled=!v);if(v)setInputLevel(0);playback.current?.port.postMessage({type:'mute',muted:v});send({type:'mute',muted:v});}
     const connected=['connecting','listening','muted','reconnecting','resynchronizing','output_stopped'].includes(state);
     const labels:Record<string,string>={connecting:'正在连接',reconnecting:'正在恢复连接',resynchronizing:inputLevel>0.01?'正在听你说 · 同步中':'正在同步最新发言',output_stopped:'播报已停止 · 可以继续说',listening:inputLevel>0.01?(outputLevel>0.006?'正在听与回应':'正在听你说'):outputLevel>0.006?'正在说话':holdingFloor?'正在倾听 · 等你说完':buffering?'正在准备回答':waiting?'正在思考':'正在倾听',muted:outputLevel>0.006?'正在说话 · 麦克风已静音':'麦克风已静音',paused:'通话已暂停',failed:'连接失败',ended:'通话已结束'};

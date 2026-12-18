@@ -19,3 +19,18 @@ test('media epoch proves audible output only after exact browser consumption, no
  p.played(1);assert.deepEqual([...p.heardEpochs],[2]);assert.deepEqual(p.ranges,[]);
  p.sent(2,Buffer.alloc(4800),3);p.played(2);assert.deepEqual([...p.heardEpochs],[2]);
 });
+
+test('delayed evidence joins ranges without duplicating repeated receipts',()=>{
+  const p=new VoicePlaybackEvidence();
+  const parts=Array.from({length:4},()=>crypto.randomBytes(4800));
+  parts.forEach((b,i)=>{p.sent(i,b,1);p.played(i);});
+  for(const i of [3,0,2,2,1]){
+    p.reflected(parts[i],i*100,i*100+100);
+    p.played(i);
+  }
+  assert.deepEqual(p.ranges,[[0,400]]);
+  assert.deepEqual([...p.heardEpochs],[1]);
+  p.reflected(Buffer.alloc(0),501,501.1);
+  p.sent(9,Buffer.alloc(959,91));p.played(9);
+  assert.deepEqual(p.ranges,[[0,400]]);
+});

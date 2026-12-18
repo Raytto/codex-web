@@ -13,6 +13,7 @@ export type StorageVersion = {
   source_fingerprint: string; manifest_json: string | null; manifest_sha256: string | null;
   state: 'local' | 'uploading' | 'verified' | 'isolating' | 'cold' | 'restoring' | 'error';
   created_at: number; verified_at: number | null; restored_at: number | null;
+  early_uploaded_at?: number | null; early_published_at?: number | null;
 };
 export type StorageChunk = {
   id: string; user_id: string; plaintext_sha256: string; plaintext_bytes: number;
@@ -39,13 +40,33 @@ export class StorageCatalog {
     const row=this.db.prepare("SELECT value_json FROM storage_scan_state WHERE name='local-protection-policy'").get();
     return Boolean(row && JSON.parse(String(row.value_json)).version==='cloud-readback-24h-v1');
   }
+  // The original opt-in remains as a safe fallback for older host releases.
+  get immediate(): boolean {
+    const row=this.db.prepare("SELECT value_json FROM storage_scan_state WHERE name='local-protection-policy'").get();
+    if(!row)return false;
+    const policy=JSON.parse(String(row.value_json));
+    return policy.version==='cloud-readback-24h-v1' && policy.release==='committed-v1';
+  }
+  get localHoldMs(): number {return this.immediate?0:STORAGE_DAY;}
   /** First cold classification is unchanged. A real restore has its own window. */
   usageDeadline(item: StorageItem): number {
     const restored=this.local24h && item.current_version?this.version(item.user_id,item.current_version).restored_at:null;
+    if(this.immediate && item.current_version){
+      const version=this.version(item.user_id,item.current_version);
+      // Imported versions were already cold. Never apply this exception to
+      // unverified sources or a newly enrolled, unrelated local file.
+      if(version.verified_at && (restored || this.db.prepare('SELECT 1 FROM storage_legacy_members WHERE user_id=? AND item_id=? AND version_id=?').get(item.user_id,item.id,version.id)))
+        return Math.max(item.last_used_at,restored??0,item.usage_not_before);
+    }
     return Math.max(item.last_used_at+(restored?STORAGE_DAY:item.retention_days*STORAGE_DAY),restored?restored+STORAGE_DAY:0,item.usage_not_before);
   }
   finalDeadline(item: StorageItem, version: StorageVersion): number {
     if(!version.verified_at)throw new Error('storage_final_version_unverified');
+    // Early upload is not evidence of prior cold storage. Its first release
+    // keeps the complete inactivity interval, even after a crash at rename.
+    if(this.immediate && version.early_uploaded_at && !version.restored_at)
+      return Math.max(version.verified_at,item.last_used_at+item.retention_days*STORAGE_DAY,item.usage_not_before);
+    if(this.immediate)return Math.max(version.verified_at,item.last_used_at,version.restored_at??0,item.usage_not_before);
     return Math.max(version.verified_at+STORAGE_DAY,item.last_used_at+STORAGE_DAY,version.restored_at?version.restored_at+STORAGE_DAY:0,item.usage_not_before);
   }
   transaction<T>(fn: () => T, operation = "storage_metadata"): T {
@@ -129,6 +150,7 @@ export class StorageCatalog {
       .run(scope,key,userId,reason,this.now(),this.now());
   }
   resolveIssue(scope:string,key:string):void {
+    if(!this.db.prepare('SELECT 1 FROM storage_issues WHERE scope=? AND source_key=? AND resolved_at IS NULL').get(scope,key))return;
     this.db.prepare('UPDATE storage_issues SET resolved_at=? WHERE scope=? AND source_key=? AND resolved_at IS NULL').run(this.now(),scope,key);
   }
   registerVersion(userId: string, itemId: string, input: { sha256: string; bytes: number; fingerprint: string },makeCurrent=true): StorageVersion {
@@ -180,6 +202,9 @@ export class StorageCatalog {
   }
   reference(userId: string, versionId: string, kind: string, refId: string, expiresAt: number | null = null): void {
     this.version(userId,versionId);
+    if(this.db.prepare(`SELECT 1 FROM storage_references WHERE user_id=? AND version_id=? AND kind=? AND ref_id=?
+      AND expires_at IS ? AND NOT EXISTS(SELECT 1 FROM storage_gc_versions WHERE version_id=?)`)
+      .get(userId,versionId,kind,refId,expiresAt,versionId))return;
     this.db.prepare(`INSERT INTO storage_references(user_id,version_id,kind,ref_id,expires_at) VALUES(?,?,?,?,?)
       ON CONFLICT(user_id,version_id,kind,ref_id) DO UPDATE SET expires_at=excluded.expires_at`).run(userId,versionId,kind,refId,expiresAt);
     this.db.prepare('DELETE FROM storage_gc_versions WHERE version_id=?').run(versionId);

@@ -12,7 +12,7 @@ export { extractTitleRequestText } from "./title-request.js";
 import type { AgentEngineId } from "./agent-engine.js";
 export { ANTIGRAVITY_TITLE_MODEL, ANTIGRAVITY_TITLE_EFFORT } from "../remote-worker/src/antigravity-title.js";
 
-export const CONVERSATION_TITLE_CODEX_MODEL = "gpt-5.6-luna";
+export const CONVERSATION_TITLE_CODEX_MODEL = process.env.CWW_CONVERSATION_TITLE_MODEL?.trim() || "";
 export const CONVERSATION_TITLE_REASONING_EFFORT = "low";
 export const CONVERSATION_TITLE_PROMPT_VERSION = "codex-title-v1";
 export const CONVERSATION_TITLE_TIMEOUT_MS = 60_000;
@@ -94,8 +94,9 @@ export function parseConversationTitleOutput(output: string): string | null {
   }
 }
 
-export function codexConversationTitleArguments(schemaPath: string, outputPath: string): string[] {
-  return constrainedCodexArguments(CONVERSATION_TITLE_CODEX_MODEL, CONVERSATION_TITLE_REASONING_EFFORT, schemaPath, outputPath);
+export function codexConversationTitleArguments(schemaPath: string, outputPath: string, model = CONVERSATION_TITLE_CODEX_MODEL): string[] {
+  if (!model) throw new Error("CWW_CONVERSATION_TITLE_MODEL is not configured");
+  return constrainedCodexArguments(model, CONVERSATION_TITLE_REASONING_EFFORT, schemaPath, outputPath);
 }
 
 export function validateConversationTitleRequest(request: ConversationTitleAgentRequest, expectedUserId?: string): void {

@@ -2,12 +2,11 @@ import { DOT_ROUTING_INSTRUCTIONS, VIDEO_EVIDENCE_INSTRUCTIONS, type DotTaskInte
 import { projectDot } from "./dot-projection.js";
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { getEncoding } from 'js-tiktoken';
+import { contextTokens as encoding } from './context-tokens.js';
 import type { AppDatabase, StoredAgentSelection } from './db.js';
 import { isHostRootUser } from './host-root-user.js';
 const stamp = () => new Date().toISOString(), uuid = () => crypto.randomUUID();
 const nonempty = (max = 12000) => z.string().trim().min(1).max(max);
-const encoding = getEncoding('o200k_base');
 export class DotError extends Error {
     constructor(readonly status: number, message: string) { super(message); }
 }

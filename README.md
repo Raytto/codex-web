@@ -10,9 +10,13 @@
 
 [快速开始](#快速开始) · [可选能力](#可选能力) · [文档导航](#文档导航) · [云服务器部署手册](AI_CLOUD_DEPLOYMENT_RUNBOOK.md)
 
-[从零配置到完整功能](docs/SETUP_GUIDE.zh-CN.md) · [本轮升级检查](docs/UPGRADE_20261208.md)
+[从零配置到完整功能](docs/SETUP_GUIDE.zh-CN.md) · [本轮升级检查](docs/UPGRADE_20261218.md)
 
-本次更新：会话底部回复选项、语音转录原位更新、有序引导、草稿图片预览与存储争用恢复。升级前保留本实例数据与配置，升级后刷新网页。
+同一会话的追问、待发消息和语音引导归入同一个任务。想独立排队请新建会话。回复可显示实际使用的模型与推理深度。排队内容可追加多段录音，临时转写错误最多自动重试五次。若界面提供单条切换，可只为这段录音改用另一服务。
+
+本次更新支持连续改选模型与思考深度、20 分钟语音输入、草稿冲突恢复、远端结果断线补传和标题重试。
+
+**文件放在哪里？** 默认全部留在本机，无需配置云盘，读取不依赖外网，日常维护简单。磁盘紧张或历史附件很多时，可以[选择加密冷存储](docs/STORAGE_LIFECYCLE.md#destination)，自己指定阿里云盘和专用目录。符合条件的旧文件可在核验后释放本地空间，重新打开时需要网络和解密密钥，恢复有延迟，云容量和流量可能收费。两种方案都要单独备份。
 
 ## 主要能力
 
@@ -197,7 +201,7 @@ npm run dev
 | 项目与个人辅助功能 | [项目看板](docs/features/PERSONAL_KANBAN.md) · [机会卡片](docs/OPPORTUNITY_CARDS.md) · [判断簿](docs/JUDGMENT_BOOK.md) |
 | 文档阅读与分享 | [阅读器](docs/READER_PROGRESSIVE_LOADING.md) · [公开分享](docs/PUBLIC_FILE_SHARING.md) · [交互 HTML](docs/WEB_PRESENTATIONS.md) |
 | 其他执行器与模型 | [Remote Worker](remote-worker/README.md) · [Gemini / Antigravity](docs/MULTI_ENGINE.md) |
-| 最近一轮公开功能升级 | [本轮完整升级说明](docs/UPGRADE_20261208.md) |
+| 最近一轮公开功能升级 | [本轮完整升级说明](docs/UPGRADE_20261218.md) |
 
 本页按当前公开 `main` 的实现维护；历史更新和迁移细节放在专题文档中。
 

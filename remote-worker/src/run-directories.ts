@@ -18,7 +18,12 @@ export function createRunDirectories(stateRoot: string, jobId: string): RunDirec
     outputs: path.resolve(stateRoot, "outputs", jobId),
     runtime: path.join(runRoot, "runtime"),
   };
-  for (const directory of Object.values(directories)) fs.mkdirSync(directory, { recursive: true });
+  for (const directory of [path.dirname(directories.outputs), directories.outputs]) {
+    fs.mkdirSync(directory, { recursive: true });
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("受管成品目录不是普通文件夹");
+  }
+  for (const directory of [directories.uploads, directories.runtime]) fs.mkdirSync(directory, { recursive: true });
   return directories;
 }
 

@@ -12,7 +12,7 @@ import type { OpportunityTopic, OpportunityView, OpportunityLearning, Opportunit
 import { recurrenceLabel } from './recurring-labels';
 import { activateOpportunityUploads, queueOpportunityRecording } from './opportunity-voice-uploads';
 import { OpportunityUploadStatus } from './opportunity-upload-status';
-import { useVoiceInput } from './conversation/useVoiceInput';
+import { useVoiceInput, VOICE_INPUT_LIMIT_MS } from './conversation/useVoiceInput';
 import { ParaVoiceField, paraVoiceBusy } from './para-voice-field';
 import './opportunities.css';
 const stateLabel:Record<OpportunityState,string>={pending:'待评审',reserve:'备用候选',recommended:'待筛选',kept:'已保留',completed:'已完成',later:'暂放',dismissed:'已淘汰',internal_rejected:'未过初筛',expired:'已失效',project:'已转项目',duplicate:'已合并'};
@@ -139,7 +139,7 @@ function IdeaDetail({accountId,projects,id,onClose,onChanged,onConversation,onPr
  },[id,draftKey]);
  const load=()=>refresh(true);
  const voice=useVoiceInput({accountId,persistDraft:true,draftScope:`opportunity:${id}:feedback`,draftText:note,disabled:busy||!detail,
-  maxDurationMs:10*60*1000,fileNamePrefix:'opportunity-feedback',
+  maxDurationMs:VOICE_INPUT_LIMIT_MS,fileNamePrefix:'opportunity-feedback',
   onQueueRecording:draft=>queueOpportunityRecording(id,detail?.idea.content.title??'机会卡片',{...draft,opportunityBaseRevision:detail?.idea.revision}),
  });
  const savingBlocked=busy||paraVoiceBusy(voice)||note.length>6000;

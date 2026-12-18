@@ -54,13 +54,13 @@ try {
  await select('isolation B');assert.equal(await composer().getByText('A-file.txt',{exact:true}).count(),0);await composer().locator('input[type=file]').setInputFiles({name:'B-file.txt',mimeType:'text/plain',buffer:Buffer.from('B')});await composer().getByText('B-file.txt',{exact:true}).waitFor();
  await select('isolation A');await composer().getByText('A-file.txt',{exact:true}).waitFor();fa.gate.resolve();await page.waitForResponse(r=>r.url().endsWith('/'+a+'/draft/files'));await select('isolation B');assert.equal(await input().inputValue(),'new B draft');assert.equal(await composer().getByText('A-file.txt',{exact:true}).count(),0);report.checks.push('parallel_file_uploads_and_return_progress_isolated');
  // The proofreading route still runs in A while B can type and record.
- await select('isolation A');await input().fill('proof A');await composer().getByRole('button',{name:'录音输入',exact:true}).click();await composer().getByRole('button',{name:'停止录音并识别',exact:true}).click();await composer().getByText('正在识别语音…',{exact:true}).waitFor();
+ await select('isolation A');await input().fill('proof A');await composer().getByRole('button',{name:'录音输入',exact:true}).click();await composer().getByRole('button',{name:'停止录音并识别',exact:true}).click();await composer().getByText('正在转录…',{exact:true}).waitFor();
  await select('isolation B');assert.equal(await input().isEnabled(),true);await input().fill('B while A recognizes');proof.resolve('proofread result');await instance.waitForBackgroundTasks();await select('isolation A');await page.waitForFunction(()=>[...document.querySelectorAll('.composer textarea')].some(e=>e.getClientRects().length&&e.value.includes('proofread result')));await select('isolation B');assert.equal(await input().inputValue(),'B while A recognizes');report.checks.push('proofreading_background_result_isolated');
  // A failed upload remains retryable only in A, without locking B.
  await select('isolation A');let failOnce=true;
  await page.route('**/conversations/'+a+'/voice-messages',async route=>{if(failOnce){failOnce=false;await route.abort('failed');}else await route.continue();});
- await input().fill('retry A');await composer().getByRole('button',{name:'录音输入',exact:true}).click();await composer().getByRole('button',{name:'发送语音',exact:true}).click();await composer().getByText('语音未发送，音频已保留',{exact:true}).waitFor();
- await select('isolation B');assert.equal(await composer().getByText('语音未发送，音频已保留',{exact:true}).count(),0);assert.equal(await input().isEnabled(),true);await input().fill('B retained after A failure');
+ await input().fill('retry A');await composer().getByRole('button',{name:'录音输入',exact:true}).click();await composer().getByRole('button',{name:'发送语音',exact:true}).click();await composer().locator('.voice-recovery').filter({hasText:/语音未发送.*录音已保留/}).waitFor();
+ await select('isolation B');assert.equal(await composer().locator('.voice-recovery').filter({hasText:/语音未发送.*录音已保留/}).count(),0);assert.equal(await input().isEnabled(),true);await input().fill('B retained after A failure');
  await select('isolation A');const retryAck=page.waitForResponse(r=>r.url().endsWith('/'+a+'/voice-messages'));await composer().getByRole('button',{name:'重试识别语音',exact:true}).click();assert.equal((await retryAck).status(),202);await waitEmpty();await select('isolation B');assert.equal(await input().inputValue(),'B retained after A failure');await page.unroute('**/conversations/'+a+'/voice-messages');report.checks.push('failed_background_voice_retry_scoped_to_origin');
  // A transfer icon wins even if server status is running.
  await page.route('**/api/conversations**',async route=>{if(route.request().method()!=='GET')return route.continue();const r=await route.fetch();let data;try{data=await r.json();}catch{return route.fulfill({response:r});}for(const c of data.conversations??[])if(c.id===a)c.status='running';await route.fulfill({response:r,json:data});});
@@ -84,20 +84,20 @@ try {
    await cdp.send('Network.emulateNetworkConditions',{offline:false,latency:80,downloadThroughput:1024*1024,uploadThroughput:64*1024});
    const response=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith(mode==='proofread'?'/api/transcriptions':'/'+a+'/voice-messages'));
    await composer().getByRole('button',{name:mode==='proofread'?'停止录音并识别':'发送语音',exact:true}).click();
-   await page.waitForFunction(()=>window.voiceProgressLabels.some(s=>/正在上传语音 ([1-9]|[1-9][0-9])%/.test(s)));
+   await page.waitForFunction(()=>window.voiceProgressLabels.some(s=>/正在上传 ([1-9]|[1-9][0-9])%/.test(s)));
    assert.ok((await input().inputValue()).includes('progress'),'input stays intact during upload');
    await composer().locator('.voice-panel.transcribing').screenshot({path:base+'/'+mode+'-upload-progress.png'});
    if(mode==='proofread'){
-     await composer().getByText('正在识别语音…',{exact:true}).waitFor();
+     await composer().getByText('正在转录…',{exact:true}).waitFor();
      assert.equal(await input().inputValue(),'progress proof');progressProof.resolve('proofread progress result');
    }
    assert.equal((await response).status(),mode==='proofread'?200:202);
    await cdp.send('Network.emulateNetworkConditions',{offline:false,latency:0,downloadThroughput:-1,uploadThroughput:-1});
    if(mode==='proofread')await page.waitForFunction(()=>[...document.querySelectorAll('.composer textarea')].some(e=>e.getClientRects().length&&e.value.includes('proofread progress result')));else await waitEmpty();
    const labels=await page.evaluate(()=>window.voiceProgressLabels);
-   const numbers=labels.map(s=>/正在上传语音 (\d+)%/.exec(s)).filter(Boolean).map(m=>Number(m[1]));
+   const numbers=labels.map(s=>/正在上传 (\d+)%/.exec(s)).filter(Boolean).map(m=>Number(m[1]));
    assert.ok(numbers.length>=2);assert.ok(numbers.every((n,i)=>i===0||n>=numbers[i-1]));
-   if(mode==='send')assert.ok(labels.includes('语音已上传 100%，正在确认…'));
+   if(mode==='send')assert.ok(labels.includes('语音消息（已上传 100%，正在确认…）'));
    (report.uploadLabels??={})[mode]=labels;
    report.checks.push(mode+'_native_upload_percentage_and_completion');
  }

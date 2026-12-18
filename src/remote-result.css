@@ -1,0 +1,33 @@
+.remote-result {
+  display: grid;
+  gap: 5px;
+  margin: 4px 0 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+  background: color-mix(in srgb, #d29014 8%, transparent);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.remote-result-title, .remote-result-actions, .remote-result-actions button {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.remote-result-title { font-weight: 600; }
+.remote-result-actions button {
+  min-height: 38px;
+  padding: 6px 10px;
+  background: transparent;
+  border: 0;
+  border-radius: 9px;
+  color: inherit;
+  cursor: pointer;
+}
+.remote-result-actions .remote-result-retry {
+  background: color-mix(in srgb, #207857 16%, transparent);
+  font-weight: 600;
+}
+.remote-result-actions button:disabled { opacity: .6; cursor: wait; }

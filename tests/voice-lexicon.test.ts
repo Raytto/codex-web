@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadConfig } from "../server/config.js";
-import { AppDatabase, LEGACY_USER_ID } from "../server/db.js";
+import { AppDatabase, LEGACY_USER_ID, VOICE_REVIEW_MAX_ATTEMPTS } from "../server/db.js";
 import { canonicalVoiceTermKey, formatVoiceLexiconTerms, isSpecializedVoiceTerm, VoiceLexiconReviewer, VoiceLexiconService } from "../server/voice-lexicon.js";
 import { codexVoiceReviewArguments, VOICE_LEXICON_CODEX_MODEL, VOICE_LEXICON_REASONING_EFFORT, VOICE_LEXICON_OUTPUT_SCHEMA, validateCodexVoiceReviewRequest } from "../server/codex-voice-review.js";
 
@@ -116,11 +116,16 @@ test("reviewer accepts supported correction evidence and ignores generic words",
   assert.doesNotMatch(executedPrompt, /example-key-placeholder/);
 });
 
-test("Codex voice review is locked to Luna with a schema-constrained ephemeral request", () => {
-  assert.equal(VOICE_LEXICON_CODEX_MODEL, "gpt-5.6-luna");
-  assert.equal(VOICE_LEXICON_REASONING_EFFORT, "medium");
+test("Codex voice review uses an explicit model with a schema-constrained ephemeral request", () => {
+  assert.equal(VOICE_LEXICON_CODEX_MODEL, "");
+  assert.equal(VOICE_LEXICON_REASONING_EFFORT, "low");
   assert.deepEqual((VOICE_LEXICON_OUTPUT_SCHEMA as { required: string[] }).required, ["reviews"]);
-  const args = codexVoiceReviewArguments("schema.json", "output.json");
+  assert.throws(() => codexVoiceReviewArguments("schema.json", "output.json"), /not configured/);
+  const args = codexVoiceReviewArguments("schema.json", "output.json", "fixture-review");
+  assert.ok(args.includes("features.view_image=false"));
+  assert.ok(!args.includes("tools.view_image=false"));
+  assert.equal(args[args.indexOf("--model") + 1], "fixture-review");
+  assert.ok(args.includes('model_reasoning_effort="low"'));
   for (const required of ["--ephemeral", "--ignore-user-config", "--ignore-rules", "features.shell_tool=false", "tools.web_search=false", "history.persistence=\"none\""]) {
     assert.ok(args.includes(required), `missing isolated Codex argument: ${required}`);
   }
@@ -155,6 +160,29 @@ test("service waits below threshold and reviews immediately at threshold", async
   service.stop();
 });
 
+
+test("repeated review failures stop across restarts without replaying or deleting audio", async (t) => {
+  const { root, db, conversation } = fixture(t);
+  const messageId = crypto.randomUUID();
+  db.addMessage({ id: messageId, conversation_id: conversation.id, role: "user", content: "PPA", created_at: new Date().toISOString() });
+  const id = crypto.randomUUID();
+  db.createVoiceTranscription({ id, userId: LEGACY_USER_ID, conversationId: conversation.id, rawText: "PPA", model: "test", promptVersion: "test" });
+  db.attachVoiceTranscriptions({ ids: [id], userId: LEGACY_USER_ID, conversationId: conversation.id, messageId });
+  const config = loadConfig({ dataRoot: root, voiceLexiconDelayMs: 300_000 });
+  let calls = 0;
+  for (let i = 0; i < VOICE_REVIEW_MAX_ATTEMPTS + 2; i++) {
+    db.sqlite.prepare("UPDATE voice_transcriptions SET submitted_at=?, next_attempt_at=NULL WHERE id=?")
+      .run(new Date(Date.now() - 600_000).toISOString(), id);
+    const service = new VoiceLexiconService(config, db, async () => { calls++; throw new Error("simulated failure"); });
+    await service.pump();
+    service.stop();
+    assert.equal(db.voiceReviewQueueStats(LEGACY_USER_ID, new Date().toISOString()).pending, 0);
+  }
+  assert.equal(calls, VOICE_REVIEW_MAX_ATTEMPTS);
+  assert.equal(db.getVoiceLexiconManagementStats(LEGACY_USER_ID).suspended_reviews, 1);
+  assert.equal(db.listPendingVoiceReviews(LEGACY_USER_ID, new Date().toISOString(), null).length, 0);
+  assert.equal(db.getLatestVoiceLexiconRun(LEGACY_USER_ID)?.model, "");
+});
 
 test("manual suppression survives new review evidence and reopening, while restore respects eligibility", (t) => {
   const { root, db, project, conversation } = fixture(t);

@@ -11,6 +11,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { createPortal } from "react-dom";
+import { VoiceConfirmationNotice, useVoiceConfirmation } from "./conversation/useVoiceConfirmation";
 import { ParaVoiceField, paraVoiceBusy, useParaVoiceInput } from "./para-voice-field";
 import { ParaStageMenu, PARA_STAGES as STAGES } from "./para-stage-menu";
 import ReactMarkdown from "react-markdown";
@@ -1301,6 +1302,7 @@ export function ParaWorkspace({
       </Dialog>}
       {modal === "idea" && (
         <IdeaForm
+          key={`${accountId}:${boardId}`}
           accountId={accountId}
           boardId={boardId}
           stage={addStage}
@@ -1329,6 +1331,7 @@ export function ParaWorkspace({
       )}
       {modal === "resource" && (
         <ResourceForm
+          key={`${accountId}:${current?.id ?? boardId}`}
           accountId={accountId}
           data={data}
           projectId={current?.id}
@@ -1408,8 +1411,19 @@ function IdeaForm({
     key = useRef(newKey()),
     action = useAction();
   const voice = useParaVoiceInput({ accountId, scope: `para:${boardId}:idea`, value: title, onChange: setTitle, disabled: action.busy });
-  const savingBlocked = action.busy || paraVoiceBusy(voice) || title.length > 180;
-  const closeDisabled = action.busy || voice.state === "transcribing";
+  const confirmation = useVoiceConfirmation(voice, `para:${accountId}:${boardId}:idea:${stage}`,
+    action.busy || title.length > 180, Boolean(title.trim()), () => {
+      void action.run(async () => {
+        const r = await para.createProject(boardId, {
+          key: key.current,
+          title,
+          stage,
+        });
+        setTitle("");
+        onCreated(r.project);
+      });
+    });
+  const closeDisabled = action.busy || voice.hasPendingTranscription;
   return (
     <Dialog
       title="记个想法"
@@ -1419,19 +1433,8 @@ function IdeaForm({
       }}
     >
       <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (savingBlocked) return;
-          void action.run(async () => {
-            const r = await para.createProject(boardId, {
-              key: key.current,
-              title,
-              stage,
-            });
-            setTitle("");
-            onCreated(r.project);
-          });
-        }}
+        onChangeCapture={confirmation.cancel}
+        onSubmit={(e) => { e.preventDefault(); confirmation.confirm(); }}
       >
         <ParaVoiceField label="一句话记录" required maxLength={180}
           placeholder="你想做什么？打字或说出来…" value={title} onChange={setTitle}
@@ -1439,12 +1442,13 @@ function IdeaForm({
         <p className="para-hint">
           只需一句话，之后再明确目标与下一步。{title ? "文字已保存在本机草稿。" : ""}
         </p>
+        {confirmation.waiting && <VoiceConfirmationNotice action="保存" cancel={confirmation.cancel} />}
         <ErrorBox error={action.error} />
         <footer>
           <button type="button" onClick={onClose} disabled={closeDisabled}>
             稍后继续
           </button>
-          <button className="para-primary" disabled={savingBlocked || !title.trim()}>
+          <button className="para-primary" disabled={!confirmation.canConfirm}>
             保存想法
           </button>
         </footer>
@@ -1715,8 +1719,30 @@ function ResourceForm({
   const action = useAction(),
     key = useRef(newKey());
   const voice = useParaVoiceInput({ accountId, scope: `para:${projectId ?? data.board.id}:resource`, value: body, onChange: setBody, disabled: action.busy || Boolean(existing) });
-  const savingBlocked = action.busy || paraVoiceBusy(voice) || body.length > 50000;
-  const closeDisabled = action.busy || voice.state === "transcribing";
+  const confirmation = useVoiceConfirmation(voice, `para:${accountId}:${projectId ?? data.board.id}:resource`,
+    action.busy || body.length > 50000, Boolean(existing || body.trim() || url.trim() || file), () => {
+      void action.run(async () => {
+        if (existing && projectId)
+          await para.linkResource(projectId, existing, {
+            is_output: isOutput,
+          });
+        else {
+          const form = new FormData();
+          form.set("key", key.current);
+          if (title.trim()) form.set("title", title);
+          form.set("body", body);
+          form.set("url", url);
+          form.set("is_output", String(isOutput));
+          if (projectId) form.set("projectId", projectId);
+          if (area) form.set("area_id", area);
+          if (file) form.set("file", file);
+          await para.upload(data.board.id, form, setProgress);
+        }
+        setBody("");
+        onSaved();
+      });
+    });
+  const closeDisabled = action.busy || voice.hasPendingTranscription;
   return (
     <Dialog
       title={output ? "保存项目成果" : "添加资料"}
@@ -1726,30 +1752,8 @@ function ResourceForm({
       }}
     >
       <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (savingBlocked) return;
-          void action.run(async () => {
-            if (existing && projectId)
-              await para.linkResource(projectId, existing, {
-                is_output: isOutput,
-              });
-            else {
-              const form = new FormData();
-              form.set("key", key.current);
-              if (title.trim()) form.set("title", title);
-              form.set("body", body);
-              form.set("url", url);
-              form.set("is_output", String(isOutput));
-              if (projectId) form.set("projectId", projectId);
-              if (area) form.set("area_id", area);
-              if (file) form.set("file", file);
-              await para.upload(data.board.id, form, setProgress);
-            }
-            setBody("");
-            onSaved();
-          });
-        }}
+        onChangeCapture={confirmation.cancel}
+        onSubmit={(e) => { e.preventDefault(); confirmation.confirm(); }}
       >
         {projectId && (
           <label>
@@ -1833,12 +1837,13 @@ function ResourceForm({
               : "正在保存…"}
           </div>
         )}
+        {confirmation.waiting && <VoiceConfirmationNotice action="保存" cancel={confirmation.cancel} />}
         <ErrorBox error={action.error} />
         <footer>
           <button type="button" disabled={closeDisabled} onClick={onClose}>
             稍后继续
           </button>
-          <button className="para-primary" disabled={savingBlocked}>
+          <button className="para-primary" disabled={!confirmation.canConfirm}>
             {action.error ? "重试保存" : "收进资料库"}
           </button>
         </footer>

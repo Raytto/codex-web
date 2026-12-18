@@ -95,21 +95,46 @@ async function upload(task: Upload) {
   emit(); changed(); schedulePoll();
 }
 
+// Reserve the slot before awaiting persistence. The server processes recordings
+// in arrival order, so only this card's upload acknowledgements are serialized.
+// The microphone, other cards and recognition remain independent.
+const uploadTails = new Map<string, Promise<void>>();
+function enqueueUpload(task: Upload, stored: Promise<void> = Promise.resolve()) {
+  const key = JSON.stringify([task.accountId, task.ideaId]);
+  task.state = 'uploading'; task.error = ''; emit();
+  const previous = uploadTails.get(key);
+  const next = Promise.all([previous, stored]).then(async () => {
+    for (const earlier of tasks.values()) {
+      if (earlier === task) break;
+      if (earlier.accountId === task.accountId && earlier.ideaId === task.ideaId && !earlier.submissionId) {
+        task.state = 'failed'; task.error = '同一卡片有更早的录音未上传，请按顺序重试上传。'; emit(); return;
+      }
+    }
+    await upload(task);
+  }).finally(() => {
+    if (uploadTails.get(key) === next) uploadTails.delete(key);
+  });
+  uploadTails.set(key, next);
+  return next;
+}
+
 export async function queueOpportunityRecording(ideaId: string, title: string, record: VoiceDraftRecord) {
   if (record.accountId !== activeAccount) throw new Error('账号已切换，请回到原账号重试录音。');
   if (tasks.has(record.id)) return;
   const draft = { ...record, scope: prefix + ideaId };
   const task: Upload = { id: draft.id, accountId: draft.accountId, ideaId, title, draft, state: 'uploading', error: '', storageWarning: '', generation: 0 };
-  try { await saveVoiceDraft(draft); }
-  catch { task.storageWarning = '录音暂存在当前页面，请上传完成后再刷新或关闭网页。'; }
-  tasks.set(task.id, task); emit();
-  void upload(task);
+  tasks.set(task.id, task);
+  const stored = saveVoiceDraft(draft).catch(() => {
+    task.storageWarning = '录音暂存在当前页面，请上传完成后再刷新或关闭网页。'; emit();
+  });
+  void enqueueUpload(task, stored);
+  await stored;
 }
 
 export async function retryOpportunityUpload(id: string) {
   const task = tasks.get(id);
   if (!task || task.accountId !== activeAccount || task.state !== 'failed') return;
-  if (!task.submissionId) { await upload(task); return; }
+  if (!task.submissionId) { await enqueueUpload(task); return; }
   task.generation++; task.state = 'processing'; task.error = ''; emit();
   try { await opportunities.retryVoice(task.ideaId, task.submissionId); }
   catch (error) { task.state = 'failed'; task.error = error instanceof Error ? error.message : '重试失败，请稍后再试。'; }
@@ -126,7 +151,7 @@ export function activateOpportunityUploads(accountId: string) {
   let cancelled = false;
   void listVoiceDrafts(accountId).then(drafts => {
     if (cancelled || activeAccount !== accountId) return;
-    for (const draft of drafts) {
+    for (const draft of drafts.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))) {
       if (!draft.scope.startsWith(prefix) || tasks.has(draft.id)) continue;
       const task: Upload = { id: draft.id, accountId, ideaId: draft.scope.slice(prefix.length), title: '待恢复的卡片语音', draft, state: 'failed', error: draft.lastError, storageWarning: '', generation: 0 };
       tasks.set(task.id, task);

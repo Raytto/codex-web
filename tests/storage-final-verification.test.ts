@@ -12,7 +12,7 @@ import {StorageCatalog} from '../server/storage-catalog.js';
 import {StorageChunkStore} from '../server/storage-chunks.js';
 import {StorageFileLifecycle} from '../server/storage-file-lifecycle.js';
 import {storagePolicy,STORAGE_DAY} from '../server/storage-lifecycle-policy.js';
-import {activateStorage24h,migrateObservationWindows} from '../server/storage-protection-policy.js';
+import {activateImmediate,activateStorage24h,migrateObservationWindows} from '../server/storage-protection-policy.js';
 import {assertFinalProof,verifyFinalVersion} from '../server/storage-final-proof.js';
 import {discoverFinalQueue,runFinalVerification} from '../server/storage-final-queue.js';
 import {openStorageUsageGap,closeStorageUsageGap} from '../server/storage-access-monitor.js';
@@ -252,7 +252,7 @@ test('busy final backlog cannot starve import, ordinary archive or rewarm prepar
  }finally{f.close();}
 });
 
-for(const mode of ['history','unknown','trash','reappeared'] as const)test(`legacy missing ${mode} is classified before streaming and never claims new bytes`,async()=>{
+for(const mode of ['history','unknown','trash','reappeared','committed-trash'] as const)test(`legacy missing ${mode} is classified before streaming and never claims new bytes`,async()=>{
  const f=fixture();try{
   const id=crypto.randomUUID(),isolation=path.join(f.root,'legacy'),local=path.join(isolation,LEGACY_USER_ID,id,'1','recording');fs.mkdirSync(path.dirname(local),{recursive:true});fs.writeFileSync(local,'synthetic voice bytes');
   const cipher=path.join(f.root,'legacy.age');execFileSync('age',['-R',f.store.policy.recipient,'-o',cipher,local]);const ciphertext=fs.readFileSync(cipher),sha=(b:string|Buffer)=>crypto.createHash('sha256').update(b).digest('hex');
@@ -265,10 +265,18 @@ for(const mode of ['history','unknown','trash','reappeared'] as const)test(`lega
   corrupt=false;fs.unlinkSync(local);f.advance(4*STORAGE_DAY);
   f.db.sqlite.prepare("INSERT INTO voice_transcriptions(id,user_id,raw_text,model,prompt_version,created_at) VALUES(?,?,'fixture','fixture','fixture',?)").run(id,LEGACY_USER_ID,new Date().toISOString());
   if(mode!=='unknown')f.db.sqlite.prepare("INSERT INTO voice_recording_storage_audit(id,transcription_id,generation,revision,from_state,to_state,action,details_json,created_at) VALUES(?,?,1,1,'isolated','cold','local_isolation_purged','{}',?)").run(crypto.randomUUID(),id,new Date(f.catalog.now()-1000).toISOString());
+  const renamed=local+'.purged-'+crypto.randomUUID();
+  if(mode==='committed-trash'){
+    activateImmediate(f.catalog,'fixture','test');
+    fs.writeFileSync(renamed,'synthetic voice bytes');
+  }
   if(mode==='trash')fs.writeFileSync(path.join(path.dirname(local),'.purged-recording-test'),'keep');
   if(mode==='reappeared')f.host.reader.assertPresent=async()=>{fs.writeFileSync(local,'reappeared');};
   const result=await runFinalVerification(f.host,()=>true,()=>{});
-  assert.equal(reads,0,'no full download for proven historical absence or unknown missing');assert.equal(result.releasedBytes,0);
+  assert.equal(reads,0,'no full download for proven historical absence or unknown missing');if(mode==='committed-trash'){
+   assert.equal(result.error,undefined);assert.ok(result.releasedBytes>0);assert.ok(!fs.existsSync(renamed));return;
+  }
+  assert.equal(result.releasedBytes,0);
   if(mode==='history'){
    assert.equal(result.error,undefined);assert.ok(f.db.sqlite.prepare('SELECT released_at FROM storage_legacy_generations WHERE subject_id=?').get(id)!.released_at);
    assert.equal((await runFinalVerification(f.host,()=>true,()=>{})).attempted,false);
@@ -276,5 +284,144 @@ for(const mode of ['history','unknown','trash','reappeared'] as const)test(`lega
    assert.match(result.error??'',mode==='unknown'?/missing_unexplained/:mode==='trash'?/trash_pending/:/reappeared/);
    assert.equal(f.db.sqlite.prepare('SELECT released_at FROM storage_legacy_generations WHERE subject_id=?').get(id)!.released_at,null);
   }
+ }finally{f.close();}
+});
+
+function committedFixture(){
+ const f=fixture();
+ activateImmediate(f.catalog,'fixture','isolated test');
+ f.store.transport.commit=async(file,name)=>{await f.store.transport.put(file,name);return path.basename(name);};
+ f.files.beforeIsolation=async(_user,id)=>f.proof(id);
+ return f;
+}
+test('committed policy releases in the admitted archive operation without downloading and reclaims subsequent reads and edits',async()=>{
+ const f=committedFixture();try{
+  const run=()=>runStorageMaintenance(f.host,{maxItems:1,budgetMs:120000});
+  f.db.sqlite.prepare("INSERT OR REPLACE INTO storage_scan_state VALUES('maintenance-phase',?,?)").run('{"next":"archive"}',f.catalog.now());
+  const result=await run();assert.deepEqual(result.blocked,[]);assert.ok(result.releasedBytes>0);assert.equal(result.operationsAttempted,1);
+  assert.deepEqual(f.counts(),{puts:3,gets:0});assert.ok(!fs.existsSync(f.source));assert.deepEqual(fs.readdirSync(f.store.scratch),[]);
+  assert.equal(f.db.sqlite.prepare("SELECT count(*) n FROM storage_final_queue").get()!.n,0);
+  const current=()=>f.catalog.item(LEGACY_USER_ID,f.item.id).current_version!,first=current();
+  assert.equal(f.catalog.version(LEGACY_USER_ID,first).state,'cold');
+  await assert.rejects(f.files.restore('another-user',f.item.id,'user-read'));assert.equal(f.counts().gets,0);
+  const drain=()=>runStorageMaintenance(f.host,{maxItems:8,reclaimOnly:true});
+  assert.equal((await drain()).operationsAttempted,0);
+  await f.files.restore(LEGACY_USER_ID,f.item.id,'user-read');assert.deepEqual(fs.readFileSync(f.source),f.body);
+  f.busy(true);assert.ok((await drain()).blockedCount);assert.ok(fs.existsSync(f.source));
+  f.busy(false);f.advance(60001);assert.ok((await drain()).releasedBytes);assert.equal(current(),first);assert.deepEqual(f.counts(),{puts:3,gets:3});
+  f.advance(1);await f.files.restore(LEGACY_USER_ID,f.item.id,'user-read');fs.appendFileSync(f.source,'edit');f.catalog.touch(LEGACY_USER_ID,f.item.id,'write');
+  assert.ok((await drain()).releasedBytes);assert.notEqual(current(),first);assert.equal(f.catalog.version(LEGACY_USER_ID,first).state,'cold');assert.deepEqual(f.counts(),{puts:4,gets:6});assert.ok(!fs.existsSync(f.source));
+  await f.files.restore(LEGACY_USER_ID,f.item.id,'user-read');assert.deepEqual(fs.readFileSync(f.source),Buffer.concat([f.body,Buffer.from('edit')]));
+  assert.ok((await drain()).releasedBytes);assert.equal((await drain()).operationsAttempted,0);
+ }finally{f.close();}
+});
+test('missing part, unavailable recovery mapping and writes during publication preserve source and resume from committed chunks',async()=>{
+ const f=committedFixture();try{
+  const commit=f.store.transport.commit!;let n=0;
+  f.store.transport.commit=async(...args)=>++n===2?'':commit(...args);
+  const archive=()=>f.files.archive(LEGACY_USER_ID,f.item.id);
+  await assert.rejects(archive(),/commit_unconfirmed/);assert.deepEqual(fs.readFileSync(f.source),f.body);
+  assert.equal(f.catalog.item(LEGACY_USER_ID,f.item.id).current_version,null);
+  f.store.transport.commit=commit;
+  f.files.beforeIsolation=async()=>{throw Error('mapping incomplete');};
+  await assert.rejects(archive(),/mapping incomplete/);assert.deepEqual(fs.readFileSync(f.source),f.body);assert.equal(f.counts().puts,3);
+  f.files.beforeIsolation=async()=>{fs.appendFileSync(f.source,'changed during publish');};
+  await assert.rejects(archive(),/source_or_usage_changed/);assert.ok(fs.existsSync(f.source));assert.equal(f.counts().puts,3);
+  f.files.beforeIsolation=async(_user,id)=>f.proof(id);
+  const r=await archive();assert.equal(f.counts().puts,4);assert.equal(f.counts().gets,0);
+  const version=f.catalog.version(LEGACY_USER_ID,r.version_id);
+  f.db.sqlite.prepare('DELETE FROM storage_version_chunks WHERE version_id=? AND ordinal=1').run(version.id);
+  await assert.rejects(verifyFinalVersion(f.host,LEGACY_USER_ID,r.version_id,()=>{}),/chunk_manifest/);
+  assert.ok(fs.existsSync(r.path));
+ }finally{f.close();}
+});
+test('activating commit receipts rechecks existing isolation without renewing time or overriding a real observation gap',async()=>{
+ const f=fixture();try{
+  f.store.transport.fileId=name=>path.basename(name);
+  const r=await f.files.archive(LEGACY_USER_ID,f.item.id);f.proof(r.version_id);
+  const attempt=()=>runFinalVerification(f.host,()=>true,()=>{});
+  assert.equal((await attempt()).attempted,false);
+  assert.throws(()=>activateImmediate(f.catalog,'other','test'),/conflict/);
+  const before=f.counts();activateImmediate(f.catalog,'fixture','test');
+  openStorageUsageGap(f.catalog,[f.item.id]);closeStorageUsageGap(f.catalog);
+  assert.equal((await attempt()).attempted,false);assert.ok(fs.existsSync(r.path));
+  f.advance(STORAGE_DAY);assert.ok((await attempt()).releasedBytes);assert.deepEqual(f.counts(),before);
+  assert.equal((await attempt()).attempted,false);
+  f.corrupt(true);await assert.rejects(f.files.restore(LEGACY_USER_ID,f.item.id,'user-read'),/ciphertext/);assert.ok(!fs.existsSync(f.source));
+ }finally{f.close();}
+});
+test('immediate event completion releases JSONL, preserves the watermark and counts no database pages as physical bytes',async()=>{
+ const f=committedFixture();try{
+  const cid=crypto.randomUUID(),jid=crypto.randomUUID();f.db.createConversation(cid,'event fixture');f.db.createJob(jid,cid);
+  f.db.appendEvent(jid,'progress',{fixture:true});f.db.sqlite.prepare("UPDATE jobs SET status='completed' WHERE id=?").run(jid);
+  f.db.sqlite.prepare('UPDATE job_events SET created_at=? WHERE job_id=?').run(new Date(f.catalog.now()-40*STORAGE_DAY).toISOString(),jid);
+  const batch=prepareEventBatch(f.catalog,jid,path.dirname(f.source))!;
+  const bytes=fs.statSync(f.host.source(f.catalog.item(LEGACY_USER_ID,batch.item_id))).blocks*512;
+  await archiveEventBatch(f.files,batch);
+  const result=await runStorageMaintenance(f.host,{maxItems:8,reclaimOnly:true});
+  assert.deepEqual(result.blocked,[]);assert.equal(result.releasedBytes,bytes);assert.equal(f.counts().gets,0);
+  assert.equal(f.db.sqlite.prepare('SELECT count(*) n FROM job_events WHERE job_id=?').get(jid)!.n,0);
+  assert.equal(f.db.sqlite.prepare('SELECT high_water FROM job_event_sequences WHERE job_id=?').get(jid)!.high_water,1);
+ }finally{f.close();}
+});
+
+test('immediate tick releases unrelated copies alongside foreground work and skips queued families without taking a slot',async()=>{
+ const f=committedFixture();try{
+  const owner=crypto.randomUUID(),busy=crypto.randomUUID(),queued=crypto.randomUUID();
+  for(const id of [owner,busy,queued])f.db.createConversation(id,'foreground scope');
+  const job=crypto.randomUUID(),waiting=crypto.randomUUID();
+  f.db.createJob(job,busy);f.db.createJob(waiting,queued);
+  f.db.sqlite.prepare("UPDATE jobs SET status='running' WHERE id=?").run(job);
+  f.db.sqlite.prepare("UPDATE jobs SET status='queued' WHERE id=?").run(waiting);
+  f.catalog.link(LEGACY_USER_ID,f.item.id,'conversation',owner);
+  f.catalog.link(LEGACY_USER_ID,f.item.id,'native-conversation',queued);
+  const first=await f.files.archive(LEGACY_USER_ID,f.item.id);
+  discoverFinalQueue(f.host);f.advance(2);
+  const second=f.catalog.enroll({userId:LEGACY_USER_ID,scope:'fixture',sourceKey:'unrelated',kind:'file',locator:{root:'fixture',path:'second'},name:'second',trustedUsedAt:f.catalog.now()-100*STORAGE_DAY});
+  f.catalog.link(LEGACY_USER_ID,second.id,'conversation',owner);
+  fs.writeFileSync(f.host.source(second),'unrelated bytes');
+  const other=await f.files.archive(LEGACY_USER_ID,second.id);
+  f.host.inventory=()=>{throw Error('unexpected inventory');};
+  const run=()=>runStorageMaintenance(f.host,{maxItems:1});
+  const old=await runStorageMaintenance(f.host,{conservative:true,maxItems:1});
+  assert.ok(old.yieldedToUser);assert.equal(old.operationsAttempted,0);
+  const result=await run();assert.equal(result.releasedBytes,other.allocated_bytes);assert.equal(result.operationsAttempted,1);
+  assert.ok(!fs.existsSync(other.path));assert.ok(fs.existsSync(first.path));
+  assert.equal((await run()).operationsAttempted,0);
+  f.db.sqlite.prepare("UPDATE jobs SET status='completed' WHERE id=?").run(waiting);
+  assert.equal((await run()).releasedBytes,first.allocated_bytes);assert.equal(f.counts().gets,0);
+  assert.equal((await run()).releasedBytes,0);
+ }finally{f.close();}
+});
+
+test('a job starting in the target conversation during metadata verification retains the only local copy',async()=>{
+ const f=committedFixture();try{
+  const cid=crypto.randomUUID(),jid=crypto.randomUUID();
+  f.db.createConversation(cid,'race');f.catalog.link(LEGACY_USER_ID,f.item.id,'conversation',cid);
+  const r=await f.files.archive(LEGACY_USER_ID,f.item.id);
+  f.host.reader.assertPresent=async()=>{
+    if(f.db.sqlite.prepare('SELECT 1 FROM jobs WHERE id=?').get(jid))return;
+    f.db.createJob(jid,cid);f.db.sqlite.prepare("UPDATE jobs SET status='running' WHERE id=?").run(jid);
+  };
+  const run=()=>runStorageMaintenance(f.host,{maxItems:1,reclaimOnly:true});
+  const result=await run();assert.equal(result.releasedBytes,0);assert.equal(result.blocked[0]?.reason,'storage_release_scope_busy');
+  assert.ok(fs.existsSync(r.path));assert.equal(f.counts().gets,0);
+  f.db.sqlite.prepare("UPDATE jobs SET status='completed' WHERE id=?").run(jid);f.advance(60001);
+  assert.equal((await run()).releasedBytes,r.allocated_bytes);
+ }finally{f.close();}
+});
+
+test('unresolved ownership and foreground restoration never permit concurrent eviction',async()=>{
+ const f=committedFixture();try{
+  const cid=crypto.randomUUID(),jid=crypto.randomUUID();f.db.createConversation(cid,'unknown');f.db.createJob(jid,cid);
+  f.db.sqlite.prepare("UPDATE jobs SET status='running' WHERE id=?").run(jid);
+  const r=await f.files.archive(LEGACY_USER_ID,f.item.id);
+  const run=()=>runStorageMaintenance(f.host,{maxItems:1,reclaimOnly:true});
+  assert.equal((await run()).operationsAttempted,0);
+  const idle=crypto.randomUUID();f.db.createConversation(idle,'unrelated');f.catalog.link(LEGACY_USER_ID,f.item.id,'conversation',idle);
+  f.db.sqlite.prepare("INSERT INTO storage_restores(user_id,kind,subject_id,attempt_id,state,stage,started_at,updated_at) VALUES(?,'file','fixture','attempt','restoring','downloading',?,?)").run(LEGACY_USER_ID,Date.now(),Date.now());
+  assert.ok((await run()).yieldedToUser);assert.ok(fs.existsSync(r.path));
+  f.db.sqlite.prepare('DELETE FROM storage_restores').run();
+  assert.equal((await run()).releasedBytes,r.allocated_bytes);
  }finally{f.close();}
 });

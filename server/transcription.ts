@@ -1,6 +1,8 @@
 import type { TranscriptionProvider } from "./transcription-config.js";
+import { isHostRootUser } from "./host-root-user.js";
+import { nativeAudioModel, ASTRA_TRANSCRIPTION_EFFORT, type AstraUsage } from "./transcription-astra.js";
 import { TRANSCRIPTION_FIXED_TERMS, TRANSCRIPTION_MAX_KEYWORDS, normalizeTranscriptionKeyword } from './transcription-keywords.js';
-import { setTimeout as retryDelay } from "node:timers/promises";
+import { VOICE_RETRY_DELAYS_MS, VoiceRetrySchedule, isContentRejection, contentRejection } from "./transcription-retry.js";
 import { transcriptionBudget, type TranscriptionBudget, type TranscriptionSpeedSample } from "./transcription-budget.js";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
@@ -9,8 +11,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { Request, Response } from "express";
 import type { AppConfig } from "./config.js";
-import { trimWavSilenceFile } from "./voice-silence.js";
-import { transcribeOpenAI, TranscriptionError, type TranscriptionOptions } from "./transcription-openai.js";
+import { inspectWavRecording, trimWavSilenceFile } from "./voice-silence.js";
+import { OPENAI_TRANSCRIPTION_MAX_BYTES, transcribeOpenAI, TranscriptionError, type TranscriptionOptions } from "./transcription-openai.js";
 export { TranscriptionError } from "./transcription-openai.js";
 
 const execFileAsync = promisify(execFile);
@@ -60,24 +62,49 @@ export type TranscriptionImagePreparer = (
   options: { tokenBudget: number; maxImages: number; maxImageBytes: number; temporaryRoot: string },
 ) => Promise<PreparedTranscriptionImage[]>;
 
-export function transcriptionIdentity(config: AppConfig, provider = config.transcriptionProvider) {
+export function transcriptionIdentity(config: AppConfig, provider = config.transcriptionProvider, userId?: string, purpose?: TranscriptionContext["purpose"]) {
+  if (nativeAudioModel() && provider === "openai" && userId && isHostRootUser(userId) && purpose !== "search") {
+    return { provider, model: nativeAudioModel(), reasoningEffort: ASTRA_TRANSCRIPTION_EFFORT, promptVersion: "astra-native-audio-v1" } as const;
+  }
   return provider === "openai"
     ? { provider: "openai" as const, model: config.openaiTranscriptionModel, promptVersion: "openai-transcription-context-v2" }
     : { provider: "dashscope" as const, model: config.dashscopeModel, promptVersion: TRANSCRIPTION_PROMPT_VERSION };
+}
+
+// The owner and provider come exclusively from the session or durable row.
+// Keep the identity used at dispatch through completion even if settings change.
+export function createTranscriptionAudit(config: AppConfig, provider: TranscriptionProvider, userId: string,
+  purpose: TranscriptionContext["purpose"], lexicon: { lines: string[]; ids: string[] }) {
+  const identity = transcriptionIdentity(config, provider, userId, purpose);
+  let usageSeconds: number | undefined;
+  let astraUsage: AstraUsage | undefined;
+  let selectedTermIds = lexicon.ids;
+  return {
+    options: {
+      provider, userId,
+      onUsage: (seconds: number) => { usageSeconds = seconds; },
+      onAstraUsage: (usage: AstraUsage) => { astraUsage = usage; },
+      onAstraKeywords: (values: string[]) => {
+        const included = new Set(values.map(value => value.toLowerCase()));
+        selectedTermIds = lexicon.ids.filter((_, index) => included.has(normalizeTranscriptionKeyword(lexicon.lines[index])?.toLowerCase() ?? ""));
+      },
+    },
+    record: () => ({ ...identity, usageSeconds, astraUsage, selectedTermIds }),
+  };
 }
 
 type VoiceTiming = (stage: string, details?: Record<string, number | string | boolean>) => void;
 
 export class TranscriptionService {
   readonly audioRoot: string;
-  private readonly recentSpeeds: Record<TranscriptionProvider, TranscriptionSpeedSample[]> = { openai: [], dashscope: [] };
+  private readonly recentSpeeds = new Map<string, TranscriptionSpeedSample[]>();
 
   constructor(
     private readonly config: AppConfig,
     private readonly fetchImpl?: FetchLike,
     private readonly convertAudio: AudioConverter = convertAudioToWav,
     private readonly imagePreparer: TranscriptionImagePreparer = prepareTranscriptionImages,
-    private readonly retryDelaysMs: readonly number[] = TRANSCRIPTION_RETRY_DELAYS_MS,
+    private readonly retryDelaysMs?: readonly number[],
     private readonly historicalSpeeds: (identity: ReturnType<typeof transcriptionIdentity>) => TranscriptionSpeedSample[] = () => [],
   ) {
     this.audioRoot = path.join(config.dataRoot, "voice-input");
@@ -120,9 +147,17 @@ export class TranscriptionService {
     res.sendFile(fileName, { root: this.audioRoot });
   }
 
-  async transcribe(fileName: string, context: TranscriptionContext = {}, options: TranscriptionOptions & { provider?: TranscriptionProvider } = {}): Promise<string> {
-    const identity = transcriptionIdentity(this.config, options.provider);
+  async transcribe(fileName: string, context: TranscriptionContext = {}, options: TranscriptionOptions & {
+    provider?: TranscriptionProvider; userId?: string; onAstraKeywords?: (values: string[]) => void;
+  } = {}): Promise<string> {
+    // Switching providers must never silently send the conversation, draft,
+    // personalized dictionary or attached images to a different service.
+    if (options.isolatedSwitch) context = { purpose: context.purpose };
+    const identity = transcriptionIdentity(this.config, options.provider, options.userId, context.purpose);
+    const retryDelays = this.retryDelaysMs ?? (context.purpose === "composer" && (options.onRetry || options.retryFrom)
+      ? VOICE_RETRY_DELAYS_MS : TRANSCRIPTION_RETRY_DELAYS_MS);
     const openai = identity.provider === "openai";
+    const astra = "reasoningEffort" in identity;
     if (!openai && (!this.config.dashscopeApiKey || !this.config.dashscopeBaseUrl)) throw new TranscriptionError("语音识别服务尚未配置完成。", 503);
     options.signal?.throwIfAborted();
     const started = performance.now();
@@ -132,26 +167,32 @@ export class TranscriptionService {
     }));
     timing("prepare_start");
     let prepared: Awaited<ReturnType<TranscriptionService["prepareAudio"]>>;
-    try { prepared = await this.prepareAudio(fileName, openai, options.signal); }
+    try { prepared = await this.prepareAudio(fileName, openai, astra, options.signal); }
     catch (error) { timing("prepare_failed"); throw error; }
     timing("prepare_done", { servedAudioId: prepared.fileName.split(".")[0], bytes: fs.statSync(path.join(this.audioRoot, prepared.fileName)).size });
-    const speeds = this.recentSpeeds[identity.provider];
-    const budget = transcriptionBudget(prepared.durationSeconds, [...this.historicalSpeeds(identity), ...speeds], this.config.transcriptionTimeoutMs, this.retryDelaysMs);
+    const speedKey = identity.provider + ":" + identity.model;
+    const speeds = this.recentSpeeds.get(speedKey) ?? [];
+    this.recentSpeeds.set(speedKey, speeds);
+    const budget = transcriptionBudget(prepared.durationSeconds, [...this.historicalSpeeds(identity), ...speeds], this.config.transcriptionTimeoutMs, retryDelays);
     timing("waiting_budget", { ...budget });
     const recordSpeed = () => {
       speeds.push({ audioSeconds: prepared.durationSeconds, elapsedMs: performance.now() - started });
       if (speeds.length > 200) speeds.shift();
     };
-    const enrichedContext: TranscriptionContext = {
+    const enrichedContext: TranscriptionContext = astra ? compactAstraContext(context) : {
       ...context,
       attachmentTexts: context.attachmentTexts ?? readTextAttachmentHeads(context.attachments ?? []),
     };
     try {
       options.signal?.throwIfAborted();
       if (openai) {
-        const keywords = selectTranscriptionKeywords([...TRANSCRIPTION_FIXED_TERMS, ...(context.personalizedTerms ?? [])], this.config.voiceLexiconTokenBudget, context.excludedTerms);
-        const background = prepareTranscriptionContext(enrichedContext, this.config.transcriptionContextTokenBudget, false);
-        const prompt = buildOpenAITranscriptionPrompt(enrichedContext, this.config.transcriptionContextTokenBudget);
+        const contextLimit = this.config.transcriptionContextTokenBudget;
+        const background = prepareTranscriptionContext(enrichedContext, astra ? Math.min(1000, contextLimit) : contextLimit, false);
+        const keywords = astra
+          ? selectAstraKeywords(context, background.text, this.config.voiceLexiconTokenBudget)
+          : selectTranscriptionKeywords([...TRANSCRIPTION_FIXED_TERMS, ...(context.personalizedTerms ?? [])], this.config.voiceLexiconTokenBudget, context.excludedTerms);
+        if (astra) options.onAstraKeywords?.(keywords.values);
+        const prompt = astra ? background.text : buildOpenAITranscriptionPrompt(enrichedContext, contextLimit);
         timing("context_done", { images: 0, keywords: keywords.values.length, skippedKeywords: keywords.skipped,
           keywordCandidates: keywords.candidates, keywordDuplicates: keywords.duplicates, keywordInvalid: keywords.invalid,
           keywordBudgetDropped: keywords.budgetDropped, keywordLimitDropped: keywords.limitDropped, keywordDisabled: keywords.disabled,
@@ -162,14 +203,14 @@ export class TranscriptionService {
         });
         const transcript = await transcribeOpenAI({
           config: this.config, filePath: path.join(this.audioRoot, prepared.fileName),
-          prompt,
-          keywords: keywords.values, options, timing, budget, retryDelays: this.retryDelaysMs, fetch: this.fetchImpl,
+          prompt, astra,
+          keywords: keywords.values, options, timing, budget, retryDelays, fetch: this.fetchImpl,
         });
         recordSpeed();
         timing("transcription_done");
         return transcript;
       }
-      const contextImages = await this.imagePreparer(context.attachments ?? [], {
+      const contextImages = options.isolatedSwitch ? [] : await this.imagePreparer(context.attachments ?? [], {
         tokenBudget: this.config.transcriptionContextTokenBudget,
         maxImages: this.config.transcriptionContextMaxImages,
         maxImageBytes: this.config.transcriptionContextMaxImageBytes,
@@ -178,7 +219,7 @@ export class TranscriptionService {
       timing("context_done", { images: contextImages.length });
       const imageTokens = contextImages.reduce((total, image) => total + image.tokenCost, 0);
       const textContextBudget = Math.max(0, this.config.transcriptionContextTokenBudget - imageTokens);
-      const transcript = await this.requestTranscript(`${this.config.dashscopeBaseUrl}/chat/completions`, {
+      const transcript = await this.requestTranscript(`${this.config.dashscopeBaseUrl}/chat/completions`, () => ({
         method: "POST",
         headers: this.dashscopeHeaders(),
         body: JSON.stringify({
@@ -207,7 +248,7 @@ export class TranscriptionService {
           stream: true,
           stream_options: { include_usage: true },
         }),
-      }, timing, budget, options.signal);
+      }), timing, budget, options, retryDelays);
       recordSpeed();
       timing("transcription_done");
       if (!transcript) throw new TranscriptionError("没有识别到清晰语音，请靠近麦克风后重试。", 422);
@@ -219,40 +260,58 @@ export class TranscriptionService {
     }
   }
 
-  private async prepareAudio(fileName: string, normalizeWav: boolean, signal?: AbortSignal): Promise<{ fileName: string; format: "wav" | "mp3" | "aac"; temporary: boolean; durationSeconds: number }> {
+  private async prepareAudio(fileName: string, normalizeWav: boolean, astra: boolean, signal?: AbortSignal): Promise<{ fileName: string; format: "wav" | "mp3" | "aac"; temporary: boolean; durationSeconds: number }> {
     if (!AUDIO_NAME.test(fileName)) throw new TranscriptionError("录音文件格式无效。", 400);
     const extension = path.extname(fileName).slice(1).toLowerCase();
     const inputPath = path.join(this.audioRoot, fileName);
-    const convertedName = `${crypto.randomUUID()}.wav`;
-    const convertedPath = path.join(this.audioRoot, convertedName);
-    const trimmedName = `${crypto.randomUUID()}.wav`;
-    const trimmedPath = path.join(this.audioRoot, trimmedName);
+    const temporaryPaths = new Set<string>();
+    const temporaryPath = (extension: string) => {
+      const name = path.join(this.audioRoot, crypto.randomUUID() + extension);
+      temporaryPaths.add(name);
+      return name;
+    };
     const conversionNeeded = extension !== "wav" || normalizeWav;
+    const convertedPath = conversionNeeded ? temporaryPath(".wav") : inputPath;
     try {
       if (conversionNeeded) await this.convertAudio(inputPath, convertedPath, signal);
       signal?.throwIfAborted();
-      const stats = trimWavSilenceFile(conversionNeeded ? convertedPath : inputPath, trimmedPath);
-      if (stats.trimmed) {
-        console.info("[voice-transcription] trimmed long silence", {
-          originalDurationMs: Math.round(stats.originalDurationMs),
-          retainedDurationMs: Math.round(stats.retainedDurationMs),
-          removedDurationMs: Math.round(stats.removedDurationMs),
-          thresholdDb: stats.thresholdDb === null ? null : Number(stats.thresholdDb.toFixed(1)),
-          voicedFrameRatio: Number(stats.voicedFrameRatio.toFixed(3)),
-        });
+      let prepared = convertedPath;
+      let durationSeconds: number;
+      let retainedSeconds: number;
+      if (astra) {
+        const recording = inspectWavRecording(convertedPath);
+        if (!recording.hasSignal) throw new TranscriptionError("没有识别到清晰语音，请靠近麦克风后重试。", 422);
+        durationSeconds = retainedSeconds = recording.durationSeconds;
+      } else {
+        prepared = temporaryPath(".wav");
+        const stats = trimWavSilenceFile(convertedPath, prepared);
+        durationSeconds = stats.originalDurationMs / 1000;
+        retainedSeconds = stats.retainedDurationMs / 1000;
+        if (stats.trimmed) console.info("[voice-transcription] trimmed long silence", stats);
       }
-      return { fileName: trimmedName, format: "wav", temporary: true, durationSeconds: stats.originalDurationMs / 1000 };
+      // MediaRecorder's last chunk and codec priming can extend slightly past
+      // the timer. Keep all samples and fit that small overrun into one request.
+      if (durationSeconds > 1205) throw new TranscriptionError("录音超过 20 分钟，请缩短录音后重试。", 413);
+      const compress = fs.statSync(prepared).size > (astra ? 8 * 1024 * 1024 : OPENAI_TRANSCRIPTION_MAX_BYTES)
+        || retainedSeconds > 1199.75;
+      if (compress) {
+        const compressed = temporaryPath(".mp3");
+        await compressVoiceRecording(prepared, compressed, retainedSeconds, signal);
+        signal?.throwIfAborted();
+        prepared = compressed;
+      }
+      temporaryPaths.delete(prepared);
+      return { fileName: path.basename(prepared), format: compress ? "mp3" : "wav", temporary: true, durationSeconds };
     } catch (error) {
-      try { fs.rmSync(trimmedPath, { force: true }); } catch {}
       signal?.throwIfAborted();
+      if (error instanceof TranscriptionError) throw error;
+      const failure = audioPreparationFailure(error);
       console.warn("[voice-transcription] audio preparation failed", {
-        fileName,
-        extension,
-        error: error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500),
+        fileName, extension, status: failure.status, code: objectAt(error, "code"),
       });
-      throw new TranscriptionError("录音格式转换失败，请重新录制后再试。", 422);
+      throw failure;
     } finally {
-      if (conversionNeeded) try { fs.rmSync(convertedPath, { force: true }); } catch {}
+      for (const temporary of temporaryPaths) try { fs.rmSync(temporary, { force: true }); } catch {}
     }
   }
 
@@ -263,70 +322,53 @@ export class TranscriptionService {
     };
   }
 
-  private async requestTranscript(url: string, init: RequestInit, timing: VoiceTiming, budget: TranscriptionBudget, signal?: AbortSignal): Promise<string> {
+  private async requestTranscript(url: string, request: () => RequestInit, timing: VoiceTiming,
+    budget: TranscriptionBudget, options: TranscriptionOptions, retryDelays: readonly number[]): Promise<string> {
+    const { signal } = options;
     const deadline = Date.now() + budget.totalMs;
-    for (let attempt = 0; ; attempt += 1) {
+    const retries = new VoiceRetrySchedule(retryDelays, deadline, options);
+    for (let attempt = await retries.start(); ; attempt++) {
       signal?.throwIfAborted();
-      let response: globalThis.Response;
       timing("upstream_start", { attempt: attempt + 1 });
+      // A long recording can outlive a single signed URL. Issue a fresh URL
+      // for this attempt only, without extending access after completion.
+      const init = request();
+      let response: globalThis.Response | undefined;
+      let failure: TranscriptionError;
+      let diagnostic: Record<string, unknown>;
       try {
         const remainingMs = Math.max(1, deadline - Date.now());
         response = await (this.fetchImpl ?? fetch)(url, {
-          ...init,
+          ...init, redirect: "error",
           signal: AbortSignal.any([AbortSignal.timeout(Math.min(budget.attemptMs, remainingMs)), ...(signal ? [signal] : [])]),
         });
-      } catch (error) {
         signal?.throwIfAborted();
-        if (await this.retryTransientFailure(attempt, deadline, {
-          kind: "connection",
-          errorName: error instanceof Error ? error.name : "unknown",
-        }, signal)) continue;
-        throw new TranscriptionError("暂时无法连接语音识别服务，请稍后重试。", 503);
-      }
-      timing("upstream_headers", { attempt: attempt + 1, status: response.status });
-      if (!response.ok) {
-        try { await response.body?.cancel(); } catch {}
-        if (isRetryableTranscriptionStatus(response.status) && await this.retryTransientFailure(attempt, deadline, {
-          kind: "http",
-          upstreamStatus: response.status,
-          requestId: transcriptionRequestId(response),
-        }, signal)) continue;
+        timing("upstream_headers", { attempt: attempt + 1, status: response.status });
+        if (response.ok) {
+          if (!response.body) throw new Error("Empty transcription stream");
+          const text = (await transcriptFromSse(response)).trim();
+          signal?.throwIfAborted();
+          return text;
+        }
+        const payload = await readDashscopeError(response);
+        checkDashscopeError(objectAt(payload, "error") ?? payload);
         const status = response.status === 429 ? 429 : response.status >= 500 ? 503 : 502;
-        throw new TranscriptionError(response.status === 429 ? "语音识别请求过于频繁，请稍后再试。" : "语音识别服务暂时不可用，请稍后重试。", status);
-      }
-      if (!response.body) throw new TranscriptionError("阿里云返回了空的识别结果，请重试。");
-
-      try {
-        return (await transcriptFromSse(response)).trim();
+        failure = new TranscriptionError(response.status === 429 ? "语音识别请求过于频繁，请稍后再试。" : "语音识别服务暂时不可用，请稍后重试。", status);
+        if (!isRetryableTranscriptionStatus(response.status)) throw failure;
+        diagnostic = { kind: "http", upstreamStatus: response.status, requestId: transcriptionRequestId(response) };
       } catch (error) {
         signal?.throwIfAborted();
         if (error instanceof TranscriptionError) throw error;
-        if (await this.retryTransientFailure(attempt, deadline, {
-          kind: "stream",
-          errorName: error instanceof Error ? error.name : "unknown",
-          requestId: transcriptionRequestId(response),
-        }, signal)) continue;
-        throw new TranscriptionError("语音识别连接中断，请稍后重试。", 503);
+        diagnostic = { kind: response ? "stream" : "connection", errorName: error instanceof Error ? error.name : "unknown",
+          requestId: response && transcriptionRequestId(response) };
+        failure = new TranscriptionError(response ? "语音识别连接中断，请稍后重试。" : "暂时无法连接语音识别服务，请稍后重试。", 503);
       }
+      if (!await retries.next(attempt, response?.headers, delayMs => {
+        console.warn("[voice-transcription] transient upstream failure; retrying", {
+          ...diagnostic, retryAttempt: attempt + 1, retryMaxAttempts: retryDelays.length, retryDelayMs: delayMs,
+        });
+      })) throw retries.exhausted(attempt, failure);
     }
-  }
-
-  private async retryTransientFailure(
-    attempt: number,
-    deadline: number,
-    diagnostic: Record<string, unknown>,
-    signal?: AbortSignal,
-  ): Promise<boolean> {
-    const delayMs = this.retryDelaysMs[attempt];
-    if (delayMs === undefined || Date.now() + delayMs >= deadline) return false;
-    console.warn("[voice-transcription] transient upstream failure; retrying", {
-      ...diagnostic,
-      retryAttempt: attempt + 1,
-      retryMaxAttempts: this.retryDelaysMs.length,
-      retryDelayMs: delayMs,
-    });
-    if (delayMs > 0) await retryDelay(delayMs, undefined, { signal });
-    return true;
   }
 
   private sign(fileName: string, expires: number): string {
@@ -336,6 +378,31 @@ export class TranscriptionService {
   private validSignature(fileName: string, expires: number, signature: string): boolean {
     if (!/^[0-9a-f]{64}$/.test(signature)) return false;
     return crypto.timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(this.sign(fileName, expires), "hex"));
+  }
+}
+
+async function readDashscopeError(response: globalThis.Response): Promise<unknown> {
+  if (!response.body) return;
+  // Only inspect the structured code. Do not persist an upstream message
+  // or buffer an arbitrarily large error page from an intermediary.
+  try {
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    for await (const chunk of response.body) {
+      bytes += chunk.length;
+      if (bytes > 65_536) return;
+      chunks.push(chunk);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString());
+  } catch { return; }
+}
+
+function checkDashscopeError(error: unknown) {
+  const code = objectAt(error, "code");
+  const type = objectAt(error, "type");
+  if (isContentRejection(code, type)) throw contentRejection();
+  if ([code, type].some(x => typeof x === "string" && /insufficient[_-]?quota|arrearage|allocationquota|balance[_-]?exhausted/i.test(x))) {
+    throw new TranscriptionError("阿里云语音识别额度不足，请联系管理员补充额度后重试。", 503);
   }
 }
 
@@ -349,10 +416,15 @@ async function transcriptFromSse(response: globalThis.Response): Promise<string>
     if (line.startsWith("data:") && line.slice(5).trim() !== "[DONE]") {
       let payload: unknown;
       try { payload = JSON.parse(line.slice(5)); } catch { return; }
-      if (objectAt(payload, "error")) throw new Error("Upstream transcription stream error");
+      const error = objectAt(payload, "error");
+      if (error) {
+        checkDashscopeError(error);
+        throw new Error("Upstream transcription stream error");
+      }
       const choices = objectAt(payload, "choices");
       const reason = Array.isArray(choices) ? objectAt(choices[0], "finish_reason") : undefined;
       if (reason === "stop") complete = true;
+      else if (isContentRejection(reason)) throw contentRejection();
       else if (reason) throw new TranscriptionError("录音转写未完整生成，请重试或分段录制。", 422);
     }
     transcript += textFromSseLine(line);
@@ -453,6 +525,34 @@ export function buildOpenAITranscriptionPrompt(context: TranscriptionContext, to
     context.purpose === "search" ? "录音场景：用户口述搜索词。" : "录音场景：用户口述会话输入。",
     background,
   ].filter(Boolean).join("\n\n");
+}
+
+function compactAstraContext(context: TranscriptionContext): TranscriptionContext {
+  const seen = new Set<string>();
+  const unique = (value: string) => {
+    const key = normalizedContextText(value, TEXT_ATTACHMENT_READ_BYTES).toLowerCase();
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  };
+  if (context.draftText) unique(context.draftText);
+  // Attachment contents can be large and unrelated. Keep filenames and the
+  // closest distinct user/assistant turns, with the draft taking precedence.
+  const recentMessages = (context.recentMessages ?? []).slice(-10).reverse()
+    .filter(m => (m.role === "user" || m.role === "assistant") && unique(m.content)).slice(0, 4).reverse();
+  return { draftText: context.draftText, projectTitle: context.projectTitle, recentMessages,
+    attachmentNames: (context.attachmentNames ?? []).filter(unique).slice(0, 4) };
+}
+
+function selectAstraKeywords(context: TranscriptionContext, background: string, budget: number) {
+  const local = context.personalizedTerms ?? [];
+  const lower = background.normalize("NFKC").toLowerCase();
+  const relevant = [...local, ...TRANSCRIPTION_FIXED_TERMS].filter(term => {
+    const key = normalizeTranscriptionKeyword(term)?.toLowerCase();
+    return key && lower.includes(key);
+  });
+  return selectTranscriptionKeywords(["Codex Web", "Codex", "ChatGPT", ...relevant, ...local.slice(0, 24)],
+    Math.min(320, budget), context.excludedTerms);
 }
 
 export function buildTranscriptionContextBlock(context: TranscriptionContext, tokenBudget = 2000, includeFixedTerms = true): string {
@@ -651,12 +751,43 @@ function isTextAttachment(attachment: TranscriptionAttachmentContext): boolean {
   return TEXT_ATTACHMENT_EXTENSIONS.has(path.extname(attachment.name).toLowerCase());
 }
 
+function audioPreparationFailure(error: unknown): TranscriptionError {
+  const code = objectAt(error, "code");
+  const stderr = String(objectAt(error, "stderr") ?? "");
+  if (code === "ENOSPC" || code === "EDQUOT" || /no space left on device|disk quota exceeded/i.test(stderr))
+    return new TranscriptionError("服务器临时空间不足，请保留这段录音，稍后重试。", 507);
+  if (code === "ETIMEDOUT" || objectAt(error, "killed"))
+    return new TranscriptionError("语音处理超时，请保留这段录音，稍后重试。", 504);
+  // An encoder, filesystem or process failure says nothing about the recording.
+  // Only explicit input diagnostics should produce a client error.
+  if (/invalid data found when processing input|EBML header parsing failed|moov atom not found|error (?:while )?decoding|corrupt input packet|invalid packet|does not contain any stream/i.test(stderr))
+    return new TranscriptionError("无法解码这段录音，请检查音频是否完整。", 422);
+  return new TranscriptionError("语音处理服务暂时不可用，请保留这段录音，稍后重试。", 503);
+}
+
 async function convertAudioToWav(inputPath: string, outputPath: string, signal?: AbortSignal): Promise<void> {
   await execFileAsync("ffmpeg", [
-    "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+    "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-xerror", "-threads", "1",
     "-i", inputPath,
-    "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+    // Bound decompression before examining the PCM. Any data reaching this
+    // guard exceeds the 1205 s rejection threshold and cannot be submitted.
+    "-fs", "38600000", "-vn", "-ac", "1", "-ar", "16000",
+    // Some mobile WebM recorders repeat the first Opus timestamp. After
+    // resampling, timestamp each block by decoded sample count in PCM order.
+    "-af", "aresample=16000,asetpts=N/SR/TB", "-c:a", "pcm_s16le",
     outputPath,
+  ], { timeout: 60_000, maxBuffer: 1024 * 1024, signal });
+}
+
+async function compressVoiceRecording(inputPath: string, outputPath: string, seconds: number, signal?: AbortSignal) {
+  // Reserve a quarter second for MP3 framing at the 20-minute API boundary.
+  // A small rate adjustment preserves the tail, unlike a duration cut-off.
+  const filters = seconds > 1199.75
+    ? ["-af", `aresample=16000,asetrate=${Math.ceil(16_000 * seconds / 1199.75)},aresample=16000`] : [];
+  await execFileAsync("ffmpeg", [
+    "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-xerror", "-threads", "1",
+    "-i", inputPath, "-vn", "-ac", "1", "-ar", "16000", ...filters, "-c:a", "libmp3lame",
+    "-b:a", "48k", "-threads", "1", outputPath,
   ], { timeout: 60_000, maxBuffer: 1024 * 1024, signal });
 }
 

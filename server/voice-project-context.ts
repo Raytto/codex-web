@@ -2,12 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { getEncoding } from 'js-tiktoken';
+import { contextTokens as encoding } from './context-tokens.js';
 import { z } from 'zod';
 import { HOST_ROOT_USER_ID } from './host-root-user.js';
 import { HOST_EXECUTOR_ID } from './remote-worker-protocol.js';
 
-const encoding = getEncoding('o200k_base');
 export const VOICE_CONTEXT_MANIFEST = '.pp-agent/voice-context.json';
 const sourceSchema = z.object({
   path: z.string().min(1).max(240),

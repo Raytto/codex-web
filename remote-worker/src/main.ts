@@ -3,14 +3,14 @@ import { fileURLToPath } from "node:url";
 import { engineForModel } from "./agent-engine.js";
 import { startAntigravityTurn } from "./antigravity-client.js";
 import { ensureAntigravityMcpConfig, resolveAntigravityModel, type AntigravityAgentOptions } from "./antigravity-runtime.js";
-import { REMOTE_TRANSFER_MAX_FILES_PER_JOB, REMOTE_TRANSFER_MAX_FILE_BYTES, REMOTE_TRANSFER_MAX_TOTAL_BYTES_PER_JOB } from "./transfer-policy.js";
+import { REMOTE_TRANSFER_MAX_FILES_PER_JOB, REMOTE_TRANSFER_MAX_TOTAL_BYTES_PER_JOB } from "./transfer-policy.js";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { ResultDelivery } from "./result-delivery.js";
+import { downloadFile } from "./file-download.js";
 import { promisify } from "node:util";
 import { WebSocket, type RawData } from "ws";
 import { archiveThread, waitAutomationEnvironment, CodexExecution, CodexObserver, readProjectThreadPage, setThreadName } from "./codex-client.js";
@@ -23,7 +23,7 @@ import { hasCapacity, isValidCapacity, normalizeCapacity } from "./capacity.js";
 import { cleanupCurrentRunDirectory, sweepRunDirectories, readRunAttempt, saveRunAttempt, retainedRunIds, createRunDirectories } from "./run-directories.js";
 import { DurableOutbox } from "./durable-outbox.js";
 import { isPersistableWorkerMessage, MAX_PROTOCOL_ERRORS, parseServerMessage, SERVER_MESSAGE_MAX_BYTES, WORKER_MESSAGE_MAX_BYTES } from "./protocol-validation.js";
-import { collectChangedFiles, type OmittedArtifact } from "./changed-files.js";
+import { collectChangedFiles } from "./changed-files.js";
 import { collectGeneratedImages, snapshotGeneratedImages } from "./generated-images.js";
 import { buildRemoteSteerPrompt, buildRemoteTurnPrompt, remoteThreadInstructions } from "./agent-context.js";
 import { syncAccountSkills } from "./account-skills.js";
@@ -35,10 +35,11 @@ import { NodeTransferEndpoint } from "./node-transfer-endpoint.js";
 import { GeminiAccountManager } from "./gemini-accounts.js";
 import { assertGeminiAccountChangeAllowed } from "./gemini-account-guard.js";
 import { RemoteCodexAccountManager } from "./codex-accounts.js";
-import { uploadFile } from "./file-upload.js";
+import { uploadUntrackedFile } from "./file-upload.js";
+import { TransferPacer } from "./transfer-pacing.js";
 
 type Config = { serverWsUrl: string; serverHttpUrl: string; enrollmentToken: string; machineName: string; workerId: string; capacity: number; stateRoot?: string; codexRuntimePath?: string; sourceRoot?: string; workerUpdateTaskName?: string };
-type ActiveRun = { geminiSteers?: GeminiSteerReceipts; request: RunRequest; controller: AbortController; execution?: Pick<CodexExecution, "result" | "steer" | "interrupt">; changedFiles: Set<string> };
+type ActiveRun = { geminiSteers?: GeminiSteerReceipts; request: RunRequest; controller: AbortController; execution?: Pick<CodexExecution, "result" | "steer" | "interrupt"> };
 type WorkerRelease = { version: string; ref: string | null; commit: string | null };
 const execFileAsync = promisify(execFile);
 const OUTBOX_ACTIVITY_BUDGET = 8 * 1024 * 1024;
@@ -57,6 +58,11 @@ const workerUpdateResultPath = path.join(stateRoot, "worker-update-result.json")
 const workerOnlinePath = path.join(stateRoot, "worker-online.json");
 const outboxPath = path.join(stateRoot, "worker-outbox-v1.json");
 const lock = acquireLock(lockPath);
+const pacer = new TransferPacer();
+const resultDelivery = new ResultDelivery({ pacer, stateRoot, serverHttpUrl: config.serverHttpUrl, workerId: config.workerId, send: sendNow, retain: send, log });
+let deliveryEnabled = false;
+const deliverySweep = setInterval(() => resultDelivery.tick(), 60_000);
+deliverySweep.unref();
 const nodeTransfers = new NodeTransferEndpoint(stateRoot, config.serverHttpUrl);
 const rolloutSizes = new RolloutSizes(codexHome);
 const activeRuns = new Map<string, ActiveRun>();
@@ -128,6 +134,7 @@ function connect(): void {
   });
   socket.on("close", (code, reason) => {
     authenticated = false;
+    resultDelivery.disconnect();
     if (heartbeat) clearInterval(heartbeat);
     heartbeat = null;
     log(`connection closed (${code} ${reason.toString() || "no reason"}); reconnecting`);
@@ -157,7 +164,9 @@ async function handle(message: ServerMessage): Promise<void> {
     reconnectDelay = 1_000;
     if (message.workerId !== config.workerId) throw new Error("server returned a different worker id");
     if (message.migrationOnly) { sendNow({ type: "heartbeat", activeJobs: [...activeRuns.keys()] }); return; }
+    deliveryEnabled = message.resultDelivery === 1;
     flushOutbox();
+    if (deliveryEnabled) resultDelivery.connect();
     const release = workerRelease();
     writeJsonAtomically(workerOnlinePath, { version: release.version, ref: release.ref, commit: release.commit, authenticatedAt: new Date().toISOString() });
     sendPendingWorkerUpdateResult();
@@ -170,6 +179,13 @@ async function handle(message: ServerMessage): Promise<void> {
       send({ type: "heartbeat", activeJobs: [...activeRuns.keys()], retainedJobs: retainedRunIds(stateRoot) });
     }, Math.max(5_000, message.heartbeatIntervalMs));
     log("authenticated and online");
+    return;
+  }
+  if (message.type === "result_request" || message.type === "result_grant" || message.type === "result_release") {
+    if (message.type === "result_request" && activeRuns.has(message.jobId) && !resultDelivery.has(message.jobId)) return;
+    if (authenticated && deliveryEnabled && !workerUpdateStarting) {
+      await resultDelivery.control(message).catch(() => log("结果回传记录暂时无法更新 " + message.jobId));
+    }
     return;
   }
   if (message.type === "run_release") {
@@ -247,7 +263,7 @@ async function handle(message: ServerMessage): Promise<void> {
     return;
   }
   if (message.type === "codex_upgrade") {
-    if (activeRuns.size > 0 || activeTitleAgents.size > 0 || nodeTransfers.activeCount > 0) {
+    if (activeRuns.size > 0 || activeTitleAgents.size > 0 || resultDelivery.activeCount > 0 || nodeTransfers.activeCount > 0) {
       send({ type: "codex_upgrade_result", requestId: message.requestId, ok: false, message: "目标机器仍有任务执行，暂不能升级 Codex" });
       return;
     }
@@ -331,16 +347,12 @@ async function fetchProjectFile(message: Extract<ServerMessage, { type: "file_fe
   try {
     const file = resolveReadableFile(message.projectRoot, message.path);
     resolvingPath = false;
-    const response = await uploadFile(
+    await uploadUntrackedFile(pacer,
       `${config.serverHttpUrl}/api/remote-worker-files/fetch/${encodeURIComponent(message.requestId)}`,
       message.transferToken,
       file.path,
       file.name,
     );
-    if (!response.ok) {
-      const detail = await response.text().catch(() => "");
-      throw new Error(`文件回传失败（${response.status}）${detail ? `：${detail.slice(0, 200)}` : ""}`);
-    }
     send({ type: "file_fetch_result", requestId: message.requestId, ok: true });
   } catch (error) {
     send({ type: "file_fetch_result", requestId: message.requestId, ok: false,
@@ -368,6 +380,7 @@ async function steerRun(message: Extract<ServerMessage, { type: "steer" }>): Pro
         destination,
         attachment.size,
         run.controller.signal,
+        pacer,
       ).catch((error) => {
         throw new Error(`补充附件下载失败：${attachment.name}（${error instanceof Error ? error.message : String(error)}）`);
       });
@@ -387,13 +400,14 @@ async function steerRun(message: Extract<ServerMessage, { type: "steer" }>): Pro
 }
 
 async function startRun(request: RunRequest): Promise<void> {
-  if (activeRuns.has(request.jobId)) return;
+  if (activeRuns.has(request.jobId) || resultDelivery.has(request.jobId)) return;
+  const deliveryId = deliveryEnabled ? request.resultDeliveryId : undefined;
   if (workerUpdateStarting) { sendEvent(request.jobId, { type: "failed", message: "Worker 已进入升级准备阶段，请等待节点重连" }); return; }
   if (!hasCapacity(activeRuns.size, config.capacity)) { sendEvent(request.jobId, { type: "failed", message: "远程电脑并发容量已满" }); return; }
   const controller = new AbortController();
   const isGemini = engineForModel(request.selection.model) === "antigravity";
   const previousAttempt = readRunAttempt(stateRoot, request.jobId);
-  const run: ActiveRun = { request, controller, changedFiles: new Set(previousAttempt?.changedFiles) };
+  const run: ActiveRun = { request, controller };
   let completedEvent: Extract<WorkerEvent, { type: "completed" }> | undefined;
   let deferredFailure: Extract<WorkerEvent, { type: "failed" }> | undefined;
   activeRuns.set(request.jobId, run);
@@ -417,6 +431,7 @@ async function startRun(request: RunRequest): Promise<void> {
         destination,
         attachment.size,
         controller.signal,
+        pacer,
       ).catch((error) => {
         throw new Error(`附件下载失败：${attachment.name}（${error instanceof Error ? error.message : String(error)}）`);
       });
@@ -427,9 +442,10 @@ async function startRun(request: RunRequest): Promise<void> {
     const generatedImagesBefore = previousAttempt ? new Map(previousAttempt.images) : generatedImagesBeforeThreadId
       ? await snapshotGeneratedImages(codexHome, generatedImagesBeforeThreadId)
       : new Map<string, string>();
-    const persistAttempt = () => saveRunAttempt(stateRoot, request.jobId, { changedFiles: [...run.changedFiles],
+    // Keep the checkpoint readable by older Workers. Managed outputs survive
+    // a capacity retry, so no project path list needs rewriting on each edit.
+    saveRunAttempt(stateRoot, request.jobId, { changedFiles: [],
       imageThreadId: generatedImagesBeforeThreadId, images: [...generatedImagesBefore] });
-    persistAttempt();
     let generatedImageThreadId = request.codexThreadId;
     if (geminiRuntime) ensureAntigravityMcpConfig(geminiRuntime.home, fileURLToPath(new URL("./platform-mcp.js", import.meta.url)));
     run.execution = geminiRuntime ? startAntigravityTurn({
@@ -445,7 +461,6 @@ async function startRun(request: RunRequest): Promise<void> {
       onThreadStarted: (threadId) => sendEvent(request.jobId, { type: "thread_started", threadId }),
       onContextUsage: (usage) => sendEvent(request.jobId, { type: "context_usage", usage }),
       onProgress: (payload) => sendEvent(request.jobId, { type: "progress", payload }),
-      onChangedFile: (filePath) => { run.changedFiles.add(filePath); persistAttempt(); },
     }) : new CodexExecution({
       cwd: projectRoot, threadId: request.codexThreadId, prompt: turnInput.prompt,
       imagePaths: turnInput.imagePaths, model: request.selection.model, reasoningEffort: request.selection.reasoningEffort,
@@ -461,21 +476,26 @@ async function startRun(request: RunRequest): Promise<void> {
       onContextUsage: (usage) => sendEvent(request.jobId, { type: "context_usage", usage }),
       onQuotaUsage: (usage) => sendEvent(request.jobId, { type: "quota_usage", usage }),
       onProgress: (payload) => sendEvent(request.jobId, { type: "progress", payload }),
-      onChangedFile: (filePath) => { run.changedFiles.add(filePath); persistAttempt(); },
     });
     const finalResponse = await run.execution.result;
-    const changed = await uploadChangedFiles(run, projectRoot, directories.outputs);
-    const generated = !isGemini && !changed.hasUploadedImage && generatedImageThreadId
-      ? await collectGeneratedImages(
-        codexHome,
-        generatedImageThreadId,
-        generatedImagesBeforeThreadId === generatedImageThreadId ? generatedImagesBefore : new Map(),
-        async (realPath, name) => uploadResultFile(run, realPath, name),
-        { maximumFiles: Math.max(0, REMOTE_TRANSFER_MAX_FILES_PER_JOB - changed.uploaded), maximumTotalBytes: Math.max(0, REMOTE_TRANSFER_MAX_TOTAL_BYTES_PER_JOB - changed.uploadedBytes) },
-      )
-      : { uploaded: 0, omitted: [] };
-    const omittedArtifacts = [...changed.omitted, ...generated.omitted].slice(0, 100);
-    completedEvent = { type: "completed", finalResponse, omittedArtifacts };
+    const collect = async (take: (file: string, name: string) => Promise<void>) => {
+      const changed = await collectChangedFiles(projectRoot, [], take, { managedOutputRoot: directories.outputs });
+      const generated = !isGemini && !changed.hasUploadedImage && generatedImageThreadId
+        ? await collectGeneratedImages(codexHome, generatedImageThreadId,
+          generatedImagesBeforeThreadId === generatedImageThreadId ? generatedImagesBefore : new Map(), take,
+          { maximumFiles: Math.max(0, REMOTE_TRANSFER_MAX_FILES_PER_JOB - changed.uploaded),
+            maximumTotalBytes: Math.max(0, REMOTE_TRANSFER_MAX_TOTAL_BYTES_PER_JOB - changed.uploadedBytes) })
+        : { uploaded: 0, omitted: [] };
+      return [...changed.omitted, ...generated.omitted].slice(0, 100);
+    };
+    if (deliveryId) {
+      await resultDelivery.capture(request.jobId, deliveryId, finalResponse, controller.signal, collect);
+    } else {
+      // Compatibility with a rolled-back gateway. Legacy PUT has no receipt
+      // ledger and therefore must never be automatically replayed.
+      const omittedArtifacts = await collect((realPath, name) => uploadResultFile(run, realPath, name));
+      completedEvent = { type: "completed", finalResponse, omittedArtifacts };
+    }
   } catch (error) {
     const cancelled = controller.signal.aborted || (error instanceof Error && error.name === "AbortError");
     deferredFailure = { type: "failed", message: cancelled ? "任务已停止" : error instanceof Error ? error.message : "远程任务失败", cancelled };
@@ -491,59 +511,18 @@ async function startRun(request: RunRequest): Promise<void> {
   }
 }
 
-async function uploadChangedFiles(run: ActiveRun, projectRoot: string, managedOutputRoot: string): Promise<{ uploaded: number; uploadedBytes: number; hasUploadedImage: boolean; omitted: OmittedArtifact[] }> {
-  const result = await collectChangedFiles(projectRoot, run.changedFiles, async (realPath, name) => {
-    await uploadResultFile(run, realPath, name);
-  }, { managedOutputRoot });
-  return result;
-}
-
 async function uploadResultFile(run: ActiveRun, realPath: string, name: string): Promise<void> {
-  const response = await uploadFile(
+  await uploadUntrackedFile(pacer,
     `${config.serverHttpUrl}/api/remote-worker-files/${encodeURIComponent(run.request.jobId)}/output`,
     run.request.transferToken,
     realPath,
     name,
-  );
-  if (!response.ok) throw new Error(`结果文件上传失败：${name} (${response.status})`);
+    run.controller.signal,
+  ).catch(error => {
+    throw new Error(`结果文件上传失败：${name}（${error instanceof Error ? error.message : "传输失败"}）`);
+  });
 }
 
-
-async function downloadFile(url: string, transferToken: string, destination: string, expectedSize: number, signal: AbortSignal): Promise<{ size: number; sha256: string }> {
-  if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > REMOTE_TRANSFER_MAX_FILE_BYTES) throw new Error("附件声明大小无效");
-  const response = await fetch(url, {
-    headers: { authorization: `Bearer ${transferToken}`, "accept-encoding": "identity" },
-    signal,
-  });
-  if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
-  const declared = response.headers.get("content-length");
-  if (!declared || !/^(?:0|[1-9]\d*)$/.test(declared) || Number(declared) !== expectedSize) throw new Error("Content-Length 与附件清单不一致");
-  const temporary = path.join(path.dirname(destination), `${crypto.randomUUID()}.part`);
-  let size = 0;
-  const hash = crypto.createHash("sha256");
-  const counter = new Transform({
-    transform(chunk: Buffer | string, encoding, callback) {
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
-      size += bytes.length;
-      if (size > expectedSize) { callback(new Error("实际附件超过声明大小")); return; }
-      hash.update(bytes);
-      callback(null, bytes);
-    },
-  });
-  try {
-    await pipeline(
-      Readable.from(response.body as unknown as AsyncIterable<Uint8Array>),
-      counter,
-      fs.createWriteStream(temporary, { flags: "wx", mode: 0o600 }),
-    );
-    if (size !== expectedSize) throw new Error("实际附件大小与声明不一致");
-    await fs.promises.rename(temporary, destination);
-    return { size, sha256: hash.digest("hex") };
-  } catch (error) {
-    await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
-    throw error;
-  }
-}
 
 function sendEvent(jobId: string, event: Extract<WorkerMessage, { type: "event" }>["event"]): void { send({ type: "event", jobId, event }); }
 async function refreshRuntime(checkLatest: boolean, requestId?: string, forceLatest = false): Promise<void> {
@@ -599,7 +578,7 @@ function sendNow(message: WorkerMessage): void {
 function flushOutbox(): void {
   if (!authenticated || socket?.readyState !== WebSocket.OPEN) return;
   try {
-    const flushed = outbox.flush(sendNow);
+    const flushed = outbox.flushBeforeFreshHeartbeat(sendNow);
     if (flushed) log(`replayed ${flushed} durable outbox message${flushed === 1 ? "" : "s"}`);
   } catch (error) { log(`durable outbox replay failed: ${error instanceof Error ? error.message : String(error)}`); }
 }
@@ -641,7 +620,7 @@ async function beginWorkerUpdate(message: Extract<ServerMessage, { type: "worker
     send({ type: "worker_update_ack", requestId: message.requestId, accepted: false, message: "节点尚未安装独立更新计划任务" });
     return;
   }
-  if (workerUpdateStarting || activeRuns.size > 0 || activeTitleAgents.size > 0 || nodeTransfers.activeCount > 0) {
+  if (workerUpdateStarting || activeRuns.size > 0 || activeTitleAgents.size > 0 || resultDelivery.activeCount > 0 || nodeTransfers.activeCount > 0) {
     send({ type: "worker_update_ack", requestId: message.requestId, accepted: false, message: "节点仍有任务执行或升级已经开始" });
     return;
   }

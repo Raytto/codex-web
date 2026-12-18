@@ -1,3 +1,4 @@
+import { coldFixtureClock } from './cold-fixture-clock.js';
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -528,7 +529,7 @@ test("reader normalized resources round-trip through the encrypted cold-storage 
       dataRoot, tenantRoot, databasePath: path.join(dataRoot, "codex-web.sqlite"),
       age: fakeAge(tools), aliyunpan: fakeAliyun(tools, cloud), ageRecipient, ageIdentity,
       relayDir: path.join(root, "relay"), downloadDir: path.join(root, "downloads"),
-      isolationRoot: path.join(root, "isolated"), readerIsolationRoot: path.join(root, "reader-isolated"), driveId: "test-drive",
+      isolationRoot: path.join(root, "isolated"), readerIsolationRoot: path.join(root, "reader-isolated"), driveId: "test-drive", retryWait: coldFixtureClock(context),
       readerOwnerUid: process.getuid?.(), readerOwnerGid: process.getgid?.(),
     };
     const archived = archiveReaderVersion(roots, fixture.version.id, 15);

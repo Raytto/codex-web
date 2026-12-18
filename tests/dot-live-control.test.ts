@@ -7,6 +7,11 @@ import { VoiceTranscripts } from '../server/voice-transcripts.js';
 import { VoiceRecovery } from '../src/voice-recovery.js';
 import { getEncoding } from 'js-tiktoken';
 
+// One independent reference tokenizer per test process. Do not verify the
+// application's token limit using its own truncation implementation.
+let reference: ReturnType<typeof getEncoding> | undefined;
+const countTokens = (text: string) => (reference ??= getEncoding('o200k_base')).encode(text).length;
+
 const calls:any[]=[];test.afterEach(()=>{for(const c of calls.splice(0)){c.ended=true;clearInterval(c.outputTimer);clearInterval(c.inputTimer);clearTimeout(c.textTimer);for(const t of c.delegationTimers)clearTimeout(t);}});
 function fixture() {
   const browser=new EventEmitter(),sent:any[]=[],upstream:any[]=[],records:any[]=[],writes:any[]=[];
@@ -29,7 +34,7 @@ test('prepared dialogue instructions stay on ordinary interruptions without repl
  stopped.receive({type:'interrupt',recoveryId:1,reason:'stop_audio'});
  const instruction=(f:ReturnType<typeof fixture>)=>f.upstream.find(e=>e.type==='session.instructions.append').content;
  assert.equal(instruction(ordinary),CONVERSATION_VOICE_INTERRUPTION_INSTRUCTIONS);
- assert.ok(getEncoding('o200k_base').encode(instruction(ordinary)).length<=480);
+ assert.ok(countTokens(instruction(ordinary))<=480);
  assert.doesNotMatch(instruction(dot),/prepared documents/);
  assert.match(instruction(dot),/application receipt/);
  assert.match(instruction(stopped),/Listen for a new request/);
@@ -82,15 +87,17 @@ for (const reason of ['interruption', 'output_congestion', 'transport_delay', 'c
     assert.equal(f.c.recoveryTimes.length,0);
   });
 }
-test('pending delegation survives physical recovery without early acceptance or cancellation',async()=>{
+test('pending delegation survives physical recovery without early acceptance or cancellation',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'], now:Date.now()});
   const f=fixture();let delegates=0;f.c.scope.delegate=async()=>{delegates++;return {mode:'queued_next_turn'};};
   f.event({type:'session.delegation.created',delegation:{id:'old-task'}});
   assert.equal(f.c.delegationTimers.size,1);assert.ok(!f.upstream.some(e=>String(e.content).includes('交由')));
   f.receive({type:'resync',recoveryId:1,reason:'transport_lost'});assert.equal(f.c.delegationTimers.size,1);
   f.finish();await new Promise(r=>setImmediate(r));f.receive({type:'resume_audio',recoveryId:1});
-  await new Promise(r=>setTimeout(r,1450));assert.equal(delegates,0,'a stalled microphone must not be mistaken for a finished request');
+  t.mock.timers.tick(1300);await f.c.delegating;assert.equal(delegates,0,'a stalled microphone must not be mistaken for a finished request');
   f.receive({type:'audio',callId:'new',recoveryId:1,captureSeq:0,audio:'AAAAAA=='});
-  await new Promise(r=>setTimeout(r,600));assert.equal(delegates,1);
+  t.mock.timers.tick(499);await f.c.delegating;assert.equal(delegates,0);
+  t.mock.timers.tick(1);await f.c.delegating;assert.equal(delegates,1);
   assert.ok(f.upstream.every(e=>!String(e.type).includes('cancel')));
 });
 test('timestamped overlapping fragments are grouped in event order, not fixed role order',()=>{
@@ -164,24 +171,27 @@ test('microphone frames are retained only during the short fixture window, not a
  f.receive({type:'speech',callId:'old',active:false,endCaptureSeq:4});f.c.continueOutput();
  assert.equal(f.upstream.filter(e=>e.type==='session.output_audio.fixture.play').length,1);
 });
-test('delegation waits for the captured utterance end, not an empty never-ending silence stream',async()=>{
+test('delegation waits for the captured utterance end, not an empty never-ending silence stream',async t=>{
+  t.mock.timers.enable({apis:['Date','setTimeout'], now:Date.now()});
  const f=fixture();let n=0;f.c.scope.delegate=async()=>{n++;return {mode:'queued_next_turn'};};
  f.c.inputHeld=true;for(let i=1;i<=8;i++)f.receive({type:'audio',callId:'old',recoveryId:0,captureSeq:i,audio:'AAAAAA=='});
  f.receive({type:'speech',callId:'old',active:false,endCaptureSeq:4});f.c.speechChangedAt=0;f.event({type:'session.delegation.created',delegation:{id:'watermark'}});
- await new Promise(r=>setTimeout(r,1400));assert.equal(n,0);
+ t.mock.timers.tick(1300);await f.c.delegating;assert.equal(n,0);
  f.c.inputHeld=false;for(let i=0;i<4;i++)f.c.drainInput();f.c.lastAudioAt=Date.now();
- await new Promise(r=>setTimeout(r,550));assert.equal(n,1);assert.equal(f.c.inputFrames.length,4);
+ t.mock.timers.tick(499);await f.c.delegating;assert.equal(n,0);
+ t.mock.timers.tick(1);await f.c.delegating;assert.equal(n,1);assert.equal(f.c.inputFrames.length,4);
 });
 
-test('repeated marker holds recover pacing during verified trailing silence without dropping speech or bursting',()=>{
+test('repeated marker holds recover pacing during verified trailing silence without dropping speech or bursting',t=>{
+ t.mock.timers.enable({apis:['Date'],now:1000000});
  const f=fixture(),silence=Buffer.alloc(4800).toString('base64'),speech=Buffer.alloc(4800);for(let i=0;i<speech.length;i+=2)speech.writeInt16LE(2000,i);
  let seq=0;
  for(let round=0;round<15;round++){
   f.receive({type:'speech',callId:'old',active:true});f.c.inputHeld=true;
-  for(let i=0;i<10;i++){f.receive({type:'audio',callId:'old',recoveryId:0,captureSeq:++seq,audio:speech.toString('base64')});if(i===3)f.c.inputHeld=false;f.c.drainInput();}
+  for(let i=0;i<10;i++){t.mock.timers.tick(100);f.receive({type:'audio',callId:'old',recoveryId:0,captureSeq:++seq,audio:speech.toString('base64')});if(i===3)f.c.inputHeld=false;f.c.drainInput();}
   f.receive({type:'speech',callId:'old',active:false,endCaptureSeq:seq});
   for(let i=0;i<20;i++){
-   const n=f.upstream.filter(e=>e.type==='session.input_audio.append').length;
+   t.mock.timers.tick(100);const n=f.upstream.filter(e=>e.type==='session.input_audio.append').length;
    f.receive({type:'audio',callId:'old',recoveryId:0,captureSeq:++seq,audio:silence});f.c.drainInput();
    assert.ok(f.upstream.filter(e=>e.type==='session.input_audio.append').length-n<=1,'no input-rate burst');
   }
@@ -219,7 +229,7 @@ test('long multilingual background context fits the Live append budget and retai
  const f=fixture();f.c.gateway.store.db={getSession:()=>({})};f.c.scope.reconcile=()=>{};
  f.c.scope.events=()=>[{seq:1,kind:'message_assistant',content:JSON.stringify({sourceId:'owned-result',content:'后台图片说明与中文结果。'.repeat(400)})}];
  f.c.tick();const sent=f.upstream.filter(e=>e.type==='session.thinking.append');assert.equal(sent.length,1);
- assert.ok(getEncoding('o200k_base').encode(sent[0].content).length<=480);
+ assert.ok(countTokens(sent[0].content)<=480);
  assert.match(sent[0].content,/message_assistant/);assert.match(sent[0].content,/owned-result/);
 });
 
@@ -242,7 +252,7 @@ test('verified voice result speaks once for its original delegation after a dupl
  for(const key of ['speechChangedAt','latestInputAt','latestOutputAt']){f.c[key]=Date.now();f.c.tick();assert.equal(f.c.lastSeq,0,key);f.c[key]=0;}
  f.c.tick();f.c.tick();
  const spoken=f.upstream.filter(e=>e.type==='session.commentary.append');assert.equal(spoken.length,1);assert.equal(spoken[0].delegation_id,'original');
- assert.match(spoken[0].content,/ORCHID-73/);assert.ok(getEncoding('o200k_base').encode(spoken[0].content).length<=480);
+ assert.match(spoken[0].content,/ORCHID-73/);assert.ok(countTokens(spoken[0].content)<=480);
  assert.equal(f.upstream.filter(e=>e.type==='session.thinking.append').length,0);
 });
 test('a rejected prepared-context lookup returns a direct reply cue rather than a false work receipt',async()=>{
@@ -257,7 +267,7 @@ test('caller no-work rejection continues direct dialogue without a false queue r
  const open=fixture(),muted=fixture();muted.c.muted=true;
  for(const f of [open,muted]){f.c.scope.delegate=async()=>({mode:'conversation_only',message:'当前要求不创建后台工作，继续直接对话；已有任务不受影响。'});f.event({type:'session.delegation.created',delegation:{id:'conversation-only'}});}
  await new Promise(r=>setTimeout(r,1450));
- const reply=open.upstream.find(e=>e.type==='session.commentary.append');assert.equal(reply?.delegation_id,'conversation-only');assert.match(reply.content,/No backend request was sent/);assert.match(reply.content,/Existing accepted work is unaffected/);assert.doesNotMatch(reply.content,/Application receipt only/);assert.ok(getEncoding('o200k_base').encode(reply.content).length<=480);
+ const reply=open.upstream.find(e=>e.type==='session.commentary.append');assert.equal(reply?.delegation_id,'conversation-only');assert.match(reply.content,/No backend request was sent/);assert.match(reply.content,/Existing accepted work is unaffected/);assert.doesNotMatch(reply.content,/Application receipt only/);assert.ok(countTokens(reply.content)<=480);
  assert.ok(open.sent.some(e=>e.type==='execution'&&e.mode==='conversation_only'));assert.equal(muted.upstream.filter(e=>e.type==='session.commentary.append').length,0);assert.ok(muted.upstream.some(e=>e.type==='session.thinking.append'));
 });
 test('results from a previous physical session use general context, while progress and legacy data stay quiet',()=>{
@@ -399,13 +409,13 @@ test('interruption recovery context stays under the Live append budget even with
  f.c.speechActive=false;f.c.continueOutput();const gate=f.c.fence;
  f.event({type:'session.output_audio.fixture.played',client_event_id:gate.fixtureId});f.event({type:'session.output_audio.delta',delta:gate.marker.toString('base64')});
  const content=f.upstream.find(e=>e.type==='session.commentary.append').content;
- assert.ok(getEncoding('o200k_base').encode(content).length<=480);
+ assert.ok(countTokens(content)<=480);
 });
 
 test('a technical interruption cannot take the floor from a caller who explicitly has more to say',()=>{
  const f=fixture();f.c.callerFloor.holding=true;f.receive({type:'interrupt',recoveryId:1,reason:'capture_delay'});
  const content=f.upstream.find(e=>e.type==='session.instructions.append').content;assert.match(content,/retains the floor/);assert.match(content,/no question or substantive answer until handover/);
- assert.ok(getEncoding('o200k_base').encode(content).length<=480);
+ assert.ok(countTokens(content)<=480);
 });
 
 test('caller handover cannot truncate an answer already started before late input captions settle',()=>{
@@ -421,4 +431,40 @@ test('caller handover cannot truncate an answer already started before late inpu
  f.event({type:'session.output_transcript.delta',delta:'具体的时刻，会是哪一刻？'});
  f.event({type:'session.output_audio.delta',delta:Buffer.alloc(4800,30).toString('base64')});
  assert.equal(f.sent.filter(e=>e.type==='audio').length,2);assert.equal(f.c.suppressed,false);assert.equal(f.startCount(),0);
+});
+
+
+test('a delayed proxy cannot flush concurrent frames and a recoverable rate error keeps the browser attached',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:1000000});
+ const f=fixture();
+ const pcm=Buffer.alloc(4800,23).toString('base64');
+ for(let i=1;i<=20;i++)f.receive({type:'audio',callId:'old',recoveryId:0,captureSeq:i,audio:pcm});
+ assert.equal(f.c.inputFrames.length,19);
+ for(let i=0;i<19;i++){t.mock.timers.tick(100);f.c.drainInput();}
+ assert.equal(f.upstream.filter(e=>e.type==='session.input_audio.append').length,20);
+ f.event({type:'error',error:{code:'input_audio_rate_limit_exceeded'}});
+ assert.equal(f.c.ended,false);
+ assert.equal(f.sent.filter(e=>e.type==='resync_required').length,1);
+ f.receive({type:'resync',reason:'upstream_unresponsive',recoveryId:1});
+ f.finish();await new Promise(r=>setImmediate(r));f.receive({type:'resume_audio',recoveryId:1});
+ assert.equal(f.startCount(),1);
+ assert.equal(f.c.started,true);
+});
+
+test('20-minute gateway rollover takes a quiet boundary and rejects old output after rebind',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:1000000});
+ const f=fixture();
+ f.c.gateway.store.db={getSession:()=>true};
+ Object.assign(f.c.scope,{reconcile:()=>{},events:()=>[]});
+ t.mock.timers.tick(1200001);f.c.lastInput=Date.now();f.c.speechActive=true;f.c.tick();
+ assert.equal(f.c.recoveryPending,false);
+ f.c.speechActive=false;f.c.speechChangedAt=Date.now();f.c.tick();
+ assert.equal(f.c.recoveryPending,false);
+ t.mock.timers.tick(3501);f.c.tick();f.c.tick();
+ assert.equal(f.sent.filter(e=>e.type==='resync_required'&&e.reason==='context_rotation').length,1);
+ f.receive({type:'resync',reason:'context_rotation',recoveryId:1});
+ f.finish();await new Promise(r=>setImmediate(r));f.receive({type:'resume_audio',recoveryId:1});
+ f.c.event({type:'session.output_audio.delta',delta:'AAAA'},1);
+ assert.equal(f.sent.filter(e=>e.type==='audio').length,0);
+ assert.equal(f.startCount(),1);
 });

@@ -1,3 +1,4 @@
+import { heavySample } from './verification-samples.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -60,9 +61,16 @@ test('an Agent-maintained mapping can select built-ins once without breaking rec
 });
 test('token budget retains sources, facts at both ends and explicit truncation',t=>{
   const f=fixture(t);const sources=[];
-  for(let i=0;i<8;i++){f.write(`${i}.md`,'START_FACT\n'+('正文内容测量 '.repeat(1000))+'\nEND_NEXT_QUESTION');sources.push({path:`${i}.md`,maxTokens:2000});}
+  // Keep eight independent documents and force both per-source and aggregate
+  // clipping. The base run stays just above the combined 4800-token ceiling.
+  const long = heavySample('voice');
+  const maxTokens = long ? 2000 : 600;
+  for(let i=0;i<8;i++){f.write(`${i}.md`,'START_FACT\n'+('正文内容测量 '.repeat(long ? 1000 : 200))+'\nEND_NEXT_QUESTION');sources.push({path:`${i}.md`,maxTokens});}
   f.config(sources);const result=loadVoiceProjectContext(f.root,'life');assert.equal(result.sources.length,8);
-  assert.ok(getEncoding('o200k_base').encode(JSON.stringify(result)).length<=4800);
+  const tokenizer = getEncoding('o200k_base');
+  assert.ok(tokenizer.encode(JSON.stringify(result)).length<=4800);
+  assert.ok(result.sources.some(s => tokenizer.encode(s.content).length < maxTokens * .9),
+    'the aggregate limit must shrink at least one already clipped source');
   for(const s of result.sources){assert.equal(s.truncated,true);assert.match(s.content,/START_FACT/);assert.match(s.content,/END_NEXT_QUESTION/);assert.equal(s.sha256.length,64);}
 });
 test('host bridge resolves owned active conversation project from its database, never caller paths',t=>{

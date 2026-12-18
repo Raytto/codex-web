@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { installConversationOwnership } from "./workflow-conversation.js";
 import type { DatabaseSync } from "node:sqlite";
 
 export type WorkflowState = "queued" | "active" | "blocked" | "closing" | "completed" | "aborted";
@@ -85,32 +86,8 @@ export class WorkflowStore {
           SELECT id FROM wake_plans WHERE conversation_id=NEW.conversation_id AND state<>'armed');
       END;
     `);
-    const attach = (table: string, kind: string, suffix: string, timing: string, condition: string) => sql.exec(`
-      CREATE TRIGGER IF NOT EXISTS workflow_attach_${suffix} AFTER ${timing} ON ${table} ${condition}
-      BEGIN
-        DELETE FROM workflow_conversations WHERE conversation_id=NEW.conversation_id AND workflow_id IN (SELECT id FROM workflows WHERE state IN ('completed','aborted'));
-        INSERT INTO workflows(id,user_id,title,created_at,updated_at)
-          SELECT lower(hex(randomblob(16))),user_id,substr(title,1,160),NEW.created_at,NEW.created_at FROM conversations
-          WHERE id=NEW.conversation_id AND NOT EXISTS(SELECT 1 FROM workflow_conversations WHERE conversation_id=NEW.conversation_id);
-        INSERT OR IGNORE INTO workflow_conversations SELECT NEW.conversation_id,id FROM workflows
-          WHERE seq=last_insert_rowid() AND NOT EXISTS(SELECT 1 FROM workflow_conversations WHERE conversation_id=NEW.conversation_id);
-        INSERT OR IGNORE INTO workflow_entities SELECT '${kind}',NEW.id,workflow_id FROM workflow_conversations WHERE conversation_id=NEW.conversation_id;
-        UPDATE workflows SET state=CASE WHEN state='closing' THEN 'active' ELSE state END, closing_job=NULL, evidence=NULL, revision=revision+1,
-          reason=CASE WHEN state='closing' THEN '收到补充，需重新核验完成条件' ELSE reason END
-          WHERE id=(SELECT workflow_id FROM workflow_entities WHERE kind='${kind}' AND entity_id=NEW.id) AND state<>'closing';
-      END;
-    `);
-    attach("jobs", "job", "job", "INSERT", "");
-    attach("pending_prompts", "pending", "pending", "INSERT", "WHEN NEW.status='queued'");
-    attach("pending_prompts", "pending", "pending_ready", "UPDATE OF status", "WHEN NEW.status='queued' AND OLD.status<>'queued'");
-    // New-conversation continuations inherit the original Job, never become unrelated work.
-    sql.exec(`CREATE TRIGGER IF NOT EXISTS workflow_attach_wake AFTER INSERT ON wake_plans
-      BEGIN
-        INSERT OR REPLACE INTO workflow_conversations SELECT NEW.conversation_id,workflow_id FROM workflow_entities WHERE kind='job' AND entity_id=NEW.created_by_job_id;
-        INSERT INTO workflow_entities SELECT 'wake',NEW.id,workflow_id FROM workflow_conversations WHERE conversation_id=NEW.conversation_id;
-        UPDATE workflows SET state=CASE WHEN state='closing' THEN 'active' ELSE state END,phase='等待续跑',evidence=NULL,closing_job=NULL,revision=revision+1
-          WHERE id=(SELECT workflow_id FROM workflow_entities WHERE kind='wake' AND entity_id=NEW.id);
-      END;
+    installConversationOwnership(sql);
+    sql.exec(`
       CREATE TRIGGER IF NOT EXISTS workflow_claim BEFORE UPDATE OF status ON jobs WHEN NEW.status='running' AND OLD.status<>'running'
       BEGIN
         SELECT CASE WHEN EXISTS(SELECT 1 FROM workflow_validation_waits v JOIN workflow_entities e
@@ -145,7 +122,7 @@ export class WorkflowStore {
       EXISTS(SELECT 1 FROM wake_plans p WHERE p.conversation_id=c.id AND p.state='armed') AS waiting
       FROM conversations c WHERE c.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM workflow_conversations w WHERE w.conversation_id=c.id)
       AND (EXISTS(SELECT 1 FROM jobs j WHERE j.conversation_id=c.id AND j.status IN ('running','queued')) OR
-        EXISTS(SELECT 1 FROM pending_prompts p WHERE p.conversation_id=c.id AND p.status='queued') OR
+        EXISTS(SELECT 1 FROM workflow_accepted_prompts p WHERE p.conversation_id=c.id) OR
         EXISTS(SELECT 1 FROM wake_plans p WHERE p.conversation_id=c.id AND p.state='armed')) ORDER BY c.created_at,c.id`).all() as Array<{id:string;user_id:string;title:string;created_at:string;running:number;waiting:number}>;
     this.sql.exec('BEGIN IMMEDIATE');
     try {
@@ -154,7 +131,7 @@ export class WorkflowStore {
         this.sql.prepare("INSERT INTO workflows(id,user_id,title,state,phase,created_at,updated_at) VALUES(?,?,?,?,?,?,?)").run(id,c.user_id,c.title,held?'blocked':'queued',held?'旧任务待核验/续跑':'排队',c.created_at,new Date().toISOString());
         this.sql.prepare("INSERT INTO workflow_conversations VALUES(?,?)").run(c.id,id);
         this.sql.prepare("INSERT OR IGNORE INTO workflow_entities SELECT 'job',id,? FROM jobs WHERE conversation_id=? AND status IN ('running','queued')").run(id,c.id);
-        this.sql.prepare("INSERT OR IGNORE INTO workflow_entities SELECT 'pending',id,? FROM pending_prompts WHERE conversation_id=?").run(id,c.id);
+        this.sql.prepare("INSERT OR IGNORE INTO workflow_entities SELECT 'pending',id,? FROM workflow_accepted_prompts WHERE conversation_id=?").run(id,c.id);
         this.sql.prepare("INSERT OR IGNORE INTO workflow_entities SELECT 'wake',id,? FROM wake_plans WHERE conversation_id=? AND state='armed'").run(id,c.id);
         this.sql.prepare("INSERT OR IGNORE INTO workflow_runs SELECT id,?,0,0 FROM jobs WHERE conversation_id=? AND status='running'").run(id,c.id);
       }
@@ -203,9 +180,28 @@ export class WorkflowStore {
   get(id: string): WorkflowRow | undefined { return this.sql.prepare("SELECT * FROM workflows WHERE id=?").get(id) as WorkflowRow | undefined; }
   forEntity(kind: string, id: string): WorkflowRow | undefined { return this.sql.prepare("SELECT w.* FROM workflows w JOIN workflow_entities e ON e.workflow_id=w.id WHERE e.kind=? AND e.entity_id=?").get(kind,id) as WorkflowRow | undefined; }
   forConversation(id: string): WorkflowRow | undefined { return this.sql.prepare("SELECT w.* FROM workflows w JOIN workflow_conversations c ON c.workflow_id=w.id WHERE c.conversation_id=?").get(id) as WorkflowRow | undefined; }
+  /** Matching the owner alone is insufficient. A child continuation can
+   * share ownership but its execution cannot receive this conversation's input. */
+  ownsJob(conversationId:string, jobId:string):boolean {
+    return !!this.sql.prepare(`SELECT 1 FROM jobs j JOIN conversations c ON c.id=j.conversation_id
+      JOIN workflow_conversations wc ON wc.conversation_id=c.id
+      JOIN workflows w ON w.id=wc.workflow_id AND w.user_id=c.user_id
+      JOIN workflow_entities e ON e.kind='job' AND e.entity_id=j.id AND e.workflow_id=w.id
+      WHERE j.id=? AND c.id=?`).get(jobId,conversationId);
+  }
+  canContinueAfter(conversationId:string, jobId:string):boolean {
+    return this.ownsJob(conversationId,jobId) && !!this.sql.prepare(`SELECT 1 FROM jobs j
+      JOIN conversations c ON c.id=j.conversation_id JOIN workflow_conversations wc ON wc.conversation_id=c.id
+      JOIN workflows w ON w.id=wc.workflow_id AND w.user_id=c.user_id
+      WHERE j.id=? AND c.id=? AND c.deleted_at IS NULL AND c.archived_at IS NULL AND c.deletion_state='active'
+        AND w.source_key IS NULL AND j.status IN ('completed','failed','cancelled','interrupted')
+        AND NOT EXISTS(SELECT 1 FROM workflow_runs r WHERE r.job_id=j.id AND (r.settled=0 OR r.workflow_id<>w.id))
+        AND NOT EXISTS(SELECT 1 FROM workflow_entities u WHERE u.kind='unsettled' AND u.entity_id=j.id)`)
+      .get(jobId,conversationId);
+  }
   list(userId?: string): WorkflowRow[] { return this.sql.prepare("SELECT * FROM workflows WHERE state NOT IN ('completed','aborted')"+(userId?" AND user_id=?":"")+" ORDER BY priority DESC,seq").all(...(userId?[userId]:[])) as WorkflowRow[]; }
   private admissionQueue(): WorkflowRow[] {
-    return this.sql.prepare("SELECT * FROM workflow_admission_queue WHERE state NOT IN ('completed','aborted') ORDER BY priority DESC,seq").all() as WorkflowRow[];
+    return this.sql.prepare("SELECT * FROM workflow_admission_queue WHERE state IN ('active','blocked','queued','closing') ORDER BY priority DESC,seq").all() as WorkflowRow[];
   }
   /** Read-only, user-scoped explanation; never grants admission or exposes external source keys. */
   waitingFor(conversationId: string): string | null {
@@ -255,29 +251,39 @@ export class WorkflowStore {
        AND NOT EXISTS(SELECT 1 FROM pending_prompts WHERE conversation_id=p.conversation_id)
        AND NOT EXISTS(SELECT 1 FROM jobs WHERE conversation_id=p.conversation_id AND status IN ('running','queued')))`).run();
     this.sql.prepare(`UPDATE workflows SET state='aborted',phase='未开工取消',reason='排队指令已取消',revision=revision+1,updated_at=?
-      WHERE state='queued' AND epoch=0 AND source_key IS NULL
-      AND NOT EXISTS(SELECT 1 FROM workflow_runs r WHERE r.workflow_id=workflows.id)
+      WHERE state='queued' AND source_key IS NULL AND (
+        (epoch=0 AND NOT EXISTS(SELECT 1 FROM workflow_runs r WHERE r.workflow_id=workflows.id))
+        OR EXISTS(SELECT 1 FROM workflow_prior_results h WHERE h.workflow_id=workflows.id AND h.epoch=workflows.epoch))
+      AND NOT EXISTS(SELECT 1 FROM workflow_validation_waits v WHERE v.workflow_id=workflows.id)
       AND NOT EXISTS(SELECT 1 FROM workflow_entities e JOIN jobs j ON e.kind='job' AND j.id=e.entity_id
         WHERE e.workflow_id=workflows.id AND j.status IN ('queued','running'))
       AND NOT EXISTS(SELECT 1 FROM workflow_conversations c WHERE c.workflow_id=workflows.id AND (
-        EXISTS(SELECT 1 FROM pending_prompts p WHERE p.conversation_id=c.conversation_id) OR
+        EXISTS(SELECT 1 FROM workflow_accepted_prompts p WHERE p.conversation_id=c.conversation_id) OR
         EXISTS(SELECT 1 FROM wake_plans p WHERE p.conversation_id=c.conversation_id AND p.state='armed')))`)
       .run(new Date().toISOString());
   }
   block(conversationId: string): string | null { return this.admissionBlock(conversationId)?.label ?? null; }
-  admissionBlock(conversationId:string): {code:'workflow_limit'|'workflow_exit_unverified'|'workflow_closing'|'workflow_paused';label:string}|null {
+  admissionBlock(conversationId:string): {code:'workflow_limit'|'workflow_running'|'workflow_exit_unverified'|'workflow_closing'|'workflow_paused';label:string}|null {
     const w=this.forConversation(conversationId); if(!w) return null;
     if ((this.sql.prepare("SELECT paused FROM workflow_settings WHERE id=1").get() as {paused:number}).paused) return {code:"workflow_paused",label:"修改队列已暂停，等待核查"};
-    if(terminal(w)) return {code:"workflow_limit",label:"原修改已结束，等待新任务登记"};
+    if(terminal(w)) return {code:"workflow_limit",label:"等待本会话下一轮输入"};
     if(w.state==='closing') return {code:"workflow_closing",label:"本项正在核验收尾，尚未释放"};
-    if(this.sql.prepare("SELECT 1 FROM workflow_runs WHERE workflow_id=? AND settled=0 LIMIT 1").get(w.id)) return {code:"workflow_exit_unverified",label:"等待本项上一执行者确认退出"};
-    if (w.state==='queued' && !this.sql.prepare('SELECT 1 FROM workflow_admission_queue WHERE id=?').get(w.id))
-      return {code:"workflow_limit",label:w.phase};
+    const live=this.sql.prepare(`SELECT j.conversation_id,j.status FROM workflow_runs r LEFT JOIN jobs j ON j.id=r.job_id
+      WHERE r.workflow_id=? AND r.settled=0 ORDER BY j.status='running' LIMIT 1`).get(w.id);
+    if(live?.status==='running') return {code:"workflow_running",label:live.conversation_id===conversationId
+      ? "等待本会话当前任务完成" : "同一任务正在其他会话执行，等待该轮完成"};
+    if(live) return {code:"workflow_exit_unverified",label:"上轮退出尚未确认，等待核验"};
+    if (w.state==='queued' && !this.sql.prepare('SELECT 1 FROM workflow_admission_queue WHERE id=?').get(w.id)) {
+      const paused=this.sql.prepare("SELECT 1 FROM workflow_validation_waits WHERE workflow_id=? AND ready=0").get(w.id);
+      return {code:"workflow_limit",label:paused?w.phase:"等待本会话的语音、引导或待发内容就绪"};
+    }
     const n=this.capacity();
     if(w.state==='queued' && n>0){
-      const held=this.admissionQueue().filter(x=>x.state!=='queued');
-      const ahead=this.admissionQueue().filter(x=>x.state==='queued' && (x.priority>w.priority || (x.priority===w.priority && x.seq<w.seq))).length;
-      if(held.length+ahead>=n) return {code:"workflow_limit",label:`等待完整修改任务名额（上限 ${n}；前序尚未验收收尾）`};
+      const slots=this.sql.prepare(`SELECT
+        (SELECT count(*) FROM workflows WHERE state IN ('active','blocked','closing'))
+        + (SELECT count(*) FROM workflow_admission_queue WHERE state='queued'
+          AND (priority>? OR (priority=? AND seq<?))) AS used`).get(w.priority,w.priority,w.seq);
+      if(Number(slots?.used)>=n) return {code:"workflow_limit",label:`等待完整修改任务名额（上限 ${n}；前序尚未验收收尾）`};
     }
     return null;
   }
@@ -319,26 +325,32 @@ export class WorkflowStore {
   hasPending(id: string): boolean {
     if(this.sql.prepare(`SELECT 1 FROM workflow_conversations c WHERE c.workflow_id=? AND (
       EXISTS(SELECT 1 FROM wake_plans p WHERE p.conversation_id=c.conversation_id AND p.state='armed') OR
-      EXISTS(SELECT 1 FROM pending_prompts p WHERE p.conversation_id=c.conversation_id)) LIMIT 1`).get(id))return true;
+      EXISTS(SELECT 1 FROM workflow_accepted_prompts p WHERE p.conversation_id=c.conversation_id)) LIMIT 1`).get(id))return true;
     return Boolean(this.sql.prepare(`SELECT 1 FROM workflow_entities e WHERE e.workflow_id=? AND (
       (e.kind='wake' AND EXISTS(SELECT 1 FROM wake_plans p WHERE p.id=e.entity_id AND p.state='armed')) OR
-      (e.kind='pending' AND EXISTS(SELECT 1 FROM pending_prompts p WHERE p.id=e.entity_id)) OR
+      (e.kind='pending' AND EXISTS(SELECT 1 FROM workflow_accepted_prompts p WHERE p.id=e.entity_id)) OR
       (e.kind='job' AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=e.entity_id AND j.status='queued'))) LIMIT 1`).get(id));
   }
-  /** Only work already belonging to this result blocks completion. Plain queued
-   * inputs are transferred after the closing execution actually succeeds. */
+  /** Read inside the same write transaction as closing and final publication.
+   * User input includes recordings in flight, but excludes unsent file editors. */
+  hasAcceptedInput(id:string):boolean {
+    return !!this.sql.prepare(`SELECT 1 FROM workflow_conversations c WHERE c.workflow_id=? AND (
+      EXISTS(SELECT 1 FROM workflow_accepted_prompts p WHERE p.conversation_id=c.conversation_id) OR
+      EXISTS(SELECT 1 FROM jobs j JOIN workflow_entities e ON e.kind='job' AND e.entity_id=j.id
+        WHERE j.conversation_id=c.conversation_id AND e.workflow_id=c.workflow_id AND j.status='queued')
+    ) LIMIT 1`).get(id);
+  }
   hasCompletionPending(id: string): boolean {
-    return Boolean(this.sql.prepare(`SELECT 1 FROM workflow_conversations c WHERE c.workflow_id=? AND (
+    return this.hasAcceptedInput(id) || Boolean(this.sql.prepare(`SELECT 1 FROM workflow_conversations c WHERE c.workflow_id=? AND (
       EXISTS(SELECT 1 FROM wake_plans p WHERE p.conversation_id=c.conversation_id AND
         (p.state='armed' OR (p.state='triggered' AND (p.pending_prompt_id IS NOT NULL OR
           EXISTS(SELECT 1 FROM jobs j WHERE j.id=p.job_id AND j.status='queued'))))) OR
-      EXISTS(SELECT 1 FROM jobs j JOIN workflow_runs r ON r.job_id=j.id
-        WHERE r.workflow_id=c.workflow_id AND j.status='queued') OR
+      EXISTS(SELECT 1 FROM jobs j WHERE j.conversation_id=c.conversation_id AND j.status='delivering') OR
       EXISTS(SELECT 1 FROM pending_delivery_actions v WHERE v.conversation_id=c.conversation_id
         AND v.steer_state IN ('requested','sending'))
     ) LIMIT 1`).get(id));
   }
-  /** Delivered guidance changes the current scope; simply queueing it does not. */
+  /** A delivery racing the close also changes the revision. */
   invalidateForSteer(conversationId: string): void {
     this.sql.prepare(`DELETE FROM workflow_validation_waits WHERE owner_job IN (
       SELECT j.id FROM jobs j WHERE j.conversation_id=? AND j.status='running')`).run(conversationId);
@@ -347,30 +359,16 @@ export class WorkflowStore {
       WHERE id=(SELECT workflow_id FROM workflow_conversations WHERE conversation_id=?)
       AND state NOT IN ('completed','aborted')`).run(conversationId);
   }
-  private transferQueuedWork(id: string): void {
-    const conversations=this.sql.prepare(`SELECT c.* FROM conversations c JOIN workflow_conversations wc ON wc.conversation_id=c.id
-      WHERE wc.workflow_id=? AND (EXISTS(SELECT 1 FROM pending_prompts p WHERE p.conversation_id=c.id)
-        OR EXISTS(SELECT 1 FROM jobs j WHERE j.conversation_id=c.id AND j.status='queued'))`).all(id) as Array<{id:string;user_id:string;title:string}>;
-    for(const c of conversations){
-      const next=crypto.randomUUID(),now=new Date().toISOString();
-      this.sql.prepare("INSERT INTO workflows(id,user_id,title,created_at,updated_at) VALUES(?,?,?,?,?)").run(next,c.user_id,c.title,now,now);
-      this.sql.prepare("UPDATE workflow_conversations SET workflow_id=? WHERE conversation_id=? AND workflow_id=?").run(next,c.id,id);
-      this.sql.prepare(`UPDATE workflow_entities SET workflow_id=? WHERE workflow_id=? AND (
-        (kind='pending' AND entity_id IN (SELECT id FROM pending_prompts WHERE conversation_id=?)) OR
-        (kind='job' AND entity_id IN (SELECT id FROM jobs WHERE conversation_id=? AND status='queued')))`)
-        .run(next,id,c.id,c.id);
-    }
-  }
   requestClose(jobId:string, revision:number, evidence:unknown): WorkflowRow {
     this.sql.exec('BEGIN IMMEDIATE');
     try {
       const w=this.assertJob(jobId);
       if(w.source_key)throw new Error('外部维护由监督器核验全部子步骤后收尾，验收子任务不能提前释放');
       if(w.revision!==revision)throw new Error('修改状态已变化，请先重新查看 status');
-      if(this.hasCompletionPending(w.id))throw new Error('本任务仍有续跑、重试或正在投递的引导，不能完成');
+      if(this.hasCompletionPending(w.id))throw new Error('本任务仍有续跑、重试、待发、转写或引导未完成。若补充须等本轮退出才能投递，请以“处理中”结束本轮，队列将接续原任务。');
       const e=validateCompletionEvidence(evidence);
       if(e.kind==='safe_abort')throw new Error('取消需由本机受限接口核对用户意图并安全收尾');
-      const required=this.sql.prepare("SELECT instance,request_id,sha FROM workflow_releases WHERE workflow_id=?").all(w.id) as Array<{instance:string;request_id:number;sha:string}>;
+      const required=this.sql.prepare("SELECT instance,request_id,sha FROM workflow_open_releases WHERE workflow_id=?").all(w.id) as Array<{instance:string;request_id:number;sha:string}>;
       for(const item of required) if(!Array.isArray(e.releases) || !e.releases.some(v=>v.instance===item.instance && v.requestId===item.request_id && v.sha===item.sha))throw new Error('完成证据缺少本项已登记的发布回执');
       if(required.length && e.kind!=='deployment')throw new Error('本项涉及发布，必须使用 deployment 验收');
       this.sql.prepare("UPDATE workflows SET state='closing',phase='等待执行退出',reason='',evidence=?,closing_job=?,revision=revision+1,updated_at=? WHERE id=? AND revision=?")
@@ -397,6 +395,14 @@ export class WorkflowStore {
       const w=this.forEntity('job',jobId);
       if(!run || run.settled===1 || !w || terminal(w) || this.sql.prepare("SELECT 1 FROM workflow_entities WHERE kind='unsettled' AND entity_id=?").get(jobId)){this.sql.exec('COMMIT');return;}
       const job=this.sql.prepare("SELECT status FROM jobs WHERE id=?").get(jobId) as {status:string}|undefined;
+      // Attachment delivery does not occupy an executor slot. Preserve the
+      // workflow fence for uncertain execution or a previously submitted close.
+      if (job?.status === "delivering" && (w.state === "closing"
+        || this.sql.prepare("SELECT 1 FROM remote_result_deliveries WHERE job_id=? AND state='waiting'").get(jobId)
+        || this.sql.prepare("SELECT 1 FROM workflow_validation_waits WHERE owner_job=?").get(jobId))) {
+        this.sql.exec("COMMIT");
+        return;
+      }
       this.sql.prepare("UPDATE workflow_runs SET settled=1 WHERE job_id=?").run(jobId);
       const pending=this.hasPending(w.id);
       const live=this.sql.prepare("SELECT 1 FROM workflow_runs WHERE workflow_id=? AND settled=0 LIMIT 1").get(w.id);
@@ -407,15 +413,14 @@ export class WorkflowStore {
         this.sql.prepare("UPDATE workflows SET state='queued',phase=?,reason='',revision=revision+1 WHERE id=?").run(phase,w.id);
       }else if(w.state==='closing' && w.closing_job===jobId && job?.status==='completed' && !this.hasCompletionPending(w.id) && !live){
         this.sql.prepare("UPDATE workflows SET state='completed',phase='完整完成',reason='',revision=revision+1,updated_at=? WHERE id=?").run(new Date().toISOString(),w.id);
-        this.transferQueuedWork(w.id);
       }else if(wait && job?.status!=='completed'){
         this.sql.prepare("DELETE FROM workflow_validation_waits WHERE workflow_id=?").run(w.id);
         this.sql.prepare("UPDATE workflows SET state='blocked',phase='验证挂起前执行未成功退出',revision=revision+1 WHERE id=?").run(w.id);
       }else if(w.source_key && job?.status==='completed'){
         this.sql.prepare("UPDATE workflows SET state='active',phase='外部监督器待验收收尾',revision=revision+1 WHERE id=?").run(w.id);
-      }else if((!pending || w.state==='closing') && job?.status!=='queued'){
+      }else if((!pending || w.state==='closing' || ['failed','cancelled','interrupted'].includes(job?.status ?? '')) && job?.status!=='queued'){
         this.sql.prepare("UPDATE workflows SET state='blocked',phase='待收尾/恢复',reason=?,closing_job=NULL,revision=revision+1,updated_at=? WHERE id=?")
-          .run(job?.status==='completed'?'本轮已结束，尚未提交完整修改完成证据':'本轮失败或停止，修改名额保留',new Date().toISOString(),w.id);
+          .run(job?.status==='completed'||job?.status==='delivering'?'本轮已结束，尚未提交完整修改完成证据':'本轮失败或停止，修改名额保留',new Date().toISOString(),w.id);
       }
       this.sql.exec('COMMIT');
     }catch(e){this.sql.exec('ROLLBACK');throw e;}
@@ -424,7 +429,7 @@ export class WorkflowStore {
     const workflow=this.get(id);if(!workflow)throw new Error('修改任务不存在');
     const runs=this.sql.prepare(`SELECT r.job_id,r.epoch,r.settled,j.status FROM workflow_runs r
       LEFT JOIN jobs j ON j.id=r.job_id WHERE r.workflow_id=? AND r.settled=0 ORDER BY r.job_id`).all(id) as Array<{job_id:string;epoch:number;settled:number;status:string|null}>;
-    const releases=this.sql.prepare('SELECT instance,request_id,sha FROM workflow_releases WHERE workflow_id=?').all(id);
+    const releases=this.sql.prepare('SELECT instance,request_id,sha FROM workflow_open_releases WHERE workflow_id=?').all(id);
     const running=runs.some(r=>r.status==='running');
     const validation=this.sql.prepare('SELECT v.checkpoint,v.ready,p.state AS condition_state,p.deadline_at FROM workflow_validation_waits v JOIN wake_plans p ON p.id=v.wake_id WHERE v.workflow_id=?').get(id);
     const phase=terminal(workflow)?'terminal':running?'executing':runs.length?'exit_unverified'
@@ -451,10 +456,13 @@ export class WorkflowStore {
   cancelQueued(id:string,userId:string): void {
     this.sql.exec('BEGIN IMMEDIATE');
     try{
-      const w=this.get(id);if(!w || w.user_id!==userId || w.state!=='queued' || w.epoch>0)throw new Error('只有尚未开工的修改可直接取消；已开工项需安全收尾');
+      const w=this.get(id);
+      const requeued=w && this.sql.prepare("SELECT 1 FROM workflow_prior_results WHERE workflow_id=? AND epoch=? LIMIT 1").get(w.id,w.epoch);
+      if(!w || w.user_id!==userId || w.state!=='queued' || (w.epoch>0 && !requeued))throw new Error('只有尚未开工的修改可直接取消；已开工项需安全收尾');
       this.sql.prepare("UPDATE jobs SET status='cancelled' WHERE status='queued' AND id IN (SELECT entity_id FROM workflow_entities WHERE workflow_id=? AND kind='job')").run(id);
       this.sql.prepare("UPDATE wake_plans SET state='cancelled' WHERE state='armed' AND id IN (SELECT entity_id FROM workflow_entities WHERE workflow_id=? AND kind='wake')").run(id);
-      this.sql.prepare("DELETE FROM pending_prompts WHERE id IN (SELECT entity_id FROM workflow_entities WHERE workflow_id=? AND kind='pending')").run(id);
+      this.sql.prepare(`DELETE FROM pending_prompts WHERE id IN (SELECT e.entity_id FROM workflow_entities e
+        JOIN workflow_accepted_prompts p ON p.id=e.entity_id WHERE e.workflow_id=? AND e.kind='pending')`).run(id);
       this.sql.prepare("UPDATE workflows SET state='aborted',phase='未开工取消',reason='用户取消',revision=revision+1 WHERE id=?").run(id);
       this.sql.exec('COMMIT');
     }catch(e){this.sql.exec('ROLLBACK');throw e;}
@@ -495,12 +503,11 @@ export class WorkflowStore {
       const w=this.get(id); if(!w || w.revision!==revision || terminal(w) || (w.state==='queued' && !(abort && w.epoch>0)))throw new Error('状态变化、尚未开工或已结束');
       const proof=validateCompletionEvidence(evidence);
       if(abort !== (proof.kind==='safe_abort'))throw new Error('取消与完成的证据类型不一致');
-      const required=this.sql.prepare("SELECT instance,request_id,sha FROM workflow_releases WHERE workflow_id=?").all(id) as Array<{instance:string;request_id:number;sha:string}>;
+      const required=this.sql.prepare("SELECT instance,request_id,sha FROM workflow_open_releases WHERE workflow_id=?").all(id) as Array<{instance:string;request_id:number;sha:string}>;
       if(!abort)for(const item of required)if(proof.kind!=='deployment'||!Array.isArray(proof.releases)||!proof.releases.some(v=>v.instance===item.instance&&v.requestId===item.request_id&&v.sha===item.sha))throw new Error('本项已登记的发布必须全部验收');
       if((abort?this.hasPending(id):this.hasCompletionPending(id)) || this.sql.prepare("SELECT 1 FROM workflow_runs WHERE workflow_id=? AND settled=0").get(id))throw new Error('仍有未结束执行或等待');
       this.sql.prepare("UPDATE workflows SET state=?,phase=?,reason='',evidence=?,revision=revision+1,updated_at=? WHERE id=? AND revision=?")
         .run(abort?'aborted':'completed',abort?'已安全终止':'完整完成',JSON.stringify(evidence),new Date().toISOString(),id,revision);
-      if(!abort)this.transferQueuedWork(id);
       this.sql.exec('COMMIT');return this.get(id)!;
     }catch(e){this.sql.exec('ROLLBACK');throw e;}
   }
@@ -508,7 +515,7 @@ export class WorkflowStore {
     const w=this.forEntity('job',jobId);if(!w)return '';
     const validation=this.sql.prepare("SELECT checkpoint FROM workflow_validation_waits WHERE workflow_id=? AND ready=1").get(w.id);
     const resume=validation ? `恢复验证前核对检查点、原发布编号与当前版本，防止重复发布。检查点 ${String(validation.checkpoint)}\n` : '';
-    return `\n<pp_agent_complete_workflow>\n${resume}只有等待未来验证且独占写入均已退出时，先登记原会话 wake，再用 workflow suspend 提交 wakePlanId、checkpoint、exclusiveWorkFinished=true 和最新 revision。\n完整任务 ${w.id}；容量 ${this.capacity()===-1?'不限':this.capacity()}，Job 结束不释放名额。pp_agent_workflow：status 每次返回 revision 与完成格式；phase 更新阶段，block 记录阻塞。旧线程缺工具时用 node "$PPAGENT_WORKFLOW_CLI" status 或 --json 参数文件，勿输出鉴权环境。等待/补修沿用本任务；未完成须登记真实持久等待或明确阻塞。真实完成后先 status，再 complete 提交当前 revision、功能和收尾证据，最后回复；当前已执行目标验证完成即可报绿色成功；尚未执行的普通排队项独立计算，不使本次结果变为部分完成。complete 后执行成功退出才释放，排队项自动登记为后续任务；本任务续跑、重试和已投递引导仍须完成。停止、失败、超时、缺少 wake 均非完成；禁止不受管后台修改，相关发布/子进程须完成并验收。仅设计授权不实施。\n</pp_agent_complete_workflow>\n`;
+    return `\n<pp_agent_complete_workflow>\n${resume}只有等待未来验证且独占写入均已退出时，先登记原会话 wake，再用 workflow suspend 提交 wakePlanId、checkpoint、exclusiveWorkFinished=true 和最新 revision。\n完整任务 ${w.id}；容量 ${this.capacity()===-1?'不限':this.capacity()}，Job 结束不释放名额。pp_agent_workflow：status 每次返回 revision 与完成格式；phase 更新阶段，block 记录阻塞。旧线程缺工具时用 node "$PPAGENT_WORKFLOW_CLI" status 或 --json 参数文件，勿输出鉴权环境。等待/补修沿用本任务；未完成须登记真实持久等待或明确阻塞。真实完成后先 status，再 complete 提交当前 revision、功能和收尾证据，最后回复；本会话的后续输入、追问、待发和引导均归本任务。收到补充后继续处理，待转写、待投递、排队、续跑、重试或回传未结束时不可报整体成功。新补充会撤销收尾。complete 以后本轮成功退出才释放名额。结束后用户再追问，仍沿用原任务。独立任务由用户另开会话。停止、失败、超时、缺少 wake 均非完成；禁止不受管后台修改，相关发布/子进程须完成并验收。仅设计授权不实施。\n</pp_agent_complete_workflow>\n`;
   }
 }
 export function validateCompletionEvidence(raw: unknown): Record<string,unknown> {

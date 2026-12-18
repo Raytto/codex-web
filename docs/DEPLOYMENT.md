@@ -222,3 +222,19 @@ The base installation commands, low-privilege Compose mounts and empty optional 
 For additive voice-delivery migrations, ordered guidance and footer reply checks, use the [December 8 upgrade checklist](UPGRADE_20261208.md). Default build commands, UID separation, empty optional settings and username/password authentication are unchanged.
 
 For this release’s additive migrations, optional storage activation and functional checks, see [2026-12-13 upgrade / 升级](UPGRADE_20261213.md). Existing environment/Compose defaults remain unchanged.
+
+## 2026-12-18 upgrade / 本轮升级
+
+See [upgrade checks / 升级检查](UPGRADE_20261218.md): preserve instance data and matching rollback revision; title naming now requires an explicit `CWW_CONVERSATION_TITLE_MODEL` (empty disables it). Storage immediate release remains opt-in and is never enabled by an upgrade.
+
+## Local or encrypted storage
+
+**Where do files live?** Local storage is the default. It needs no cloud setup and keeps reads fast and independent of a network connection. For large histories or a small disk, [choose an encrypted archive](STORAGE_LIFECYCLE.md#destination) on your own Aliyun Drive in a dedicated folder. Verified, eligible files can free local space. Restores require connectivity and your decryption key, take time and may incur storage or traffic charges. Keep independent backups in either case.
+
+Skip this step for local storage. For a cloud archive, run `python3 deploy/configure-storage.py --help` on the host and follow the linked procedure to select a directory, check the key pair and rehearse recovery. Retain existing settings and keys on upgrade.
+
+## Upgrade preflight
+
+Check the private `.env` before upgrading. Remove the obsolete `OPENAI_TRANSCRIPTION_PROXY=direct` line or change it to `codex` to avoid startup rejection. Leave keys and models empty for text-only use. OpenAI transcription requires an HTTP(S) proxy origin or, in `codex` mode, both `CODEX_PRIMARY_HTTP_PROXY` and `CODEX_BACKUP_HTTP_PROXY` (HTTP origins with explicit non-default ports). Live accepts its own `CODEX_WEB_LIVE_PROXY_URL` and otherwise needs that pair. Vocabulary review requires the pair in its execution environment. These routes never fall back to a direct connection.
+
+Before rebuilding, check [current migrations](UPGRADE_20261218.md) and keep the original state root. Local-only installations skip storage setup. Use the [host setup](STORAGE_LIFECYCLE.md#destination) only for a new, opt-in encrypted destination. Run `docker compose config --quiet` and verify password login after restart.

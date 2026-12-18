@@ -20,7 +20,7 @@ test('Claude namespace cannot become Codex or Antigravity when login disappears'
  assert.deepEqual(mergeEngineOptions(codex,null,claude).models.map(m=>m.id),['codex-test','claude:sonnet']);
  assert.deepEqual(mergeEngineOptions(codex,claude).models.map(m=>m.id),['codex-test']);
  assert.equal(liveSteeringUnavailableReason({agent_model:'claude:sonnet'}),null);
- assert.match(liveSteeringUnavailableReason({agent_model:'claude:sonnet',reasoning_effort:'high'},{agent_model:'claude:sonnet',reasoning_effort:'low'})!,/队列/);
+ assert.equal(liveSteeringUnavailableReason({agent_model:'claude:sonnet',reasoning_effort:'high'},{agent_model:'claude:sonnet',reasoning_effort:'low'}),null);
 });
 
 test('real schema supports three engines, native resume, account rebinding and unchanged legacy Codex identity',t=>{

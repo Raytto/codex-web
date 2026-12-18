@@ -94,6 +94,8 @@ const [output, version, ref, commit, fileName, sha256, size, posixFileName, posi
 const fs = require("node:fs");
 fs.writeFileSync(output, `${JSON.stringify({
   format: "codex-web-remote-worker-release-manifest-v1",
+  // Targeted hotfix. Subsequent releases resume the normal fleet rollout.
+  ...(version === "1.22.10" ? { manualUpdateOnly: true } : {}),
   version,
   ref,
   commit,

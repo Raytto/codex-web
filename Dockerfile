@@ -39,7 +39,9 @@ RUN mkdir -p /etc/ssl/certs \
     && python3 deploy/claude-code/test_boundary.py && python3 deploy/test_restore_conversation.py
 
 FROM compiled AS build
-RUN node scripts/process-manifests.mjs --prune
+RUN chmod -R a+rX /app/dist /app/skills /app/account-resources \
+    && node scripts/process-manifests.mjs --prune --linux-runtime \
+    && node -e "const s=require('sharp'); s({create:{width:2,height:2,channels:3,background:'red'}}).png().toBuffer().then(b=>s(b).raw().toBuffer()).then(b=>require('node:assert/strict').equal(b.length,12))"
 
 # Worker source/dependencies no longer depend on web-only changes.
 FROM ${NODE_IMAGE} AS worker-dependencies
@@ -94,12 +96,8 @@ COPY python-runtime ./python-runtime
 COPY scripts/codex-runtime.sh scripts/hash-password.mjs \
      scripts/migrate-tenant-permissions.sh scripts/run-python-task.sh \
      scripts/setup-python.sh scripts/start-supervisor.sh ./scripts/
-COPY skills ./skills
-COPY account-resources ./account-resources
-
-# Build artifacts can inherit restrictive source-file modes (notably favicon).
-# The unprivileged runtime user must be able to serve every public asset.
-RUN chmod -R a+rX /app/dist
+COPY --from=build /app/skills ./skills
+COPY --from=build /app/account-resources ./account-resources
 
 ENV NODE_ENV=production \
     HOME=/home/cww \
@@ -109,7 +107,6 @@ ENV NODE_ENV=production \
     TZ=Asia/Shanghai
 
 RUN chmod 0755 scripts/*.sh \
-    && chmod -R a+rX /app/skills /app/account-resources \
     && PYTHON_RUNTIME_ROOT=/opt/cww-python UV_VERSION="$UV_VERSION" ./scripts/setup-python.sh \
     && rm -rf /opt/cww-python/cache \
     && ln -s /app/scripts/codex-runtime.sh /usr/local/bin/codex \

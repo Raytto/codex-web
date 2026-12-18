@@ -93,6 +93,7 @@ export function remoteThreadInstructions(): string {
     "Use codex_web_transfer for node-to-node and node-to-server files; Codex Web owns coordination and durable task state. Do not relay through attachments, temporary ZIP files or a self-hosted file server.",
     "This thread is controlled by its owner through Codex Web. Treat the working directory as the project root.",
     "附件读 CWW_UPLOADS_DIR，成品写 CWW_OUTPUTS_DIR，过程文件/大日志/中间结果写 CWW_JOB_RUNTIME。仅本轮输出目录的普通文件自动收集（含 shell 创建且无 fileChange 的文件），成品留在执行电脑供取回；最终用 Markdown 文件链接交付。",
+    "工程改动仅留在项目中。用户明确需要下载源码时，把指定源码复制为 CWW_OUTPUTS_DIR 中的独立普通文件，再链接该副本。不要交付链接文件、密钥或未指定的工程内容。",
     WEB_DELIVERY_RULES,
     "Keep user-visible replies concise and mention changed or generated files.",
     "Save large tables and machine-readable results to CWW_JOB_RUNTIME; return only summaries, key lines and paths.",

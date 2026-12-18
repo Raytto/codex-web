@@ -4,6 +4,18 @@
 
 This is an **opt-in host integration**, not a service enabled by base Compose. It keeps metadata local, encrypts immutable chunks, verifies remote bytes before isolation, and restores originals before use. Native Codex thread lineage, registered files, reader resources, voice, events and recovery dependencies have separate state. Unknown files are retained conservatively. No cloud identity, age key, backup data or production paths ship with it.
 
+<a id="destination"></a>
+## Choose a destination / 部署时选择存储位置
+
+**文件放在哪里？** 默认全部留在本机，无需配置云盘，读取不依赖外网，日常维护简单。磁盘紧张或历史附件很多时，可以选择加密冷存储，自己指定阿里云盘和专用目录。符合条件的旧文件可在核验后释放本地空间，重新打开时需要网络和解密密钥，恢复有延迟，云容量和流量可能收费。两种方案都要单独备份。
+
+**Where do files live?** Local storage is the default. It needs no cloud setup and keeps reads fast and independent of a network connection. For large histories or a small disk, choose an encrypted archive on your own Aliyun Drive in a dedicated folder. Verified, eligible files can free local space. Restores require connectivity and your decryption key, take time and may incur storage or traffic charges. Keep independent backups in either case.
+
+Local users can skip this entire guide. This host service uses `STORAGE_*`.
+The older [conversation archive](CONVERSATION_COLD_STORAGE.md) uses separate
+`CODEX_WEB_COLD_STORAGE_*` settings. Do not run both schedulers on the same data
+or switch an existing archive by changing its environment variables. Running `python3 deploy/configure-storage.py` with no arguments also makes no changes. The optional adapter supports an Aliyun Drive ID and an absolute folder on that drive. It does not accept a URL or an arbitrary object store. You control the account and keys.
+
 ## 1. Prepare independent configuration
 
 Use a separately installed host release with Node.js ≥22.13, compiled `dist-server`, production dependencies and `deploy/storage-*` helpers. Build it from the reviewed public commit; do not run the app with a private source checkout. Record its revision in `<host-release>/release-commit` using `git rev-parse HEAD`. The host may install optional dependencies; the base container remains small.
@@ -30,6 +42,35 @@ Copy `deploy/storage-lifecycle.env.example` to an instance-owned 0600 environmen
 | `STORAGE_BUILD_CLEANER` | Optional operator-reviewed command; omit to avoid unrelated build cleanup |
 
 Use an environment loader or `EnvironmentFile=` in your own host service. The maintenance CLI does not read the app's `.env` implicitly. The Web app only needs `STORAGE_LIFECYCLE_ENABLED=1`, the host bridge and `STORAGE_HOST_DATA_ROOT` mapping; keep cloud config and encryption identity on the host. Use the same declared state roots in bridge and storage processes. Do not put host secrets in browser configuration or the tenant filesystem.
+
+### Prepare the host file / 生成独立宿主配置
+
+仅启用云盘时执行。在仓库、租户和数据目录之外准备私有目录。将模板复制为草稿，填写上表路径、实例名和本机宿主账号 UUID。填写 `STORAGE_TRANSFER_UID` 和 `STORAGE_TRANSFER_GID` 为专用非零数字，传输目录必须独立且为空，维护进程会设置其所有权。保留模板的关闭状态及 conservative 模式，云盘 ID 与目录留空，由命令传入。路径用绝对真实路径，不含空白或 shell 特殊字符。密钥和云盘登录配置由宿主操作账号持有，权限 0600。它们和宿主配置文件必须放在仓库、数据目录、租户目录、Codex 主目录、生命周期目录与传输目录之外。先使用隔离测试数据与测试盘目录。以下步骤不会启动服务、上传或删除任何文件。
+
+Use a new private directory outside the checkout and managed roots. Fill the draft with the paths above, a host UUID, nonzero transfer UID/GID and a dedicated empty scratch directory. The transport takes ownership of this directory. Use literal absolute paths without symlinks, spaces or shell expansion. Keep the draft disabled and conservative, with the two destination fields blank. Keep the identity and CLI config private (0600). Use files owned by the host operator. Keep keys, CLI config and both host environment files outside the checkout, tenant, data, Codex home, lifecycle and transfer directories. Use isolated test data first.
+
+```bash
+umask 077
+private="$HOME/.config/codex-web-storage"
+install -d -m 700 "$private"
+cp -n deploy/storage-lifecycle.env.example "$private/draft.env"
+# Edit draft.env first. Choose a dedicated drive folder, never the drive root.
+python3 deploy/configure-storage.py --mode aliyunpan --config "$private/draft.env" \
+  --drive-id "$MY_DRIVE_ID" --remote-root /archives/my-workspace \
+  --output "$private/host.env"
+```
+
+Set `MY_DRIVE_ID` to your drive ID before running. The script checks a local age round trip and creates a new 0600 host file with lifecycle enabled only for processes that load it. No cloud request or service change occurs. In a clean host environment without inherited STORAGE_* overrides, check the CLI from the compiled release:
+
+```bash
+node --env-file="$private/host.env" dist-server/server/storage-maintenance-cli.js inventory-status
+```
+
+运行前设置自己的 `MY_DRIVE_ID`。本地加解密验证无法证明云端可用。仅在加载生成文件的宿主进程中启用。用相同的 `--env-file` 方式执行下节命令，先核对登录账号、恢复后的 SHA-256、权限及跨账号隔离。验证后才把独立配置交给宿主桥和维护服务。基础 Compose 不需要挂载此文件。新实例使用独立目录和配置，不要让两个实例共用归档目录。
+
+Use this same Node option for commands below or load the file via the host service. Never mount it in the Web container. Validate a real upload, restore and ownership before connecting the bridge or enabling timers. During upgrades keep the original host file, catalogue, database, key and remote root. The helper refuses to replace files. To stop, pause maintenance, restore and verify every required original while the bridge and keys are still available, then disable the integration. Changing a destination needs a separate verified migration.
+
+停用时先停维护调度，保留恢复通道和密钥，逐项恢复并核验原件，再关闭集成。升级原样保留宿主配置、数据库、目录映射和密钥。切换位置需另行迁移，直接改路径可能导致旧资料无法读取。
 
 ## 2. Test before enabling a schedule
 
@@ -243,3 +284,23 @@ For an activated instance, the following overrides the historical three-day/cach
 Changed warm contents can be uploaded early while the protected source remains local, so usage and upload holds run in parallel where possible. A later index/history change supersedes a prepared native unit and requires a new complete unit. Generated event partitions are immutable history projections: unexpected local edits remain local with `storage_event_local_content_changed`; they cannot silently replace the original batch hash or its cloud binding.
 
 `storage_final_queue`, `storage_final_proofs`, `storage_observation_windows`, `local_protection_policy_activated`, `observation_policy_migrated`, `final_cloud_readback_verified`, `final_queue_processed` / `final_verification_deferred` and existing physical-release audits provide recovery/diagnostics. A receipt saying attempted/deferred is not verification or release. Show pending uploads, protected local copies, eligible final readbacks, failed/unknown targets and physical releases separately; these stages overlap and must not be summed. Activation and tests are not production acceptance: retain before/after evidence, a natural due-object final readback/release, and real 24-hour unchanged/changed rewarm controls under managed continuation.
+
+## Committed-copy release / 已提交副本回收 (2026-12-18)
+
+The base installation remains disabled. Existing 24-hour activation is not changed automatically. An authorized operator of the exact configured instance may use the installed CLI `activate-immediate <STORAGE_INSTANCE_ID> <authorization>` after verifying backups, keys and restore behavior. This requires the prior exact-instance local policy; it sets zero local hold/rewarm time. Keep `STORAGE_RECOVERY_TOOLS` pointing to the immutable reviewed `deploy/` directory containing the catalogue publisher, recovery script and recovery README, with matching compiled host modules.
+
+即时策略在归档隔离前核对可移植映射，提交后在同一受锁操作中尝试回收。分块必须有匹配的云盘、对象 ID、大小、哈希和完成回执；稀疏响应需按原 ID 元数据补证。已有分片可续传，不重复上传已确认内容。恢复目录及增量链可在新主机恢复；它们不等于完整站点备份。旧 24 小时策略继续执行真实回读；即时策略使用已验证的精确提交证据，不声称再次下载验证。
+
+During unrelated foreground work only admitted, already queued release work may proceed. Every linked owner/conversation must be idle; active restores, unknown ownership, changed bytes and unavailable evidence block release. Broad inventory/archive work continues to yield. Use `reclaim` for a bounded explicit pass only after activation; natural ticks retain retry/issue records. Native-history schema migration preserves old page references and refreshes verified mappings before deletion, with restoration checks for both pre- and post-migration shapes. Do not remove an audit block merely to free space. See [upgrade and rollback](UPGRADE_20261218.md).
+
+## Persistent files and foreground traffic / 持久文件与前台任务
+
+Incremental inventory records progress across bounded passes. A registration or scan is not a user read. `inventory-status` and `preupload-status` expose progress. Only an explicitly activated immediate policy outside conservative mode allows `preupload-register` and `preupload`. Uploading a copy does not authorize removal. Release rechecks the exact committed version, portable mapping, access window, active upload leases and related deliveries. Unknown owners, changing sources, restores and open files remain protected.
+
+增量清单可以跨批次续扫。提前上传只处理明确登记的持久文件，临时目录、分片和缓存不参与。即使已生成云端副本，仍须独立核对版本、恢复映射和保留期限。前台上传、恢复及关联任务回传受保护。默认保守模式不会启用即时策略或最终清除。
+
+## Reading capacity samples / 容量统计
+
+Use the most recent shared measurement timestamp and matching account rows. A failed scan preserves the last complete batch. Local allocated space, logical history size and encrypted cloud bytes measure different things. Verify actual released disk blocks separately.
+
+按最近一份完整的共享采样时间核对各账号数据。扫描失败时沿用上次完整结果。云端密文字节数、历史记录逻辑大小和本机磁盘实际释放量分别核对。旧语音映射修复后，抽取录音恢复并核对内容再安排清理。

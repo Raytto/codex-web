@@ -1,0 +1,70 @@
+.pending-queue-item > .pending-voice-status,
+.pending-queue-item > .voice-recovery { grid-column: 1 / -1; margin: 0 0 4px 4px; }
+.pending-queue-item > .pending-voice-status { margin-inline-start: 25px; color: var(--dialog-text-secondary); }
+.pending-queue-item > .pending-voice-status.failed { color: var(--danger); }
+.voice-panel .voice-transcribing,
+.pending-queue-item > .voice-auto-retry {
+  font-size: var(--dialog-font-caption); line-height: 1.5; color: var(--indigo);
+}
+.voice-auto-retry { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.voice-auto-retry > svg, .voice-recovery svg { flex: none; }
+.voice-recovery {
+  min-width: 0; max-width: 100%; flex: 1 1 auto;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px;
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 14px;
+  background: var(--surface); color: var(--ink); text-align: start;
+}
+.conversation-voice-wrap > .voice-recovery { margin: 0 4px 8px; }
+.voice-slot-status > .voice-recovery { margin-bottom: 6px; }
+.voice-recovery-info {
+  display: grid; min-width: 0; flex: 1 1 200px; gap: 2px;
+  overflow-wrap: anywhere; font-size: var(--dialog-font-caption); line-height: 1.5;
+}
+.voice-recovery-info strong { display: flex; align-items: center; gap: 6px; font-size: var(--dialog-font-secondary); font-weight: 600; }
+.voice-recovery-info svg { color: var(--danger); }
+.voice-recovery-info > span { color: var(--dialog-text-secondary); max-height: 4.5em; overflow: auto; }
+.voice-recovery-actions, .voice-model-dialog footer {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; max-width: 100%;
+}
+.voice-recovery-actions button,
+.voice-model-dialog button,
+.voice-slot-status > button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: var(--dialog-control-height); max-width: 100%; padding: 6px 12px;
+  border: 1px solid var(--line); border-radius: 10px;
+  color: var(--indigo); background: var(--paper); cursor: pointer;
+  font-size: var(--dialog-font-control); font-weight: var(--dialog-weight-control); line-height: var(--dialog-line-control);
+  overflow-wrap: anywhere;
+}
+.voice-recovery-actions .voice-primary, .voice-model-dialog .voice-primary {
+  border-color: var(--indigo); background: var(--indigo); color: var(--dialog-primary-ink);
+}
+.voice-recovery-actions .voice-discard, .voice-model-dialog .voice-dismiss {
+  width: var(--dialog-control-height); padding: 0; flex: none;
+  border-color: transparent; background: transparent; color: var(--dialog-text-secondary);
+}
+.voice-recovery-actions .voice-discard:hover:not(:disabled) { color: var(--danger); background: var(--danger-pale); }
+:is(.voice-recovery-actions, .voice-model-dialog, .voice-slot-status) button:hover:not(:disabled) { box-shadow: 0 0 0 2px var(--line); }
+:is(.voice-recovery-actions, .voice-model-dialog, .voice-slot-status) button:disabled { opacity: .48; cursor: default; }
+.voice-model-dialog {
+  width: min(440px, calc(100% - 32px)); max-width: 100%; max-height: 94dvh;
+  padding: 0; border: 1px solid var(--line); border-radius: 20px;
+  color: var(--ink); background: var(--paper); box-shadow: 0 16px 60px #10143436;
+  overflow: auto; overflow-wrap: anywhere;
+}
+.voice-model-dialog::backdrop { background: #10132573; }
+.voice-model-dialog > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 24px; }
+.voice-model-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.voice-model-dialog p { margin: 0; }
+.voice-model-dialog strong { color: var(--indigo); margin-inline: .2em; }
+.voice-model-dialog footer { justify-content: flex-end; }
+@media (max-width: 720px) {
+  .voice-model-dialog { width: 100%; margin: auto 0 0; border-radius: 20px 20px 0 0; }
+  .voice-model-dialog > div { padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); }
+  .voice-model-dialog footer button { flex: 1 1 auto; }
+}
+@media (max-width: 430px) {
+  .voice-recovery { padding: 8px; }
+  .voice-recovery-actions button { padding-inline: 9px; }
+  .voice-recovery-actions button:not(.voice-discard) > svg:not(.spin) { display: none; }
+}

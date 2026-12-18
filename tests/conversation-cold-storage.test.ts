@@ -1,3 +1,4 @@
+import { coldFixtureClock } from './cold-fixture-clock.js';
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -121,7 +122,7 @@ test("archived conversations bypass inactivity and round-trip every unshared reg
     dataRoot, tenantRoot, databasePath: path.join(dataRoot, "codex-web.sqlite"),
     age: fakeAge(tools), aliyunpan: fakeAliyun(tools, cloud), ageRecipient, ageIdentity,
     relayDir: path.join(root, "relay"), downloadDir: path.join(root, "downloads"),
-    isolationRoot: path.join(root, "isolated"), driveId: "test-drive",
+    isolationRoot: path.join(root, "isolated"), driveId: "test-drive", retryWait: coldFixtureClock(t),
   });
 
   const candidate = listColdCandidates(roots).find((item) => item.conversationId === conversationId);

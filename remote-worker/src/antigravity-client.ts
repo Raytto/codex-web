@@ -191,7 +191,7 @@ export class AntigravityExecution {
       const done = step.state === "DONE";
       if (["write_to_file", "replace_file_content", "multi_replace_file_content"].includes(name)) {
         const target = text(parameters.TargetFile ?? parameters.AbsolutePath ?? parameters.path);
-        if (done && !error && target) {
+        if (this.callbacks.onChangedFile && done && !error && target) {
           if (!this.reportedFiles.has(target)) { this.reportedFiles.add(target); this.callbacks.onChangedFile?.(target); }
         }
       }

@@ -49,21 +49,21 @@ test('imports immutable audit generations once and purges after their own real g
 });
 
 test('changed members block deletion; process exit during removal is retryable with the durable intent',()=>{
-  const f=fixture();const rm=fs.rmSync;try{
+  const f=fixture();const unlink=fs.unlinkSync;try{
     importLegacyIsolation(f.db);const [row]=legacyIsolationDue(f.db,f.then+4*STORAGE_DAY);
     fs.writeFileSync(path.join(f.isolated,'file','one'),'ONE');
     assert.throws(()=>purgeLegacyGeneration(f.db,row,{isolationRoot:f.root,remoteVerified:true,now:f.then+4*STORAGE_DAY,guard(){}}),/member_changed/);
     assert.equal(f.db.prepare('SELECT purge_started_at FROM storage_legacy_generations').get()!.purge_started_at,null);
     fs.writeFileSync(path.join(f.isolated,'file','one'),'one');
-    fs.rmSync=((target,...args)=>{
-      if(String(target)===f.isolated){fs.unlinkSync(path.join(f.isolated,'file','one'));throw new Error('simulated_exit');}
-      return rm(target,...args);
-    }) as typeof fs.rmSync;
+    fs.unlinkSync=target=>{
+      unlink(target);
+      if(String(target)===path.join(f.isolated,'file','one'))throw new Error('simulated_exit');
+    };
     assert.throws(()=>purgeLegacyGeneration(f.db,row,{isolationRoot:f.root,remoteVerified:true,now:f.then+4*STORAGE_DAY,guard(){}}),/simulated_exit/);
-    fs.rmSync=rm;
+    fs.unlinkSync=unlink;
     assert.ok(purgeLegacyGeneration(f.db,row,{isolationRoot:f.root,remoteVerified:true,now:f.then+5*STORAGE_DAY,guard(){}}).releasedBytes>0);
     assert.ok(!fs.existsSync(f.isolated));
-  }finally{fs.rmSync=rm;f.close();}
+  }finally{fs.unlinkSync=unlink;f.close();}
 });
 
 test('absent isolation needs exact historical release evidence and no renamed trash; reconciliation releases zero new bytes',()=>{

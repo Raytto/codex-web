@@ -29,3 +29,19 @@ export function storagePolicy(env: NodeJS.ProcessEnv = process.env): StoragePoli
     || !policy.recipient.startsWith('/') || !policy.identity.startsWith('/'))) throw new Error('storage_config_invalid');
   return policy;
 }
+
+/** Positive list of stable file families. Jobs, resumable staging and caches
+ * are never eligible by virtue of merely having a path in a conversation. */
+export function persistentStorageFile(item:{kind:string;scope:string;locator_json:string}):boolean {
+  if(!['file','image','library','reader','voice'].includes(item.kind))return false;
+  const {root,path:member}=JSON.parse(item.locator_json);
+  if(typeof root!=='string' || typeof member!=='string' || !member)return false;
+  if(/(^|\/)(?:\.runtime|\.automation|\.cache|\.staging(?:-[^/]*)?|\.pp-storage-[^/]*|\.git|node_modules|__pycache__)(?:\/|$)/i.test(member)
+    || /(?:\.part|\.partial|\.tmp|\.crdownload|\.pp-restore-[a-f0-9-]+|-wal|-shm)$/i.test(member))return false;
+  if(root==='voice')return item.kind==='voice';
+  if(root.startsWith('reader:'))return item.kind==='reader';
+  if(root==='library')return item.kind==='library';
+  if(root==='native-images')return item.kind==='image';
+  if(item.kind!=='image' && item.kind!=='file')return false;
+  return root.startsWith('deliverable:') || (root.startsWith('conversation:') && /^(?:uploads|outputs)\//.test(member));
+}

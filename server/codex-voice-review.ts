@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
+import { constrainedCodexArguments, STRUCTURED_TASK_MODEL, STRUCTURED_TASK_EFFORT } from "./constrained-codex.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { applyCodexProxyEnvironment, selectCodexEgress } from "./codex-egress.js";
+import { selectVoiceEgress, voiceReviewEnvironment } from "./voice-egress.js";
 
-export const VOICE_LEXICON_CODEX_MODEL = "gpt-5.6-luna";
-export const VOICE_LEXICON_REASONING_EFFORT = "medium";
+export const VOICE_LEXICON_CODEX_MODEL = STRUCTURED_TASK_MODEL;
+export const VOICE_LEXICON_REASONING_EFFORT = STRUCTURED_TASK_EFFORT;
 
 export type CodexVoiceReviewRequest = {
   userId: string;
@@ -43,29 +44,8 @@ export const VOICE_LEXICON_OUTPUT_SCHEMA: Record<string, unknown> = {
   required: ["reviews"],
 };
 
-export function codexVoiceReviewArguments(schemaPath: string, outputPath: string): string[] {
-  return [
-    "exec",
-    "--ephemeral",
-    "--ignore-user-config",
-    "--ignore-rules",
-    "--skip-git-repo-check",
-    "--sandbox", "read-only",
-    "--model", VOICE_LEXICON_CODEX_MODEL,
-    "--config", `model_reasoning_effort=${JSON.stringify(VOICE_LEXICON_REASONING_EFFORT)}`,
-    "--config", "web_search=\"disabled\"",
-    "--config", "tools.web_search=false",
-    "--config", "tools.view_image=false",
-    "--config", "features.shell_tool=false",
-    "--config", "features.unified_exec=false",
-    "--config", "agents.enabled=false",
-    "--config", "approval_policy=\"never\"",
-    "--config", "history.persistence=\"none\"",
-    "--output-schema", schemaPath,
-    "--output-last-message", outputPath,
-    "--json",
-    "-",
-  ];
+export function codexVoiceReviewArguments(schemaPath: string, outputPath: string, model = VOICE_LEXICON_CODEX_MODEL): string[] {
+  return constrainedCodexArguments(model, VOICE_LEXICON_REASONING_EFFORT, schemaPath, outputPath);
 }
 
 export function validateCodexVoiceReviewRequest(request: CodexVoiceReviewRequest, expectedUserId?: string): void {
@@ -86,13 +66,13 @@ export async function runCodexVoiceReview(
   callbacks: { signal: AbortSignal; onAuthReady?(): void },
 ): Promise<string> {
   validateCodexVoiceReviewRequest(request, process.env.CWW_TENANT_USER_ID || undefined);
+  const egress = await selectVoiceEgress(callbacks.signal);
+  const environment = voiceReviewEnvironment(egress.proxyUrl);
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "codex-web-voice-review-"));
   const schemaPath = path.join(temporaryRoot, "schema.json");
   const outputPath = path.join(temporaryRoot, "output.json");
   fs.writeFileSync(schemaPath, JSON.stringify(VOICE_LEXICON_OUTPUT_SCHEMA), { encoding: "utf8", mode: 0o600 });
   try {
-    const egress = await selectCodexEgress({ signal: callbacks.signal });
-    const environment = applyCodexProxyEnvironment({ ...process.env }, egress.proxyUrl);
     return await new Promise<string>((resolve, reject) => {
       const executable = process.env.CODEX_RUNTIME_PATH || "codex";
       const child = spawn(executable, codexVoiceReviewArguments(schemaPath, outputPath), {

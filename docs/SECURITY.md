@@ -89,3 +89,17 @@ Optional host Claude uses an independently installed root-owned boundary and emp
 Project text-tool opt-in binds the exact owner, node and root. It exposes already installed tools only, without installing plugins, transferring credentials or granting write permissions. Explicit opt-out wins; inventory changes remain queued rather than replaying an accepted turn. See [project text tools](WORK_TEXT_TOOLS.md).
 
 Per-account transcription preferences are authenticated and CSRF protected. They select an already operator-configured provider, never a client-supplied endpoint or key. The optional 24-hour storage policy requires explicit exact-instance activation and verified cloud readback before releasing protected local replicas. Workflow verification suspension retains its original wake and deployment identity; it cannot accept a release. See [upgrade checks](UPGRADE_20261213.md).
+
+## Auxiliary naming and committed storage (2026-12-18)
+
+`CWW_CONVERSATION_TITLE_MODEL` is empty by default. Auxiliary naming fails closed without an explicit model and existing user authentication. Scoped retry requires host authorization, original failed audit identity and unchanged first-message/file bindings; it cannot import a thread or accept an operator prompt. The shared CLI profile is ephemeral/read-only with tools/history disabled. Committed storage release is a separately activated exact-instance policy; changed/unknown/active owners, restore activity or incomplete portable/cloud proof block deletion. Password authentication and base Compose privilege/mount boundaries are unchanged. See [upgrade](UPGRADE_20261218.md).
+
+## Archive and result ownership
+
+Use a private host-only file for the [optional archive](STORAGE_LIFECYCLE.md#destination). Keep the cloud session and age identity out of Git, the Web container and tenant mounts. Local verification of a key pair cannot prove cloud durability. Rehearse recovery on an independent copy. Remote result grants bind the original worker, job and delivery. A retry is scoped to the stored result and does not authorize another run.
+
+## Voice routing and ownership
+
+Check the private `.env` before upgrading. Remove the obsolete `OPENAI_TRANSCRIPTION_PROXY=direct` line or change it to `codex` to avoid startup rejection. Leave keys and models empty for text-only use. OpenAI transcription requires an HTTP(S) proxy origin or, in `codex` mode, both `CODEX_PRIMARY_HTTP_PROXY` and `CODEX_BACKUP_HTTP_PROXY` (HTTP origins with explicit non-default ports). Live accepts its own `CODEX_WEB_LIVE_PROXY_URL` and otherwise needs that pair. Vocabulary review requires the pair in its execution environment. These routes never fall back to a direct connection.
+
+Provider changes require an eligible failed recording belonging to the signed-in user. A change is scoped to the recording and excludes private context. Guidance whose target has expired stays available for review. See [speech settings](VOICE_TRANSCRIPTION_PROVIDERS.md).

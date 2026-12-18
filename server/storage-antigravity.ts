@@ -1,3 +1,4 @@
+import {isSqliteBusy} from './sqlite-contention.js';
 import {assertFinalProof} from './storage-final-proof.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -57,6 +58,11 @@ export class StorageAntigravityLifecycle {
     const h=this.host,locator=JSON.parse(item.locator_json),account=locator.root.slice(4),root=this.root(account);
     let release=lockAgyProfile(root);
     try {
+      if(h.catalog.immediate){
+        this.files.beforeIsolation=(user,id)=>verifyPortableVersion(h,user,id);
+        await this.files.archive(item.user_id,item.id);
+        return;
+      }
       item=h.catalog.item(item.user_id,item.id);if(!h.catalog.due(item))throw new Error('storage_not_due');
       const file=h.source(item);this.guard(item,file);const stat=fs.statSync(file),revision=item.revision;
       release();release=()=>{};
@@ -129,13 +135,13 @@ export class StorageAntigravityLifecycle {
       WHERE c.user_id=? AND c.deleted_at IS NULL AND s.engine_id='antigravity' AND s.executor_id='local-host' AND s.account_id=? AND s.native_id IN (${ids.map(()=>'?').join(',')})`)
       .all(this.host.roots.hostUserId,account,...ids).map(r=>String(r.conversation_id)))].sort();
   }
-  inventory(): {accounts:number;nativeFiles:number;logs:number;blocked:number} {
+  inventory(only?:{account:string;folder:'conversations'|'log';name:string}): {accounts:number;nativeFiles:number;logs:number;blocked:number} {
     const result={accounts:0,nativeFiles:0,logs:0,blocked:0},h=this.host,user=h.roots.hostUserId;
-    for(const account of agyAccounts(h.roots)){
+    for(const account of only?[only.account]:agyAccounts(h.roots)){
       const root=this.root(account);result.accounts++;
       try {
         const directory=safeStorageMember(root,'conversations');if(!fs.existsSync(directory))continue;
-        const ids=fs.readdirSync(directory).filter(n=>n.endsWith('.db')).map(n=>n.slice(0,-3));
+        const ids=(only?only.folder==='conversations'?[only.name]:[]:fs.readdirSync(directory)).filter(n=>n.endsWith('.db')).map(n=>n.slice(0,-3));
         for(const id of ids) {
           try {
             if(!AGY_UUID.test(id))throw new Error('storage_agy_unclassified_filename');
@@ -152,10 +158,10 @@ export class StorageAntigravityLifecycle {
               h.catalog.link(user,item.id,'agy-native',`${account}:${id}`);for(const cid of owners)h.catalog.link(user,item.id,'native-conversation',cid);result.nativeFiles++;
             }
             h.catalog.resolveIssue('agy-inventory',`${account}:${id}`);
-          }catch(e){h.catalog.issue('agy-inventory',`${account}:${id}`,user,e instanceof Error?e.message:'storage_agy_inventory_failed');result.blocked++;}
+          }catch(e){if(isSqliteBusy(e))throw e;h.catalog.issue('agy-inventory',`${account}:${id}`,user,e instanceof Error?e.message:'storage_agy_inventory_failed');result.blocked++;}
         }
         const logs=safeStorageMember(root,'log');
-        for(const name of fs.existsSync(logs)?fs.readdirSync(logs):[]) {
+        for(const name of only?only.folder==='log'?[only.name]:[]:fs.existsSync(logs)?fs.readdirSync(logs):[]) {
           if(!/^cli-[0-9_]+\.log$/.test(name))continue;
           const file=safeStorageMember(root,`log/${name}`),st=fs.lstatSync(file);if(!st.isFile()||st.nlink!==1)continue;
           h.catalog.enroll({userId:user,scope:'agy-log',sourceKey:`${account}:${name}`,kind:'file',locator:{root:`agy:${account}`,path:`log/${name}`},name,
@@ -163,7 +169,7 @@ export class StorageAntigravityLifecycle {
           // Keep original engine logs for 30 days; no debug-level inference.
           h.db.prepare("UPDATE storage_items SET retention_days=30 WHERE user_id=? AND scope='agy-log' AND source_key=? AND retention_days<30").run(user,`${account}:${name}`);result.logs++;
         }
-      }catch(e){h.catalog.issue('agy-account',account,user,e instanceof Error?e.message:'storage_agy_inventory_failed');result.blocked++;}
+      }catch(e){if(isSqliteBusy(e))throw e;h.catalog.issue('agy-account',account,user,e instanceof Error?e.message:'storage_agy_inventory_failed');result.blocked++;}
     }
     return result;
   }
@@ -178,7 +184,8 @@ export class StorageAntigravityLifecycle {
   candidates():Array<{account:string;nativeId:string;attempt:number}> {
     const h=this.host;
     return h.db.prepare(`SELECT DISTINCT json_extract(locator_json,'$.root') AS root,subject_id FROM storage_item_links l JOIN storage_items i ON i.id=l.item_id
-      WHERE l.kind='agy-native' AND i.last_used_at+i.retention_days*86400000<=? AND i.usage_not_before<=? AND i.next_attempt_at<=?`).all(h.catalog.now(),h.catalog.now(),h.catalog.now()).map(r=>{
+      WHERE l.user_id=? AND i.user_id=l.user_id AND l.kind='agy-native'
+      AND MAX(i.last_used_at+i.retention_days*86400000,i.usage_not_before,i.next_attempt_at)<=?`).all(h.roots.hostUserId,h.catalog.now()).map(r=>{
         const [account,nativeId]=String(r.subject_id).split(':');return {account,nativeId,attempt:Number(h.db.prepare('SELECT updated_at FROM storage_scan_state WHERE name=?').get(`agy-attempt:${account}:${nativeId}`)?.updated_at??0)};
       }).filter(c=>!h.db.prepare(`SELECT 1 FROM storage_native_units WHERE user_id=? AND state IN ('isolated','cold')
         AND json_extract(manifest_json,'$.accountId')=? AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.nativeIds') WHERE value=?)`).get(h.roots.hostUserId,c.account,c.nativeId)).sort((a,b)=>a.attempt-b.attempt);
@@ -211,7 +218,7 @@ export class StorageAntigravityLifecycle {
         const paths=this.paths(root,ids),items=paths.map(p=>h.db.prepare('SELECT * FROM storage_items WHERE user_id=? AND locator_json=?').get(user,JSON.stringify({root:`agy:${account}`,path:p})) as StorageItem|undefined);
         if(paths.some(p=>!fs.existsSync(safeStorageMember(root,p))))throw new Error('storage_agy_member_missing');
         if(items.some(item=>!item))throw new Error('storage_agy_inventory_pending');
-        const eligible=(item:StorageItem|undefined)=>item&&(h.catalog.due(item)||Boolean(options.prepareOnly&&h.catalog.local24h&&existing?.state==='restored'&&item.current_version&&h.catalog.version(user,item.current_version).restored_at)||Boolean(options.cachePressure&&item.usage_not_before<=h.catalog.now()&&item.last_used_at+(h.catalog.local24h?STORAGE_DAY:15*60_000)<=h.catalog.now()&&item.current_version&&h.catalog.version(user,item.current_version).restored_at));
+        const eligible=(item:StorageItem|undefined)=>item&&(h.catalog.due(item)||Boolean(options.prepareOnly&&h.catalog.local24h&&existing?.state==='restored'&&item.current_version&&h.catalog.version(user,item.current_version).restored_at)||Boolean(options.cachePressure&&item.usage_not_before<=h.catalog.now()&&item.last_used_at+(h.catalog.local24h?h.catalog.localHoldMs:15*60_000)<=h.catalog.now()&&item.current_version&&h.catalog.version(user,item.current_version).restored_at));
         if(items.some(i=>!eligible(i)))return null;
         if(options.cachePressure&&!h.catalog.local24h)for(const item of items){if(!item!.current_version||sha256Path(h.source(item!))!==h.catalog.version(user,item!.current_version).sha256)throw new Error('storage_agy_cache_changed');}
         for(const item of items)this.guard(item!,h.source(item!));
@@ -248,7 +255,7 @@ export class StorageAntigravityLifecycle {
           release();release=()=>{};
           const data=await h.chunks.archiveFile(user,file,{firstSeenAt:item.enrolled_at});
           release=lockAgyProfile(root);this.assertJobs(account);assertAgyIdle(root);
-          if(!options.prepareOnly&&locator.root!=='native-snapshots'&&!h.catalog.due(h.catalog.item(user,item.id))&&!(m.cachePressure&&item.last_used_at+(h.catalog.local24h?STORAGE_DAY:15*60_000)<=h.catalog.now()))throw new Error('storage_agy_used_during_archive');
+          if(!options.prepareOnly&&locator.root!=='native-snapshots'&&!h.catalog.due(h.catalog.item(user,item.id))&&!(m.cachePressure&&item.last_used_at+(h.catalog.local24h?h.catalog.localHoldMs:15*60_000)<=h.catalog.now()))throw new Error('storage_agy_used_during_archive');
           const prior=item.current_version?h.catalog.version(user,item.current_version):undefined;
           const v=h.catalog.registerVersion(user,item.id,data);
           if(prior?.restored_at&&(h.catalog.local24h||prior.sha256===v.sha256))h.db.prepare('UPDATE storage_versions SET restored_at=? WHERE id=?').run(prior.restored_at,v.id);
@@ -331,7 +338,7 @@ export class StorageAntigravityLifecycle {
   }
   async purge(unitId:string,beforeRelease:()=>void=()=>{}):Promise<number>{
     const h=this.host,m=this.manifest(unitId),row=h.db.prepare('SELECT * FROM storage_native_units WHERE id=?').get(unitId)!;
-    if(!m.complete||!row.isolated_at||(h.catalog.local24h?Math.max(Number(row.verified_at),Number(row.last_used_at),Number(row.restored_at??0))+STORAGE_DAY:Number(row.isolated_at)+3*STORAGE_DAY)>h.catalog.now())throw new Error('storage_replica_in_grace');
+    if(!m.complete||!row.isolated_at||(h.catalog.local24h?Math.max(Number(row.verified_at),Number(row.last_used_at),Number(row.restored_at??0))+h.catalog.localHoldMs:Number(row.isolated_at)+3*STORAGE_DAY)>h.catalog.now())throw new Error('storage_replica_in_grace');
     await verifyPortableNative(h,unitId,m.userId,String(row.manifest_sha256));
     for(const member of [...m.parts,...m.rollouts])await verifyVersionPresent(h,m.userId,member.versionId);
     const root=this.root(m.accountId),release=lockAgyProfile(root);let bytes=0;

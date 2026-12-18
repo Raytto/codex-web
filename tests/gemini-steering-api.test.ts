@@ -23,7 +23,7 @@ test('Gemini pending API locks concurrent actions, records delivery once, and ke
   const c = instance.db.createConversation(randomUUID(), 'Gemini fixture', selection, HOST_ROOT_USER_ID);
   const job = instance.db.createJob(randomUUID(), c.id, undefined, selection);
   instance.db.updateJob(job.id, 'running');
-  const p = instance.db.createPendingPrompt(randomUUID(), c.id, 'guidance', selection);
+  const p = instance.db.createPendingPrompt(randomUUID(), c.id, 'guidance', { ...selection, reasoningEffort:'low' });
   const fileId = randomUUID();
   instance.db.addFile({ id: fileId, conversation_id: c.id, message_id: null, pending_prompt_id: p.id, original_name: 'input.txt', relative_path: 'uploads/input.txt', mime_type: 'text/plain', size: 1, kind: 'upload', created_at: now });
   let entered!: () => void, finish!: (id: string) => void, calls = 0;
@@ -35,24 +35,34 @@ test('Gemini pending API locks concurrent actions, records delivery once, and ke
   const url = `/api/conversations/${c.id}/pending-prompts/${p.id}`;
   const sending = owner.post(url + '/steer').set(headers).then(response => response);
   await started;
+  const task = instance.db.workflows.assertJob(job.id);
+  const pendingAtClose = instance.db.workflows.hasCompletionPending(task.id);
   for (const suffix of ['/steer', '/restore', '/edit']) await owner.post(url + suffix).set(headers).expect(409);
   await owner.delete(url).set(headers).expect(409);
   await owner.put(url).set(headers).send({ message: 'changed' }).expect(409);
   finish('native-guidance-id');
   const sent = await sending;
+  assert.equal(pendingAtClose, true, 'an in-flight legacy guide must block completion');
+  assert.equal(instance.db.workflows.hasCompletionPending(task.id), false);
   assert.equal(sent.status, 200); assert.equal(calls, 1);
   assert.equal(instance.db.getPendingPrompt(p.id), undefined);
   assert.equal(instance.db.getFile(fileId)!.message_id, sent.body.message.id);
   assert.equal(instance.db.getFile(fileId)!.pending_prompt_id, null);
   assert.equal(instance.db.sqlite.prepare('SELECT COUNT(*) AS n FROM remote_steered_inputs WHERE job_id=?').get(job.id)!.n, 1);
-  await owner.post(url + '/steer').set(headers).expect(200);
+  const replay = await owner.post(url + '/steer').set(headers).expect(200);
+  assert.deepEqual(replay.body, sent.body);
+  await owner.post(url + '/steer').set(headers).send({action: 'steer', targetJobId: randomUUID()}).expect(409);
+  assert.equal(calls, 1);
   assert.equal(calls, 1);
 
-  const mismatch = instance.db.createPendingPrompt(randomUUID(), c.id, 'other effort', { ...selection, reasoningEffort: 'low' });
+  assert.equal(instance.db.getJob(job.id)?.reasoning_effort, selection.reasoningEffort);
+  assert.equal(p.reasoning_effort, 'low');
+  const mismatch = instance.db.createPendingPrompt(randomUUID(), c.id, 'other model', { ...selection, model: selection.model + '-other' });
   await owner.post(`/api/conversations/${c.id}/pending-prompts/${mismatch.id}/steer`).set(headers).expect(409);
-  assert.equal(instance.db.getPendingPrompt(mismatch.id)?.status, 'queued');
+  assert.equal(instance.db.getPendingPrompt(mismatch.id)?.steer_expired, 1);
+  assert.equal(instance.db.materializePendingPrompt(mismatch.id, randomUUID(), randomUUID()), undefined);
   assert.equal(calls, 1);
-  const voice = instance.db.createPendingPrompt(randomUUID(), c.id, 'recognized guidance', selection, 'quoted context');
+  const voice = instance.db.createPendingPrompt(randomUUID(), c.id, 'recognized guidance', { ...selection, reasoningEffort:'low' }, 'quoted context');
   instance.db.sqlite.prepare("INSERT INTO voice_submissions(id,user_id,conversation_id,pending_prompt_id,client_recording_id,payload_hash,audio_json,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'completed',?,?)")
     .run(randomUUID(), HOST_ROOT_USER_ID, c.id, voice.id, randomUUID(), 'fixture', '{}', now, now);
   let voiceCalls = 0;
@@ -67,6 +77,8 @@ test('Gemini pending API locks concurrent actions, records delivery once, and ke
   const refused = await owner.post(`/api/conversations/${c.id}/pending-prompts/${uncertain.id}/steer`).set(headers).expect(409);
   assert.match(refused.body.error, /保留为草稿/);
   assert.equal(instance.db.getPendingPrompt(uncertain.id)?.status, 'editing');
+  assert.equal(instance.db.getPendingPrompt(uncertain.id)?.steer_state, 'failed');
+  assert.equal(instance.db.getPendingPrompt(uncertain.id)?.target_job_id, job.id);
   assert.equal(instance.db.materializePendingPrompt(uncertain.id, randomUUID(), randomUUID()), undefined);
   assert.deepEqual(instance.db.sqlite.prepare('PRAGMA foreign_key_check').all(), []);
 });

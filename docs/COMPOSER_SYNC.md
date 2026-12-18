@@ -15,13 +15,14 @@ Clearing text also updates the synchronous refs used by background saves.
 
 Voice recording context also carries the pending-prompt ID, including local
 audio recovery after a reload. Transcribing an edit must never save its text in
-the ordinary composer draft. Record-and-send uses the same queued-edit submit
-handler as the Send button, so success clears the submitted input and restores
-only a genuinely independent draft. Transcription receipts are scoped to both
+the ordinary composer draft. Direct voice confirmation posts to the pending prompt's
+`voice-edit` endpoint. HTTP 202 acknowledges durable acceptance. Recognition
+updates the existing prompt asynchronously. Only an independent ordinary draft
+may return after the edit. Transcription receipts are scoped to both
 the conversation and pending edit; an already submitted receipt must not be
-attached to the restored ordinary draft. If recognition finishes after leaving
-that edit, retain the audio for retry in its original edit instead of writing or
-sending to another composer.
+attached to the restored ordinary draft. A late result from an abandoned edit cannot be applied to
+another composer. When upload fails, retained audio can be retried in the
+original edit, including after reload.
 
 ## Browser regression
 
@@ -50,18 +51,16 @@ context for the same production checks. This does not emulate an iOS keyboard.
 
 `scripts/check-composer-voice-edit.mjs` additionally exercises the microphone
 callbacks with synthetic audio, real draft/queue/transcription HTTP routes and
-an isolated database. Only its local speech provider returns fixed text. Its
-`--expect-bug` mode reproduces the former 409 on record-and-send followed by a
-successful manual retry that restores a duplicate ordinary draft.
+an isolated database. Run it with the same environment variables as above.
+Use synthetic WebM input and a fixed local transcription result. The checks
+distinguish HTTP acceptance from completed recognition, verify that retry and
+reload preserve the original prompt, delay a response until after cancellation
+and confirm that ordinary drafts and queued messages stay independent.
 
-`scripts/composer-voice-edit-scenario.mjs` is reusable with an authenticated
-production context and a synthetic speech WAV (`audioBase64`). It uses the real
-production speech endpoint, respects its account rate limit and covers direct
-send, stop-to-text, independent drafts, submission failure/retry, a late result
-after cancellation, audio recovery after reload and ordinary voice sending.
-Production callers must clean up the fixture's transcription/audio receipts as
-well as its dedicated conversations. Synthetic microphone input does not verify
-physical microphone permissions or iOS Safari recording behavior.
+The reusable scenario in `scripts/composer-voice-edit-scenario.mjs` accepts
+a browser context and base64-encoded WebM bytes. Use a dedicated test instance
+and supply a fixture cleanup callback. A live speech provider may incur costs.
+Synthetic input cannot verify device permissions or iOS Safari recording.
 
 ## Submission liveness
 

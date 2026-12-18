@@ -70,7 +70,10 @@ export class OpportunityVoiceService {
           fs.copyFileSync(resolveVoiceRecordingPath(this.config.dataRoot, audio.relativePath), temporary);
           const lexicon = formatVoiceLexiconTerms(this.db.listVoiceLexiconTerms(row.user_id, idea.project_id, this.config.voiceLexiconMaxTerms));
           const provider = this.db.getTranscriptionProvider(row.user_id, this.config.transcriptionProvider);
-          text = (await this.transcription.transcribe(path.basename(temporary), { purpose: 'composer', draftText: row.draft_text, personalizedTerms: ['Codex Web', ...lexicon.lines] }, { provider })).trim();
+          text = (await this.transcription.transcribe(path.basename(temporary), {
+            purpose: 'composer', draftText: row.draft_text, personalizedTerms: ['Codex Web', ...lexicon.lines],
+            excludedTerms: this.db.suppressedVoiceLexiconTerms(row.user_id, idea.project_id),
+          }, { provider, userId: row.user_id })).trim();
           if (!text) throw new Error('没有识别到清晰语音，请重试。');
           // Retain recognized text even if saving fails (e.g. a long note).
           this.db.sqlite.prepare('UPDATE opportunity_voice_feedback SET transcript=? WHERE id=?').run(text, row.id);

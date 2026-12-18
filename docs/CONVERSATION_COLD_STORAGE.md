@@ -1,5 +1,9 @@
 # Optional cold-storage maintenance
 
+For the host storage lifecycle and deployment-time drive and folder selection,
+see [storage setup](STORAGE_LIFECYCLE.md#destination). This page describes the
+separate conversation archive CLI. Avoid running both against the same data.
+
 Cold storage remains disabled until the operator supplies its provider CLI,
 Drive ID, `age` recipient/identity, protected provider login and a scheduler.
 Use the `CODEX_WEB_COLD_STORAGE_*` names in `.env.example`. Set

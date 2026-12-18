@@ -22,6 +22,7 @@ export type AccountSkill = { name: string; files: AccountSkillFile[] };
 export type AccountSkillBundle = { version: 1; revision: string; skills: AccountSkill[] };
 export type RunRequest = {
   jobId: string;
+  resultDeliveryId?: string;
   conversationId: string;
   projectRoot: string;
   codexThreadId: string | null;
@@ -76,11 +77,12 @@ export type ThreadSnapshot = {
   activities: ThreadActivity[];
 };
 export type ServerMessage =
+  | import("./result-wire.js").ResultControl
   | ({ type: "gemini_accounts"; requestId: string } & GeminiAccountRequest)
   | { type: "node_transfer"; spec: import("./node-transfer-types.js").TransferSpec }
   | { type: "credential_replace"; workerId: string; credentialId: string; token: string }
   | { type: "run_release"; jobId: string }
-  | { type: "authenticated"; workerId: string; heartbeatIntervalMs: number; migrationOnly?: boolean }
+  | { type: "authenticated"; workerId: string; heartbeatIntervalMs: number; migrationOnly?: boolean; resultDelivery?: 1 }
   | { type: "project_watch"; projects: Array<{ id: string; rootPath: string }> }
   | { type: "request_failed"; requestId?: string; message: string }
   | { type: "project_fs"; requestId: string; action: "list" | "create" | "validate" | "initialize"; path: string; name?: string; content?: string }
@@ -101,6 +103,7 @@ export type ServerMessage =
   | { type: "codex_accounts"; requestId: string; action: "list" | "login_start" | "login_status" | "login_cancel" | "activate" | "delete" | "reset_credit"; label?: string; loginId?: string; accountId?: string; threadIds?: string[]; refreshUsage?: boolean; attemptId?: string; autoExpiresAt?: string; autoLowQuota?: string }
   | { type: "heartbeat_ack"; at: string };
 export type WorkerMessage =
+  | import("./result-wire.js").ResultOffer
   | ({ type: "gemini_accounts_result"; requestId: string; ok: boolean; message?: string } & GeminiAccountResult)
   | { type: "credential_saved"; credentialId: string }
   | { type: "hello"; protocolVersion: number; workerId: string; machineName: string; enrollmentToken: string; platform: string; workerVersion: string; workerRelease: string | null; workerCommit: string | null; capabilities: { completeWorkflows?: boolean; workerUpdate: boolean; waitAutomation: boolean; capacityConfig: boolean; dynamicWaitTool?: boolean; agentTurnContext?: boolean; accountSkills?: boolean; titleAgent?: boolean; geminiTitleAgent?: boolean; deviceCredentials?: boolean; codexAccounts?: boolean; geminiAccounts?: boolean; geminiUsage?: boolean; geminiUsageCached?: boolean; geminiSteering?: boolean; threadRolloutSize?: boolean; threadLifecycle?: boolean; nodeTransfers?: boolean }; codexVersion: string; capacity: number }

@@ -41,3 +41,16 @@ test("durable outbox never persists the enrollment hello or oversized payloads",
   assert.deepEqual(result, { accepted: false, dropped: 0, reason: "invalid" });
   assert.equal(fs.existsSync(file), false);
 });
+
+test("a reconnect cannot reconcile an obsolete heartbeat before pending results", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "worker-pending-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "outbox.json");
+  const outbox = new DurableOutbox(file);
+  outbox.enqueue({ type: "heartbeat", activeJobs: [] });
+  outbox.enqueue({ type: "event", jobId: crypto.randomUUID(), event: {type: "failed", message: "fixture"} });
+  const seen: string[] = [];
+  new DurableOutbox(file).flushBeforeFreshHeartbeat(message => seen.push(message.type));
+  assert.deepEqual(seen, ["event"]);
+  assert.equal(new DurableOutbox(file).length, 0);
+});

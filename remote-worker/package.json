@@ -1,6 +1,6 @@
 {
   "name": "codex-web-remote-worker",
-  "version": "1.22.9",
+  "version": "1.22.12",
   "private": true,
   "type": "module",
   "engines": {

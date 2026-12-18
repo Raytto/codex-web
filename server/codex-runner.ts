@@ -1,3 +1,4 @@
+import type { ResultOffer } from "../remote-worker/src/result-wire.js";
 import { prepareTenantSandbox } from "./upload-permissions.js";
 import { finalChoiceInstructions, readFinalChoiceBinding } from "./final-choice-binding.js";
 import { streamTrialForTurn, type StreamTrial } from "./job-event-stream.js";
@@ -38,7 +39,7 @@ import { loadAccountSkillBundle } from "./account-skills.js";
 import { appendPersonalContextToUserPrompt, buildAgentSteerPrompt, buildAgentTurnPrompt, decideImageInput, isSupportedImageAttachment, type AgentAttachmentContext } from "./agent-context.js";
 import { containsPersonalContext, loadPersonalContextForTurn, stripPersonalContext } from "./personal-context.js";
 import { buildOptionalCapabilityRoutingHint, resolveProjectTextCapabilities } from "./optional-capabilities.js";
-import { RemoteWorkerGateway, type StoredArtifact } from "./remote-worker-gateway.js";
+import { RemoteWorkerGateway, RemoteReceiptPending, type StoredArtifact } from "./remote-worker-gateway.js";
 import { remoteWorkerHasCapacity } from "./remote-worker-capacity.js";
 import { HOST_EXECUTOR_ID, workerIdFromExecutor } from "./remote-worker-protocol.js";
 import { TENANT_LOCAL_EXECUTOR_ID, assertTenantProjectRoot, createTenantProjectDirectory, initializeTenantProjectDirectory, listTenantProjectDirectories, validateTenantProjectDirectory } from "./tenant-projects.js";
@@ -49,6 +50,7 @@ import { cleanupOwnedStagingDirectory } from "./owned-staging.js";
 import { MODEL_CAPACITY_CONTINUATION_PROMPT, UPSTREAM_ROUTING_CONTINUATION_PROMPT } from "./internal-messages.js";
 import { withTaskRecoveryPrompt } from "./task-recovery.js";
 import { SqliteJobEventQueue, retrySqliteWrite } from "./sqlite-job-events.js";
+import { activeJobSelection, rememberRunSelection } from "./reply-selection.js";
 import { createAntigravityStageFeedback } from "./antigravity-progress.js";
 
 export { MODEL_CAPACITY_CONTINUATION_PROMPT, isModelCapacityContinuationPrompt } from "./internal-messages.js";
@@ -178,7 +180,9 @@ export class CodexRunner {
     const report = { resumed: 0, rolledBack: 0, published: 0, orphaned: 0, errors: [] as string[] };
     const recoverable = this.db.listRecoverableJobFinalizations();
     for (const job of recoverable) {
-      if (this.abortControllers.has(job.id)) continue;
+      // RemoteResults owns staged receipt reconciliation, including quota and
+      // authorization checks. Committed publications use this normal journal.
+      if (this.abortControllers.has(job.id) || job.status === "delivering") continue;
       if (options.committedOnly && (job.status !== "completed" || job.finalization_state !== "db_committed")) continue;
       try {
         const payload = parseFinalizationPayload(job.finalization_payload);
@@ -617,6 +621,7 @@ export class CodexRunner {
     controller.signal.addEventListener("abort", () => eventQueue.close(), { once: true });
     let runtimeRoot: string | undefined;
     let remoteArtifacts: StoredArtifact[] = [];
+    let remoteDelivery: ResultOffer | undefined;
     let remoteOmittedArtifacts: NonNullable<Extract<TenantWorkerEvent, { type: "completed" }>["omittedArtifacts"]> = [];
     let executionObserved = false;
     let capacityAttemptHadProgress = false;
@@ -628,6 +633,7 @@ export class CodexRunner {
       this.db.workflows.assertJob(jobId);
       const conversation = this.db.getConversation(conversationId);
       if (!conversation) throw new Error("会话不存在");
+      if (!options.resumeRemote) await retrySqliteWrite(this.db.sqlite, () => rememberRunSelection(this.db.sqlite, jobId, conversationId, selection));
       const tenant = ensureTenant(this.config.tenantRoot, conversation.user_id);
       const accountSkills = loadAccountSkillBundle(tenant.library);
       const workspace = ensureTenantWorkspace(this.config.tenantRoot, conversation.user_id, conversationId);
@@ -846,6 +852,7 @@ export class CodexRunner {
                 this.db.recordPersonalContextReceipt(jobId, personalContextSnapshot.revision, personalContextSnapshot.fingerprint);
               }
               this.db.saveJobAttemptState(jobId, attemptState);
+              if (this.db.sqlite.prepare("SELECT 1 FROM jobs j JOIN messages m ON m.id=j.message_id WHERE j.id=? AND m.voice_delivery IS NOT NULL").get(jobId)) this.publish(jobId, "status", { status: "running", inputAccepted: true, label: "线程已接收，正在执行" });
             }
             return;
           }
@@ -939,7 +946,9 @@ export class CodexRunner {
               },
             } : {}),
           }, attemptUploads.map((row) => ({ row, absolutePath: resolveInside(workspace, row.relative_path) })), callbacks));
-          remoteArtifacts = result.artifacts;
+          remoteDelivery = result.delivery;
+          if (result.delivery) executionObserved = true;
+          remoteArtifacts = result.delivery?.manifest?.files.map(f => ({ ...f, id: "", tempPath: "" })) ?? result.artifacts;
           remoteOmittedArtifacts = result.omittedArtifacts;
           return result.finalResponse;
         }
@@ -966,44 +975,9 @@ export class CodexRunner {
       await retrySqliteWrite(this.db.sqlite, () => this.publish(jobId, "status", { status: "running", label: "正在校验并原子登记结果" }));
       const messageId = newId();
       const createdAt = new Date().toISOString();
-      const finalResponse = stripPersonalContext(
-        (conversation.title_source === "ai" ? extractLeakedAutoTitleAnswer(rawFinalResponse, true) : null)
-          ?? rawFinalResponse,
-      );
-      const finalChoice = engine === "codex" ? readFinalChoiceBinding(this.db, jobId, conversationId, finalResponse) : { content: finalResponse };
-      const remoteArtifactCandidates = remoteArtifacts.map((artifact) => ({
-        artifact,
-        deliveryName: remoteArtifactDeliveryName(artifact.name),
-      }));
-      const rejectedRemoteArtifacts = remoteArtifactCandidates.filter((item) => !item.deliveryName);
-      const omissionItems = [
-        ...remoteOmittedArtifacts.map((item) => `${item.path}（${remoteOmissionReason(item.reason)}）`),
-        ...rejectedRemoteArtifacts.map(({ artifact }) => `${remoteArtifactDisplayName(artifact.name)}（隐藏或异常文件名不允许交付）`),
-      ];
-      const omissionNotice = omissionItems.length > 0
-        ? `\n\n> Remote Worker 结果文件提示：${omissionItems.join("；")}`
-        : "";
-      const safeFinalResponse = sanitizeAgentMarkdown(`${finalChoice.content}${omissionNotice}`, this.db.listFiles(conversationId));
-      const message = {
-        id: messageId,
-        conversation_id: conversationId,
-        role: "assistant" as const,
-        content: safeFinalResponse || "任务已完成。",
-        created_at: createdAt,
-      };
-      const fileSources: FinalizationFileSource[] = [];
-      if (remoteWorkerId) {
-        for (const { artifact, deliveryName } of remoteArtifactCandidates) {
-          if (!deliveryName) continue;
-          const fileId = newId();
-          const storedPath = path.posix.join("deliverables", fileId, deliveryName);
-          fileSources.push({ row: {
-            id: fileId, conversation_id: conversationId, message_id: messageId,
-            original_name: deliveryName, relative_path: storedPath, mime_type: artifact.mimeType,
-            size: artifact.size, kind: "output", created_at: createdAt,
-          }, sourcePath: artifact.tempPath, expectedSha256: artifact.sha256 });
-        }
-      } else {
+      const { message, finalChoice, fileSources, selectedSlots } = this.prepareAnswer(
+        conversationId, jobId, engine === "codex", messageId, createdAt, rawFinalResponse, remoteArtifacts, remoteOmittedArtifacts);
+      if (!remoteWorkerId) {
         const after = await snapshotDeliverables(workspace);
         let hasExplicitImageOutput = false;
         for (const [relativePath, fingerprint] of after) {
@@ -1054,6 +1028,13 @@ export class CodexRunner {
       }
       const stagedPayload: JobFinalizationPayload = { message, finalChoice: finalChoice.binding, files: fileSources.map(({ row }) => row),
         ...(personalContextSnapshot ? { personalContextRevision: personalContextSnapshot.revision, personalContextFingerprint: personalContextSnapshot.fingerprint } : {}) };
+      const delivery = remoteDelivery;
+      if (remoteWorkerId && delivery?.manifest && (selectedSlots.length || delivery.progress.state !== "ready")) {
+        controller.signal.throwIfAborted();
+        await retrySqliteWrite(this.db.sqlite, () => this.remoteWorkers.results.register(remoteWorkerId, delivery, stagedPayload, selectedSlots));
+        this.remoteWorkers.release(jobId);
+        return;
+      }
       await retrySqliteWrite(this.db.sqlite, () => this.db.stageJobFinalization(jobId, stagedPayload));
       const readyPayload = { ...await prepareJobFinalization(this.config.dataRoot, jobId, message, fileSources), finalChoice: finalChoice.binding,
         ...(personalContextSnapshot ? { personalContextRevision: personalContextSnapshot.revision, personalContextFingerprint: personalContextSnapshot.fingerprint } : {}) };
@@ -1065,9 +1046,18 @@ export class CodexRunner {
         console.warn("Finalization staging cleanup failed", error instanceof Error ? error.message : error);
       });
     } catch (error) {
+      if (error instanceof RemoteReceiptPending && !controller.signal.aborted
+        && await retrySqliteWrite(this.db.sqlite, () => this.remoteWorkers.results.waitForReceipt(error.workerId, jobId, error.deliveryId))) {
+        this.remoteWorkers.release(jobId);
+        return;
+      }
       if(error instanceof ExecutionUncertainError)this.db.workflows.executionUncertain(jobId,error.message);
       const errorMessage = error instanceof Error ? error.message : "Agent 任务失败";
       const committed = this.db.getJob(jobId);
+      if (committed?.status === "delivering") {
+        this.remoteWorkers.release(jobId);
+        return;
+      }
       if (committed?.status === "completed" && ["db_committed", "published"].includes(committed.finalization_state)) {
         // The message/files are already durable. Keep the recovery journal and
         // retry only publication in the background, never the model or tools.
@@ -1167,13 +1157,74 @@ export class CodexRunner {
       if (!conversation || !project || !workerIdFromExecutor(project.executor_id) || !job.message_id) continue;
       const message = this.db.getMessage(job.message_id);
       if (!message) continue;
+      const running = activeJobSelection(this.db.sqlite, job);
       const selection: AgentSelection = {
-        model: job.agent_model ?? "gpt-5.6-sol",
-        reasoningEffort: (job.reasoning_effort ?? "high") as AgentSelection["reasoningEffort"],
+        model: running.agent_model ?? "gpt-5.6-sol",
+        reasoningEffort: (running.reasoning_effort ?? "high") as AgentSelection["reasoningEffort"],
       };
       recoveries.push(this.run(job.id, conversation.id, message.content, this.db.listFilesForMessage(message.id), selection, { resumeRemote: true }));
     }
     return Promise.allSettled(recoveries).then(() => undefined);
+  }
+
+  // A delayed, authenticated execution receipt may populate only its own
+  // waiting message. This path never creates an execution or a model session.
+  receiveLateResult(workerId: string, offer: ResultOffer, messageId: string): void {
+    const job = this.db.getJob(offer.jobId);
+    const previous = this.db.getMessage(messageId);
+    if (!offer.manifest || !job || job.status !== "delivering" || !previous || previous.conversation_id !== job.conversation_id) return;
+    const { message, finalChoice, fileSources, selectedSlots } = this.prepareAnswer(job.conversation_id, job.id,
+      engineForModel(job.agent_model ?? "") === "codex", messageId, previous.created_at, offer.manifest.finalResponse,
+      offer.manifest.files.map(f => ({ ...f, id: "", tempPath: "" })), offer.manifest.omittedArtifacts);
+    this.remoteWorkers.results.register(workerId, offer,
+      { message, finalChoice: finalChoice.binding, files: fileSources.map(source => source.row) }, selectedSlots);
+  }
+
+  private prepareAnswer(conversationId: string, jobId: string, isCodex: boolean, messageId: string, createdAt: string,
+    rawFinalResponse: string, remoteArtifacts: StoredArtifact[], remoteOmittedArtifacts: NonNullable<Extract<TenantWorkerEvent, { type: "completed" }>["omittedArtifacts"]>) {
+    const conversation = this.db.getConversation(conversationId);
+    if (!conversation) throw new Error("会话不存在");
+    const finalResponse = stripPersonalContext(
+      (conversation.title_source === "ai" ? extractLeakedAutoTitleAnswer(rawFinalResponse, true) : null)
+        ?? rawFinalResponse,
+    );
+    const finalChoice = isCodex ? readFinalChoiceBinding(this.db, jobId, conversationId, finalResponse) : { content: finalResponse };
+    const remoteArtifactCandidates = remoteArtifacts.map((artifact) => ({
+      artifact,
+      deliveryName: remoteArtifactDeliveryName(artifact.name),
+    }));
+    const rejectedRemoteArtifacts = remoteArtifactCandidates.filter((item) => !item.deliveryName);
+    const omissionItems = [
+      ...remoteOmittedArtifacts.map((item) => `${item.path}（${remoteOmissionReason(item.reason)}）`),
+      ...rejectedRemoteArtifacts.map(({ artifact }) => `${remoteArtifactDisplayName(artifact.name)}（隐藏或异常文件名不允许交付）`),
+    ];
+    const omissionNotice = omissionItems.length > 0
+      ? `\n\n> Remote Worker 结果文件提示：${omissionItems.join("；")}`
+      : "";
+    const answer = omissionItems.length
+      ? finalChoice.content.replace(/^\s*\[[^\]]+\]\(#pp-status-success\)/, "[部分完成](#pp-status-pending)") : finalChoice.content;
+    const safeFinalResponse = sanitizeAgentMarkdown(`${answer}${omissionNotice}`, this.db.listFiles(conversationId));
+    const message = {
+      id: messageId,
+      conversation_id: conversationId,
+      role: "assistant" as const,
+      content: safeFinalResponse || "任务已完成。",
+      created_at: createdAt,
+    };
+    const fileSources: FinalizationFileSource[] = [];
+    const selectedSlots: Array<string | null> = [];
+    for (const { artifact, deliveryName } of remoteArtifactCandidates) {
+      if (!deliveryName) { selectedSlots.push(null); continue; }
+      const fileId = newId();
+      selectedSlots.push(fileId);
+      const storedPath = path.posix.join("deliverables", fileId, deliveryName);
+      fileSources.push({ row: {
+        id: fileId, conversation_id: conversationId, message_id: messageId,
+        original_name: deliveryName, relative_path: storedPath, mime_type: artifact.mimeType,
+        size: artifact.size, sha256: artifact.sha256, kind: "output", created_at: createdAt,
+      }, sourcePath: artifact.tempPath, expectedSha256: artifact.sha256 });
+    }
+    return { message, finalChoice, fileSources, selectedSlots };
   }
 
   private hostWorkspace(userId: string, conversationId: string): string {

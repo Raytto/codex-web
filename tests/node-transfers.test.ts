@@ -1,3 +1,4 @@
+import { heavySample } from './verification-samples.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -164,7 +165,7 @@ test(
     try {
       const source = path.join(f.root, "large-source"),
         target = path.join(f.root, "resumed-target");
-      fs.writeFileSync(source, crypto.randomBytes(24 * 1024 * 1024));
+      fs.writeFileSync(source, crypto.randomBytes((heavySample("transfer", "remote") ? 24 : 8) * 1024 * 1024));
       const input = {
         source: { executorId: "a", path: source },
         target: { executorId: "b", path: target },
@@ -241,7 +242,7 @@ test(
     try {
       const source = path.join(f.root, "restart-source"),
         target = path.join(f.root, "restart-target");
-      fs.writeFileSync(source, crypto.randomBytes(24 * 1024 * 1024));
+      fs.writeFileSync(source, crypto.randomBytes((heavySample("transfer", "remote") ? 24 : 8) * 1024 * 1024));
       const row = f.coordinator.create("owner", null, {
         source: { executorId: "a", path: source },
         target: { executorId: "b", path: target },

@@ -1,24 +1,17 @@
+import { constrainedCodexArguments } from "./constrained-codex.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { codexLaunch } from "./codex-client.js";
 
-export const TITLE_AGENT_MODEL = "gpt-5.6-luna";
+export const TITLE_AGENT_MODEL = process.env.CWW_CONVERSATION_TITLE_MODEL?.trim() || "";
 export const TITLE_AGENT_REASONING_EFFORT = "low";
 const schema = { type: "object", additionalProperties: false, properties: { title: { type: "string", minLength: 2, maxLength: 10 } }, required: ["title"] };
 
-export function conversationTitleAgentArguments(schemaPath: string, outputPath: string): string[] {
-  return [
-    "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
-    "--sandbox", "read-only", "--model", TITLE_AGENT_MODEL,
-    "--config", `model_reasoning_effort=${JSON.stringify(TITLE_AGENT_REASONING_EFFORT)}`,
-    "--config", "web_search=\"disabled\"", "--config", "tools.web_search=false",
-    "--config", "tools.view_image=false", "--config", "features.shell_tool=false",
-    "--config", "features.unified_exec=false", "--config", "agents.enabled=false",
-    "--config", "approval_policy=\"never\"", "--config", "history.persistence=\"none\"",
-    "--output-schema", schemaPath, "--output-last-message", outputPath, "--json", "-",
-  ];
+export function conversationTitleAgentArguments(schemaPath: string, outputPath: string, model = TITLE_AGENT_MODEL): string[] {
+  if (!model) throw new Error("CWW_CONVERSATION_TITLE_MODEL is not configured");
+  return constrainedCodexArguments(model, TITLE_AGENT_REASONING_EFFORT, schemaPath, outputPath);
 }
 
 export async function runConversationTitleAgent(prompt: string, timeoutMs: number, signal?: AbortSignal): Promise<string> {

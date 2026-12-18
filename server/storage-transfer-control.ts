@@ -19,7 +19,7 @@ export function watchStorageChild(child:ChildProcess):()=>void{
 }
 /** Inactivity, not object age or the between-object maintenance budget.
  * Nested upload/verification progress keeps a backpressured archive alive. */
-export async function withStorageTransfer<T>(operation:(signal:AbortSignal)=>Promise<T>,idleMs=300_000):Promise<T>{
+export async function withStorageTransfer<T>(operation:(signal:AbortSignal)=>Promise<T>,idleMs=300_000,admission?:()=>void):Promise<T>{
  if(!Number.isSafeInteger(idleMs)||idleMs<20)throw new Error('storage_transfer_idle_budget');
  const parent=transfers.getStore(),controller=new AbortController();
  const transfer:Transfer={controller,lastProgress:Date.now(),stage:'starting',bytes:0,started:Date.now()};
@@ -28,6 +28,11 @@ export async function withStorageTransfer<T>(operation:(signal:AbortSignal)=>Pro
  if(parent?.controller.signal.aborted)parentAbort();
  let lastReport=Date.now();
  const timer=setInterval(()=>{
+  // Background copies hold only resumable intents. A foreground request
+  // can interrupt the current network stream, not just the next item.
+  if(admission&&!controller.signal.aborted){
+    try{admission();}catch(e){controller.abort(e);}
+  }
   const idle=Date.now()-transfer.lastProgress;
   if(Date.now()-lastReport>=30_000){lastReport=Date.now();process.stderr.write(JSON.stringify({event:'storage_transfer_progress',stage:transfer.stage,bytes:transfer.bytes,elapsedMs:Date.now()-transfer.started,idleMs:idle})+'\n');}
   if(idle>=idleMs&&!controller.signal.aborted){

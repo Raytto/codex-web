@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { TranscriptionError } from "./transcription-error.js";
 
 export const VOICE_SILENCE_TRIM = {
   frameMs: 20,
@@ -114,6 +115,16 @@ export function trimWavSilenceBuffer(input: Buffer): { buffer: Buffer; stats: Si
   };
 }
 
+/** Native audio transcription keeps every frame, including quiet corrections
+ * at the end. Reject digital silence locally without using a speech threshold. */
+export function inspectWavRecording(inputPath: string) {
+  const wav = readPcmWav(fs.readFileSync(inputPath));
+  return {
+    durationSeconds: wav.samples.length / wav.sampleRate,
+    hasSignal: wav.samples.some(sample => Math.abs(sample) > 8),
+  };
+}
+
 export function trimWavSilenceFile(inputPath: string, outputPath: string): SilenceTrimStats {
   const { buffer, stats } = trimWavSilenceBuffer(fs.readFileSync(inputPath));
   fs.writeFileSync(outputPath, buffer, { mode: 0o600 });
@@ -158,7 +169,7 @@ function normalizeVoiceRuns(voiced: boolean[], frameCount: number): Run[] {
 }
 
 function readPcmWav(input: Buffer): WavPcm {
-  if (input.toString("ascii", 0, 4) !== "RIFF" || input.toString("ascii", 8, 12) !== "WAVE") throw new Error("录音 WAV 格式无效。");
+  if (input.toString("ascii", 0, 4) !== "RIFF" || input.toString("ascii", 8, 12) !== "WAVE") throw new TranscriptionError("录音 WAV 格式无效。", 422);
   let offset = 12;
   let sampleRate = 0;
   let channels = 0;
@@ -183,7 +194,7 @@ function readPcmWav(input: Buffer): WavPcm {
     offset = payload + size + (size % 2);
   }
   if (audioFormat !== 1 || channels !== 1 || bitsPerSample !== 16 || !sampleRate || dataOffset < 0 || dataSize < 2) {
-    throw new Error("录音必须是单声道 PCM WAV。");
+    throw new TranscriptionError("录音必须是单声道 PCM WAV。", 422);
   }
   const sampleCount = Math.floor(dataSize / 2);
   const samples = new Int16Array(sampleCount);

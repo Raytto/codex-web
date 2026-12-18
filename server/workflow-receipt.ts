@@ -12,7 +12,7 @@ const completionSchema = {
     releases: "deployment 必填 [{instance: 注册实例名, requestId: 发布编号, sha: 完整SHA}]；必须已有 accepted/cleaned 回执",
   },
 };
-const releaseRule = "complete 只申请完成；当前目标验收后可完成；普通排队项不影响本次成功，执行退出且成功后自动独立登记；本任务续跑、重试及已投递引导仍须完成";
+const releaseRule = "同会话的追问、待发、转写和引导归同一任务，须与续跑和重试一起处理完。若补充须等本轮退出才能投递，请以“处理中”结束本轮，队列将接续原任务。complete 只申请完成，执行退出且成功后才释放名额。新补充会撤销收尾。";
 
 /** Model-facing projection only. Durable rows, evidence and audit events stay intact. */
 export function workflowReceipt(row: WorkflowRow, action: string, capacity: number) {

@@ -12,6 +12,14 @@ if(process.argv.includes('--prune')){
  const result=spawnSync('npm',['prune','--omit=dev'],{stdio:'inherit'});
  if(result.error)throw result.error;
  if(result.status!==0)throw new Error('Production dependency prune failed');
+ // The Linux web and host runtimes share the same glibc ABI. Remove only
+ // complete binaries for the other ABI, before tracing optional packages.
+ if(process.argv.includes('--linux-runtime') && process.platform==='linux' &&
+    process.arch==='x64' && process.report.getReport().header.glibcVersionRuntime) {
+  for(const pkg of ['sharp-linuxmusl-x64','sharp-libvips-linuxmusl-x64']){
+   fs.rmSync(path.join('node_modules','@img',pkg),{recursive:true,force:true});
+  }
+ }
 }
 const root=process.cwd();
 const hash=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');

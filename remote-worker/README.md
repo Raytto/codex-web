@@ -84,7 +84,7 @@ Worker 1.16.3 recognizes the phase-less assistant reply used by legacy Codex rol
 
 Worker 1.16.4 stops an older completed commentary-only turn from keeping the whole thread running after a later turn has produced a terminal assistant reply. Commentary on the newest unsuperseded turn remains live, so active desktop work still keeps its running indicator.
 
-Worker 1.16.5 advertises a dedicated conversation-title capability. The server can ask the same machine that owns a project to run a schema-constrained, ephemeral `gpt-5.6-luna`/low Codex naming turn. It creates no Codex Web Job and no durable Codex thread; only the server's separate title audit row persists.
+Worker 1.16.5 advertises a dedicated conversation-title capability. The server can ask the same machine that owns a project to run a schema-constrained, ephemeral operator-selected `CWW_CONVERSATION_TITLE_MODEL`/low Codex naming turn. It creates no Codex Web Job and no durable Codex thread; only the server's separate title audit row persists.
 
 Worker 1.17.1 uses deterministic version packages for managed updates. The
 server build is the compile/test boundary; Windows nodes only download, verify,
@@ -245,3 +245,15 @@ Version 1.20.2 allows up to 256 automatically collected result files (including 
 ## Version 1.22.8
 
 The optional Gemini adapter uses pinned Antigravity CLI 1.5.20 and advertises ACP live-guidance and cached-usage capabilities. Existing accounts remain node-local; upgrading does not import a server account. Project text tools require explicit exact-scope authorization and an existing installation. Verify a real task, live guidance, usage refresh and reconnect on each configured device. See [ACP](../docs/GEMINI_ACP.md) and [text policies](../docs/WORK_TEXT_TOOLS.md).
+
+## 1.22.10 auxiliary naming / 辅助命名
+
+This hotfix is marked manual-update-only in its public release manifest. Build/update from this public revision using the normal commands above; no registered computer is upgraded implicitly. Set `CWW_CONVERSATION_TITLE_MODEL` in the Worker service/process environment to a model available to your own Codex login, then restart. Empty configuration disables auxiliary naming and keeps fallback titles. The shared naming profile runs read-only, ephemeral, without shell, image, web or agent tools. See [upgrade checks](../docs/UPGRADE_20261218.md).
+
+## 1.22.12 resilient result delivery / 结果补传
+
+Servers negotiate result delivery with compatible Workers from 1.22.11. The Worker retains a bounded local manifest and retries incomplete transfers after reconnect. The server verifies the files before reporting completion. Retry sends the retained result only. Keep the Worker state directory across restarts and check the displayed expiry before cleanup. Older Workers keep the legacy path.
+
+执行结束后可能仍在回传。保留节点状态目录，等待文件核验完成。断线后可按界面提示补传，补传不会再次运行原任务。升级前先排空在途传输，核对服务端和节点版本。
+
+[Recovery steps and output selection / 恢复步骤与交付范围](../docs/REMOTE_RESULT_DELIVERY.md)

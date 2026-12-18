@@ -142,3 +142,37 @@ for (const timing of ['recognizing', 'recognized', 'queue-first', 'failed'] as c
     assert.equal(instance.db.listPendingPrompts(id).length, 0);
   });
 }
+
+test("a failed receipt rolls back the voice link, original draft and job, retry leaves a newer draft untouched", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "composer-voice-receipt-"));
+  const app = createApp({ projectRoot: process.cwd(), dataRoot: path.join(root, "data"), tenantRoot: path.join(root, "tenants"),
+    username: "fixture-user", passwordHash: bcrypt.hashSync("fixture", 4), sessionSecret: "composer-voice-test-session-secret-at-least32characters", queueAutoStart: false });
+  const { db } = app;
+  t.after(async () => { app.beginShutdown(); await app.waitForBackgroundTasks(); db.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const client = request.agent(app.app);
+  const { body } = await client.post("/api/auth/login").send({ username: "fixture-user", password: "fixture" }).expect(200);
+  const conversation = db.createConversation(crypto.randomUUID(), "isolated voice retry");
+  const id = crypto.randomUUID(), requestId = crypto.randomUUID();
+  db.createVoiceTranscription({ id, userId: LEGACY_USER_ID, conversationId: conversation.id,
+    rawText: "original", model: "fixture", promptVersion: "fixture", selectedTermIds: [] });
+  db.saveComposerDraft(conversation.id, "original", null, [id]);
+  const send = () => client.post(`/api/conversations/${conversation.id}/messages`).set("X-CSRF-Token", body.csrfToken)
+    .field("message", "original").field("requestId", requestId).field("useComposerDraft", "true");
+  const assigned = () => db.sqlite.prepare("SELECT message_id FROM voice_transcriptions WHERE id=?").get(id)?.message_id;
+  const count = () => db.sqlite.prepare("SELECT count(*) AS n FROM jobs WHERE conversation_id=?").get(conversation.id)?.n;
+  db.sqlite.exec("CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON conversation_input_receipts BEGIN SELECT RAISE(ABORT, 'receipt fixture'); END");
+  await send().expect(500);
+  assert.equal(db.sqlite.isTransaction, false);
+  assert.equal(assigned(), null);
+  assert.equal(count(), 0);
+  assert.deepEqual(db.getComposerDraftVoiceTranscriptionIds(conversation.id), [id]);
+  db.sqlite.exec("DROP TRIGGER fail_receipt");
+  const sent = await send().expect(202);
+  assert.equal(assigned(), sent.body.message.id);
+  db.saveComposerDraft(conversation.id, "second draft", null, []);
+  const replay = await send().expect(202);
+  assert.equal(replay.body.replay, true);
+  assert.equal(replay.body.message.id, sent.body.message.id);
+  assert.equal(count(), 1);
+  assert.equal(db.getComposerDraft(conversation.id)?.content, "second draft");
+});

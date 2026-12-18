@@ -6,7 +6,7 @@ import type { AppConfig } from "./config.js";
 import { AppDatabase, StorageQuotaExceededError, type FileRow, type ResumableUploadRow, type SessionRow } from "./db.js";
 import { newId, safeUploadName, tenantPaths } from "./paths.js";
 import { grantCompletedUploadAccess, openUploadDirectory, uploadBasename } from "./upload-permissions.js";
-import {largeStorageWriteBlocked} from './storage-metrics.js';
+import {UploadCapacity,uploadCapacityProblem,type UploadLease} from './upload-capacity.js';
 
 const TUS_VERSION = "1.0.0";
 const ACTIVE_STATES = new Set(["uploading", "finalizing"]);
@@ -14,7 +14,7 @@ const ACTIVE_STATES = new Set(["uploading", "finalizing"]);
 type ServiceOptions = {
   db: AppDatabase;
   config: AppConfig;
-  availableDiskBytes: (forceRefresh?: boolean) => number;
+  capacity?: UploadCapacity;
   maximumStoredBytesForUser: (userId: string) => number;
 };
 
@@ -67,7 +67,7 @@ export class ResumableUploadService {
   private readonly legacyRoot: string;
   private readonly db: AppDatabase;
   private readonly config: AppConfig;
-  private readonly availableDiskBytes: ServiceOptions["availableDiskBytes"];
+  private readonly capacity: UploadCapacity;
   private readonly maximumStoredBytesForUser: ServiceOptions["maximumStoredBytesForUser"];
   private readonly locks = new Set<string>();
   private readonly finalizations = new Map<string, Promise<ResumableUploadRow>>();
@@ -76,7 +76,7 @@ export class ResumableUploadService {
   constructor(options: ServiceOptions) {
     this.db = options.db;
     this.config = options.config;
-    this.availableDiskBytes = options.availableDiskBytes;
+    this.capacity = options.capacity ?? new UploadCapacity(options.db.sqlite,options.config);
     this.maximumStoredBytesForUser = options.maximumStoredBytesForUser;
     // Partials must live on the same mounted filesystem as tenant workspaces so
     // completion can be an atomic rename without temporarily duplicating a
@@ -152,16 +152,11 @@ export class ResumableUploadService {
     return res.status(204).end();
   }
 
-  private reservedRemainingBytes(): number {
-    return this.db.listActiveResumableUploads().reduce((total, upload) => total + Math.max(0, upload.size - upload.offset), 0);
-  }
-
   async create(req: Request, res: Response, session: SessionRow): Promise<Response> {
     if (!this.versionAccepted(req, res)) return res;
     const size = headerInteger(req.get("upload-length"));
     if (size === null) return res.status(400).json({ code: "UPLOAD_LENGTH_INVALID", error: "上传长度无效。" });
     if (size > this.config.maxUploadFileBytes) return res.status(413).json({ code: "UPLOAD_TOO_LARGE", error: "单个附件不能超过 2 GiB。" });
-    if(this.config.storageLifecycleEnabled && largeStorageWriteBlocked(this.db.sqlite,[this.config.dataRoot,this.config.tenantRoot],size))return res.status(507).json({code:'STORAGE_HIGH_WATERMARK',error:'存储正在整理，暂缓新增大文件；文字和小文件仍可使用，请稍后重试。'});
     let metadata: Map<string, string>;
     try { metadata = metadataValues(req.get("upload-metadata")); }
     catch { return res.status(400).json({ code: "UPLOAD_METADATA_INVALID", error: "上传元数据无效。" }); }
@@ -171,9 +166,6 @@ export class ResumableUploadService {
     const conversation = this.db.getConversationForUser(conversationId, session.user_id);
     if (!conversation) return res.status(404).json({ error: "会话不存在。" });
     if (conversation.archived_at) return res.status(409).json({ error: "会话已归档，请恢复后再继续发送。" });
-    if (this.availableDiskBytes(true) - this.reservedRemainingBytes() - size < this.config.minimumFreeDiskBytes) {
-      return res.status(507).json({ code: "DISK_WATERMARK", error: "服务器磁盘可用空间低于上传安全水位。" });
-    }
     const id = newId();
     const fileId = newId();
     const safeName = safeUploadName(originalName);
@@ -189,13 +181,15 @@ export class ResumableUploadService {
         id, user_id: session.user_id, conversation_id: conversationId, file_id: fileId,
         original_name: safeName.displayName, mime_type: mimeType, size, storage_name: storageName,
         final_name: safeName.diskName, created_at: now, updated_at: now, expires_at: this.expiresAt(),
-      }, this.maximumStoredBytesForUser(session.user_id));
+      }, this.maximumStoredBytesForUser(session.user_id),()=>this.capacity.check(size));
       if (upload.size === 0) upload = await this.finalize(upload);
       this.applyTusHeaders(res, upload);
       res.setHeader("Location", `${this.config.basePath}/api/uploads/${encodeURIComponent(id)}`);
       return res.status(201).end();
     } catch (error) {
       if (created) await fs.promises.rm(partialPath, { force: true }).catch(() => undefined);
+      const problem=uploadCapacityProblem(error);
+      if(problem)return res.status(problem.status).json({code:problem.code,error:problem.message});
       if (error instanceof StorageQuotaExceededError) return res.status(413).json({ code: error.code, error: "该账号的文件存储已达到安全上限，请先删除不再需要的文件。" });
       if (error instanceof Error && error.message === "DRAFT_FILE_LIMIT") return res.status(409).json({ code: "DRAFT_FILE_LIMIT", error: "单个会话草稿最多包含 12 个附件。" });
       console.error("Resumable upload creation failed", error instanceof Error ? error.message : error);
@@ -237,26 +231,35 @@ export class ResumableUploadService {
     const requestedOffset = headerInteger(req.get("upload-offset"));
     const contentLength = headerInteger(req.get("content-length"));
     if (requestedOffset === null || contentLength === null) return res.status(400).json({ error: "上传偏移或分块长度无效。" });
-    const stat = await fs.promises.stat(this.partialPath(upload)).catch(() => null);
-    const authoritativeOffset = stat?.size ?? upload.offset;
-    if (authoritativeOffset !== upload.offset) upload = this.db.reconcileResumableUploadOffset(upload.id, authoritativeOffset, this.expiresAt()) ?? upload;
-    if (requestedOffset !== authoritativeOffset) {
-      this.applyTusHeaders(res, upload);
-      res.setHeader("Upload-Offset", String(authoritativeOffset));
-      return res.status(409).end();
-    }
-    if (contentLength > this.config.resumableUploadChunkBytes || requestedOffset + contentLength > upload.size) {
-      return res.status(413).json({ code: "UPLOAD_CHUNK_TOO_LARGE", error: "上传分块超过允许大小。" });
-    }
-    if (this.locks.has(id)) return res.status(409).json({ code: "UPLOAD_BUSY", error: "同一附件已有上传分块正在处理。" });
+    // Lock before the first asynchronous stat. Cancellation and a second
+    // PATCH must not slip between reconciling the offset and opening the file.
+    if (this.isLocked(id)) return res.status(409).json({ code: "UPLOAD_BUSY", error: "同一附件已有上传分块正在处理。" });
     this.locks.add(id);
-    let cursor = requestedOffset;
+    let cursor = upload.offset;
     let handle: fs.promises.FileHandle | undefined;
+    let lease:UploadLease|undefined;
     try {
-      handle = await fs.promises.open(this.partialPath(upload), "r+");
+      const stat = await fs.promises.lstat(this.partialPath(upload));
+      if(!stat.isFile()||stat.nlink!==1||stat.size>upload.size)throw Error("UPLOAD_PARTIAL_UNSAFE");
+      const authoritativeOffset = stat.size;
+      if (authoritativeOffset !== upload.offset) upload = this.db.reconcileResumableUploadOffset(upload.id, authoritativeOffset, this.expiresAt()) ?? upload;
+      if (requestedOffset !== authoritativeOffset) {
+        this.applyTusHeaders(res, upload);
+        res.setHeader("Upload-Offset", String(authoritativeOffset));
+        return res.status(409).end();
+      }
+      if (contentLength > this.config.resumableUploadChunkBytes || requestedOffset + contentLength > upload.size) {
+        return res.status(413).json({ code: "UPLOAD_CHUNK_TOO_LARGE", error: "上传分块超过允许大小。" });
+      }
+      cursor=authoritativeOffset;
+      lease=this.capacity.begin("tus",upload.size,()=>cursor,id);
+      handle = await fs.promises.open(this.partialPath(upload), fs.constants.O_RDWR | fs.constants.O_NOFOLLOW);
+      const pinned=await handle.stat();
+      if(pinned.ino!==stat.ino||pinned.dev!==stat.dev||pinned.nlink!==1||pinned.size!==stat.size)throw Error("UPLOAD_PARTIAL_CHANGED");
       for await (const value of req) {
         const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
         if (cursor + chunk.length > requestedOffset + contentLength || cursor + chunk.length > upload.size) throw new Error("UPLOAD_BODY_TOO_LARGE");
+        lease.beforeWrite(chunk.length);
         let written = 0;
         while (written < chunk.length) {
           const result = await handle.write(chunk, written, chunk.length - written, cursor + written);
@@ -277,15 +280,19 @@ export class ResumableUploadService {
     } catch (error) {
       await handle?.sync().catch(() => undefined);
       await handle?.close().catch(() => undefined);
-      const currentSize = (await fs.promises.stat(this.partialPath(upload)).catch(() => null))?.size ?? cursor;
+      const observed = await fs.promises.lstat(this.partialPath(upload)).catch(() => null);
+      const currentSize = observed?.isFile() && observed.nlink===1 ? observed.size : cursor;
       if (currentSize >= upload.offset && currentSize <= upload.size) this.db.reconcileResumableUploadOffset(id, currentSize, this.expiresAt());
       if (!req.aborted) console.warn(JSON.stringify({ event: "resumable_upload_patch_failed", uploadId: id, offset: currentSize, error: error instanceof Error ? error.message : String(error) }));
       if (!res.headersSent && !req.aborted) {
+        const problem=uploadCapacityProblem(error);
+        if(problem)return res.status(problem.status).json({code:problem.code,error:problem.message,offset:currentSize});
         if (currentSize === upload.size) return res.status(500).json({ code: "UPLOAD_FINALIZATION_FAILED", error: "文件已完整接收，服务器将在重试时继续完成登记。" });
         return res.status(error instanceof Error && error.message === "UPLOAD_BODY_TOO_LARGE" ? 413 : 400).json({ error: "上传分块未完整接收，可从服务器确认的偏移继续。" });
       }
       return res;
     } finally {
+      lease?.finish();
       this.locks.delete(id);
     }
   }
@@ -351,28 +358,36 @@ export class ResumableUploadService {
           await fs.promises.rename(partialPath, finalPath);
         } catch (error) {
           if (!(error instanceof Error) || (error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-          if (this.availableDiskBytes(true) - upload.size < this.config.minimumFreeDiskBytes) throw new Error("DISK_WATERMARK_FINALIZE");
           // Copy through an exclusively created private inode. copyFile would
           // inherit source permissions only after creating the destination.
           const temporaryPath = `${finalPath}.${upload.id}.tus-finalizing`;
           await fs.promises.rm(temporaryPath, { force: true });
-          const temporary = await fs.promises.open(temporaryPath, "wx", 0o600);
+          let copied = 0;
+          const extra = this.capacity.begin('copy', upload.size, () => copied);
           try {
-            const source = await fs.promises.open(partialPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+            const temporary = await fs.promises.open(temporaryPath, "wx", 0o600);
             try {
-              for await (const chunk of source.createReadStream({ autoClose: false })) {
-                const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-                let offset = 0;
-                while (offset < buffer.length) {
-                  const written = await temporary.write(buffer, offset, buffer.length - offset);
-                  if (!written.bytesWritten) throw new Error("UPLOAD_WRITE_STALLED");
-                  offset += written.bytesWritten;
+              const source = await fs.promises.open(partialPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+              try {
+                for await (const chunk of source.createReadStream({ autoClose: false })) {
+                  const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                  extra.beforeWrite(buffer.length);
+                  let offset = 0;
+                  while (offset < buffer.length) {
+                    const written = await temporary.write(buffer, offset, buffer.length - offset);
+                    if (!written.bytesWritten) throw new Error("UPLOAD_WRITE_STALLED");
+                    offset += written.bytesWritten;
+                    copied += written.bytesWritten;
+                  }
                 }
-              }
-            } finally { await source.close(); }
-            await temporary.sync();
-          } finally { await temporary.close(); }
-          await fs.promises.rename(temporaryPath, finalPath);
+              } finally { await source.close(); }
+              await temporary.sync();
+            } finally { await temporary.close(); }
+            await fs.promises.rename(temporaryPath, finalPath);
+          } catch (error) {
+            await fs.promises.rm(temporaryPath,{force:true}).catch(()=>undefined);
+            throw error;
+          } finally { extra.finish(); }
         }
       } else if (!finalStat.isFile() || finalStat.nlink !== 1 || finalStat.size !== upload.size) {
         throw new Error("Final upload size or inode mismatch");

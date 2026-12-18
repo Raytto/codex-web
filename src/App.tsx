@@ -1,4 +1,8 @@
 import { browserStorage } from "./browser-storage";
+import {draftReceipt, sameDraftFiles, type DraftReceipt} from "./draft-submit";
+import { RemoteResult } from "./RemoteResult";
+import { rememberDraft, forgetDraft, recoverDraft, draftAfterEdit, markDraftWrite, matchesDraftWrite, draftConflict, keepDraftConflict, discardDraftConflict, type DraftText } from "./conversation/tab-draft";
+import { AgentSelectionQueue } from "./conversation/agentSelectionQueue";
 import { bindOpeningVoiceDraft } from "./conversation/voice-draft-store";
 import { forgetOpeningDraft, readOpeningDraft, writeOpeningDraft } from "./conversation/openingDraft";
 import { DraftAttachmentLabel, DraftImagePreview, type DraftAttachment } from "./conversation/DraftImagePreview";
@@ -11,7 +15,7 @@ import { ProcessChoices } from "./ProcessChoices";
 import { instance, BrandIcon } from "./instance";
 import {ConversationVoiceProvider,ConversationVoiceWorkspace,ConversationCallControl,useConversationCallActive} from './conversation-voice';
 import { DotEntry, DotProvider, DotLedgerMenuItem } from "./dot";
-import { canRunPendingPromptImmediately, contextUsageForModel, hasMultipleEngines, modelMenuOptions, modelReasoningOptions, pendingPromptActionMode, reasoningForModel } from "./agent-model-options";
+import { contextUsageForModel, hasMultipleEngines, modelMenuOptions, modelReasoningOptions, pendingPromptActionMode, reasoningForModel } from "./agent-model-options";
 import { AntigravityUsagePanel, clearAntigravityUsageSnapshots } from "./antigravity-usage-panel";
 import { TransientNotice, useNoticeState } from "./transient-notice";
 import { JudgmentWorkspace, JudgmentSidebar } from "./judgments";
@@ -45,7 +49,7 @@ import { api, ApiError, BASE_PATH, fileThumbnailUrl, fileUrl, isApiErrorStatus, 
 import { filePreviewIdFromPath, filePreviewUrl, fileReaderKind, isBrowserPreviewable, isLocalMarkdownUrl, publicFilePreviewIdFromPath, remoteMessageFileReferences, resolveMessageFileLink } from "./file-links";
 import { sanitizeAgentMarkdown } from "./agent-content";
 import { chooseComposerPrimaryAction } from "./composer-action";
-import { chooseSelectedConversation, mergeJobEvents } from "./recovery";
+import { chooseSelectedConversation, mergeJobEvents, voiceDeliveryLabel, voiceDeliveryProgress } from "./recovery";
 import { conversationLocation, readConversationLocation } from "./conversation-location";
 import { resolveAccountIdentity } from "./account-identity";
 import { accountSelectionStorageKeys, chooseSelectedProject, clearLegacySelectionStorage, readStoredSelection, writeStoredSelection } from "./account-selection-storage";
@@ -70,6 +74,7 @@ import { buildHandoffFirstTurn, CONTEXT_HANDOFF_PROMPT, latestContextHandoff } f
 import { PersonalMemoryDialog } from "./personal-memory-dialog";
 import { VoiceLexiconDialog } from "./voice-lexicon-dialog";
 import { PublicSharesDialog } from "./public-shares-dialog";
+import { watchClientUpdate } from "./client-update";
 import { canApplyDeferredInstanceReload } from "./reload-protection";
 import { AccountAuthDialog } from "./account-auth-dialog";
 import { DisplaySettingsDialog } from "./display-settings-dialog";
@@ -82,10 +87,16 @@ import type { ReaderSelection } from "./reader-ask";
 import { handleReaderLinkClick, ReaderBackLink } from "./reader/navigation";
 import { FileReaderLayout, preparedReaderDocument, useOutlineState } from "./reader/LegacyReader";
 import { ConversationVoicePanel } from "./conversation/ConversationVoiceInput";
+import { PendingVoiceStatus, VoiceTranscriptionStatus, type RetryVoice } from "./conversation/VoiceRecovery";
+import { guideFor, pendingDestination, usePendingAction,
+  type PendingDestination, type SubmitPendingAction } from "./conversation/pending-target";
 import { useConversationState } from "./conversation/useConversationState";
-import { useVoiceInput } from "./conversation/useVoiceInput";
+import { mergeVoiceParts } from "./voice-edit-caret";
+import { useVoiceInput, VOICE_INPUT_LIMIT_MS } from "./conversation/useVoiceInput";
+import type { PendingAction } from "./api";
 import type { VoiceInputContext } from "./conversation/useVoiceInput";
 import type { VoiceUploadOptions } from "./api";
+import { ExecutionLabel } from "./conversation/ExecutionLabel";
 import { ConversationMessageList } from "./conversation/ConversationMessageList";
 import { ConversationComposerReference } from "./conversation/ConversationComposer";
 import { SettingMenu } from "./conversation/SettingMenu";
@@ -777,6 +788,11 @@ function PublicFilePreviewPage({ fileId, resolvedTheme, themePreference, onTheme
   </main>;
 }
 
+type SearchVoiceBatch = {
+  clips: Array<{ text?: string; error?: string }>;
+  completed: number;
+};
+
 type SearchVoiceInputProps = {
   query: string;
   projectId?: string | null;
@@ -786,7 +802,7 @@ type SearchVoiceInputProps = {
 };
 
 function SearchVoiceInput({ query, projectId, disabled = false, onClear, onTranscript }: SearchVoiceInputProps) {
-  const [voiceState, setVoiceState] = useState<"idle" | "recording" | "transcribing">("idle");
+  const [voiceState, setVoiceState] = useState<"idle" | "starting" | "recording">("idle");
   const [voiceElapsed, setVoiceElapsed] = useState(0);
   const [voiceError, setVoiceError] = useState("");
   const [longPressArmed, setLongPressArmed] = useState(false);
@@ -797,17 +813,16 @@ function SearchVoiceInput({ query, projectId, disabled = false, onClear, onTrans
   const durationTimerRef = useRef<number | null>(null);
   const recordingLimitRef = useRef<number | null>(null);
   const chunksRef = useRef<Blob[]>([]);
-  const discardRecordingRef = useRef(false);
+  const acquiringRef = useRef<object | null>(null);
+  const batchRef = useRef<SearchVoiceBatch | null>(null);
+  const [progress, setProgress] = useState<{ completed: number; total: number } | null>(null);
   const waveformRef = useRef<HTMLCanvasElement>(null);
   const queryRef = useRef(query);
-  const projectIdRef = useRef(projectId);
-  const recordingProjectIdRef = useRef(projectId);
   const pressTimerRef = useRef<number | null>(null);
   const pressPointerRef = useRef<{ pointerId: number; startX: number; startY: number; triggered: boolean } | null>(null);
   const releaseAfterLongPressRef = useRef(false);
   const skipClickRef = useRef(false);
   queryRef.current = query;
-  projectIdRef.current = projectId;
 
   function releaseAudio() {
     if (animationRef.current !== null) cancelAnimationFrame(animationRef.current);
@@ -846,79 +861,115 @@ function SearchVoiceInput({ query, projectId, disabled = false, onClear, onTrans
   }
 
   async function startRecording() {
-    if (disabled || voiceState !== "idle") return;
+    if (disabled || acquiringRef.current || recorderRef.current) return;
     setVoiceError("");
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
       setVoiceError("当前浏览器不支持录音，请改用最新版 Chrome、Edge 或 Safari。");
       return;
     }
-    discardRecordingRef.current = false;
-    recordingProjectIdRef.current = projectIdRef.current;
+    const request = {};
+    acquiringRef.current = request;
+    releaseAfterLongPressRef.current = false;
+    setVoiceState("starting");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      if (acquiringRef.current !== request) { stream.getTracks().forEach((track) => track.stop()); return; }
+      streamRef.current = stream;
       const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
       const mimeType = candidates.find((candidate) => MediaRecorder.isTypeSupported(candidate)) ?? "";
       const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-      streamRef.current = stream; recorderRef.current = recorder; chunksRef.current = [];
-      recorder.ondataavailable = (event) => { if (event.data.size > 0) chunksRef.current.push(event.data); };
+      recorderRef.current = recorder; chunksRef.current = [];
+      recorder.ondataavailable = (event) => { if (recorderRef.current === recorder && event.data.size > 0) chunksRef.current.push(event.data); };
       recorder.onerror = () => {
-        discardRecordingRef.current = true;
-        if (recorder.state === "recording") recorder.stop();
-        releaseAudio(); setVoiceError("录音中断，请检查麦克风权限后重试。"); setVoiceState("idle");
+        if (recorderRef.current !== recorder) return;
+        cancelRecording(); setVoiceError("录音中断，请检查麦克风权限后重试。");
       };
-      recorder.onstop = () => void processRecording(recorder.mimeType || mimeType || "audio/webm");
+      recorder.onstop = () => {
+        if (recorderRef.current === recorder) void processRecording(recorder.mimeType || mimeType || "audio/webm");
+      };
       recorder.start(250);
       setVoiceElapsed(0); setVoiceState("recording");
       const startedAt = Date.now();
       durationTimerRef.current = window.setInterval(() => setVoiceElapsed(Math.floor((Date.now() - startedAt) / 1000)), 250);
       recordingLimitRef.current = window.setTimeout(() => {
-        if (recorder.state === "recording") { recorder.stop(); setVoiceState("transcribing"); }
+        if (recorder.state === "recording") recorder.stop();
       }, 5 * 60 * 1000);
       const AudioContextClass = window.AudioContext || (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (AudioContextClass) {
-        const audioContext = new AudioContextClass(); audioContextRef.current = audioContext;
-        const analyser = audioContext.createAnalyser(); analyser.fftSize = 128; analyser.smoothingTimeConstant = .76;
-        audioContext.createMediaStreamSource(stream).connect(analyser); drawWaveform(analyser);
+        try {
+          const audioContext = new AudioContextClass(); audioContextRef.current = audioContext;
+          const analyser = audioContext.createAnalyser(); analyser.fftSize = 128; analyser.smoothingTimeConstant = .76;
+          audioContext.createMediaStreamSource(stream).connect(analyser); drawWaveform(analyser);
+        } catch { /* Recording still works without a waveform. */ }
       }
-      if (releaseAfterLongPressRef.current) { releaseAfterLongPressRef.current = false; window.setTimeout(() => finishRecording(), 0); }
+      acquiringRef.current = null;
+      if (releaseAfterLongPressRef.current) finishRecording();
     } catch (reason) {
-      releaseAudio(); setVoiceState("idle");
+      if (acquiringRef.current !== request) return;
+      cancelRecording();
       const denied = reason instanceof DOMException && ["NotAllowedError", "PermissionDeniedError"].includes(reason.name);
       setVoiceError(denied ? "请允许浏览器使用麦克风，然后再试一次。" : "无法开始录音，请检查麦克风是否可用。");
     }
   }
 
   function finishRecording() {
-    if (voiceState !== "recording" || recorderRef.current?.state !== "recording") return;
-    recorderRef.current.stop(); setVoiceState("transcribing");
+    if (recorderRef.current?.state === "recording") recorderRef.current.stop();
+  }
+
+  function abandonRecording() {
+    acquiringRef.current = null;
+    const recorder = recorderRef.current;
+    recorderRef.current = null;
+    if (recorder?.state === "recording") recorder.stop();
+    releaseAudio(); chunksRef.current = [];
   }
 
   function cancelRecording() {
-    if (voiceState !== "recording") return;
-    discardRecordingRef.current = true;
-    if (recorderRef.current?.state === "recording") recorderRef.current.stop();
-    releaseAudio(); recorderRef.current = null; chunksRef.current = [];
+    abandonRecording();
     setVoiceState("idle"); setVoiceElapsed(0);
+  }
+
+  function clearSearch() {
+    batchRef.current = null;
+    setProgress(null); clearPress(); cancelRecording();
+    setVoiceError(""); onClear();
   }
 
   async function processRecording(mimeType: string) {
     releaseAudio(); recorderRef.current = null;
-    if (discardRecordingRef.current) { chunksRef.current = []; setVoiceState("idle"); setVoiceElapsed(0); return; }
+    setVoiceState("idle"); setVoiceElapsed(0);
     const blob = new Blob(chunksRef.current, { type: mimeType }); chunksRef.current = [];
-    if (blob.size === 0) { setVoiceError("没有录到声音，请重新录制。"); setVoiceState("idle"); return; }
+    if (blob.size === 0) { setVoiceError("没有录到声音，请重新录制。"); return; }
     const extension = mimeType.includes("ogg") ? "ogg" : mimeType.includes("mp4") ? "mp4" : "webm";
+    // Requests may finish out of order. Preserve clip order and append to the
+    // latest typed query once, so a partial batch cannot trigger a stale search.
+    const batch = batchRef.current ??= { clips: [], completed: 0 };
+    const clip: SearchVoiceBatch["clips"][number] = {};
+    batch.clips.push(clip);
+    setProgress({ completed: batch.completed, total: batch.clips.length });
     try {
       const result = await api.transcribeAudio(blob, `search-recording.${extension}`, {
-        projectId: recordingProjectIdRef.current ?? undefined,
+        projectId: projectId ?? undefined,
         draftText: queryRef.current,
         purpose: "search",
       });
-      onTranscript(result.text);
-      setVoiceState("idle"); setVoiceElapsed(0);
+      clip.text = result.text.trim();
+      if (!clip.text) clip.error = "没有识别到关键词，请重新录制。";
     } catch (reason) {
-      setVoiceError(reason instanceof Error ? reason.message : "语音识别失败，请重试。");
-      setVoiceState("idle");
+      clip.error = reason instanceof Error ? reason.message : "语音识别失败，请重试。";
     }
+    if (batchRef.current !== batch) return;
+    batch.completed++;
+    if (batch.completed < batch.clips.length) {
+      setProgress({ completed: batch.completed, total: batch.clips.length });
+      return;
+    }
+    batchRef.current = null;
+    setProgress(null);
+    const words = batch.clips.map((part) => part.text).filter(Boolean).join(" ");
+    const failure = batch.clips.find((part) => part.error);
+    if (failure?.error) setVoiceError(failure.error);
+    if (words) onTranscript(words);
   }
 
   function clearPress(pointerId?: number) {
@@ -930,7 +981,7 @@ function SearchVoiceInput({ query, projectId, disabled = false, onClear, onTrans
   }
 
   function beginPress(event: ReactPointerEvent<HTMLButtonElement>) {
-    if (event.pointerType !== "touch" || !event.isPrimary || disabled || voiceState === "transcribing") return;
+    if (event.pointerType !== "touch" || !event.isPrimary || disabled || voiceState !== "idle") return;
     clearPress();
     try { event.currentTarget.setPointerCapture(event.pointerId); } catch {}
     pressPointerRef.current = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, triggered: false };
@@ -954,29 +1005,45 @@ function SearchVoiceInput({ query, projectId, disabled = false, onClear, onTrans
     const triggered = pointer.triggered;
     clearPress(event.pointerId); skipClickRef.current = true;
     if (triggered) {
-      if (voiceState === "recording") finishRecording(); else releaseAfterLongPressRef.current = true;
+      if (recorderRef.current) finishRecording(); else if (acquiringRef.current) releaseAfterLongPressRef.current = true;
     } else if (voiceState === "idle") void startRecording();
     window.setTimeout(() => { skipClickRef.current = false; }, 0);
   }
 
   function handleClick() {
-    if (skipClickRef.current || disabled || voiceState === "transcribing") return;
+    if (skipClickRef.current || voiceState === "starting") return;
     if (voiceState === "recording") finishRecording(); else void startRecording();
   }
 
+  function cancelPress() {
+    if (pressPointerRef.current?.triggered) cancelRecording();
+    clearPress();
+  }
+
   useEffect(() => {
-    const cancel = () => clearPress();
-    window.addEventListener("blur", cancel); document.addEventListener("visibilitychange", cancel);
-    return () => { window.removeEventListener("blur", cancel); document.removeEventListener("visibilitychange", cancel); };
+    window.addEventListener("blur", cancelPress); document.addEventListener("visibilitychange", cancelPress);
+    return () => { window.removeEventListener("blur", cancelPress); document.removeEventListener("visibilitychange", cancelPress); };
   }, []);
-  useEffect(() => () => { discardRecordingRef.current = true; if (recorderRef.current?.state === "recording") recorderRef.current.stop(); releaseAudio(); }, []);
+  useLayoutEffect(() => () => {
+    batchRef.current = null;
+    if (pressTimerRef.current !== null) window.clearTimeout(pressTimerRef.current);
+    abandonRecording();
+  }, []);
 
   return <>
-    {query.length > 0 ? <button type="button" className="search-clear-button" onClick={() => { setVoiceError(""); onClear(); }} title="清空搜索" aria-label="清空搜索"><X size={17} /></button> : <button type="button" className={`search-mic-button ${voiceState !== "idle" ? "active" : ""} ${longPressArmed ? "long-press-armed" : ""}`} onClick={handleClick} onPointerDown={beginPress} onPointerMove={movePress} onPointerUp={endPress} onPointerCancel={() => clearPress()} onContextMenu={(event) => event.preventDefault()} disabled={disabled || voiceState === "transcribing"} title={voiceState === "recording" ? "停止并搜索" : "语音搜索（长按说话）"} aria-label={voiceState === "recording" ? "停止并搜索" : "语音搜索"}>
-      {voiceState === "recording" ? <Square size={15} fill="currentColor" /> : voiceState === "transcribing" ? <LoaderCircle className="spin" size={16} /> : <Mic size={17} />}
-    </button>}
-    {voiceState !== "idle" && <div className={`search-voice-panel ${voiceState}`}>
-      {voiceState === "recording" ? <><button type="button" className="search-voice-cancel" onClick={cancelRecording} title="取消录音" aria-label="取消录音"><X size={13} /></button><canvas ref={waveformRef} aria-label="实时音量波形" /><time>{formatVoiceDuration(voiceElapsed)}</time><button type="button" className="search-voice-stop" onClick={finishRecording} title="停止并搜索" aria-label="停止并搜索"><Square size={10} fill="currentColor" /></button></> : <><LoaderCircle className="spin" size={15} /><span>正在识别语音关键词…</span></>}
+    {(query.length > 0 || progress) && <button type="button" className="search-clear-button" onClick={clearSearch} title="清空搜索" aria-label="清空搜索"><X size={17} /></button>}
+    <button type="button" className={`search-mic-button ${voiceState !== "idle" ? "active" : ""} ${longPressArmed ? "long-press-armed" : ""}`}
+      onClick={handleClick} onPointerDown={beginPress} onPointerMove={movePress} onPointerUp={endPress} onPointerCancel={cancelPress}
+      onContextMenu={(event) => event.preventDefault()} disabled={disabled && voiceState === "idle"}
+      title={voiceState === "recording" ? "停止并搜索" : "语音搜索（长按说话）"} aria-label={voiceState === "recording" ? "停止并搜索" : "语音搜索"}>
+      {voiceState === "recording" ? <Square size={15} fill="currentColor" /> : voiceState === "starting" ? <LoaderCircle className="spin" size={16} /> : <Mic size={17} />}
+    </button>
+    {voiceState === "recording" ? <div className="search-voice-panel recording">
+      <button type="button" className="search-voice-cancel" onClick={cancelRecording} title="取消录音" aria-label="取消录音"><X size={13} /></button>
+      <canvas ref={waveformRef} aria-label="实时音量波形" /><time>{formatVoiceDuration(voiceElapsed)}</time>
+      <button type="button" className="search-voice-stop" onClick={finishRecording} title="停止并搜索" aria-label="停止并搜索"><Square size={10} fill="currentColor" /></button>
+    </div> : progress && <div className="search-voice-panel transcribing" role="status">
+      <LoaderCircle className="spin" size={15} /><span>正在识别语音关键词{progress.total > 1 ? ` ${progress.completed}/${progress.total}` : "…"}</span>
     </div>}
     {voiceError && <div className="search-voice-error" role="alert"><span>{voiceError}</span><button type="button" onClick={() => setVoiceError("")} aria-label="关闭语音搜索错误"><X size={12} /></button></div>}
   </>;
@@ -1137,7 +1204,6 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const [voiceInputActive, setVoiceInputActive] = useState(false);
   const [realtimeVoiceActive, setRealtimeVoiceActive] = useState(false);
   const [voiceTransfers, setVoiceTransfers] = useState<Record<string, boolean>>({});
-  const [instanceReloadDeferred, setInstanceReloadDeferred] = useState(false);
   const [editingPending, setEditingPending] = useConversationState<PendingPrompt | null>(composerScope, null);
   const [removedEditingFileIds, setRemovedEditingFileIds] = useConversationState<string[]>(composerScope, []);
   const [sending, setSending] = useState(false);
@@ -1153,11 +1219,26 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const [error, setError, errorRevision] = useNoticeState();
   const [cleanupRetry, setCleanupRetry] = useState<Conversation | null>(null);
   const [notice, setNotice, noticeRevision] = useNoticeState();
-  const [agentOptions, setAgentOptions] = useState<AgentOptions | null>(null);
   const [executorCatalogEpoch, setExecutorCatalogEpoch] = useState(0);
-  const [selectedModel, setSelectedModel] = useState("");
-  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort | "">("");
-  const [selectionSaving, setSelectionSaving] = useState(false);
+  const executorId = projects.find(project => project.id === activeProjectId)?.executor_id;
+  const selectionScope = selectedId ? composerSessionKeys.current.get(selectedId) ?? selectedId : openingScope ?? JSON.stringify([composerScope, executorId]);
+  // Opening the model menu refreshes the catalog. Keep the current node's
+  // options usable during that refresh, never across node or composer changes.
+  const catalogKey = JSON.stringify([selectionScope, activeProjectId, executorId]);
+  const [catalog, setCatalog] = useState<{ key: string; options: AgentOptions } | null>(null);
+  const agentOptions = catalog?.key === catalogKey ? catalog.options : null;
+  const [, renderSelection] = useState(0);
+  const [selections] = useState(() => new AgentSelectionQueue(() => renderSelection(value => value + 1)));
+  const selectionSession = useRef(true);
+  useLayoutEffect(() => {
+    selectionSession.current = true;
+    return () => { selectionSession.current = false; };
+  }, []);
+  const choice = selections.get(selectionScope);
+  const selection = choice?.pending ?? choice?.confirmed;
+  const selectedModel = selection?.model ?? "";
+  const reasoningEffort = selection?.reasoningEffort ?? "";
+  const selectionSaving = Boolean(choice?.pending);
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
   const [nodeTransfersOpen, setNodeTransfersOpen] = useState(false);
   const [transcriptionDialogOpen, setTranscriptionDialogOpen] = useState(false);
@@ -1210,12 +1291,20 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const askAgentQuoteRef = useRef(askAgentQuote);
   const composerDraftRef = useRef<ComposerDraft | null>(composerDraft);
   const draftUploadsRef = useRef<DraftUpload[]>(draftUploads);
+  const removingDraftFilesRef = useRef(new Map<string,Set<string>>());
+  const localDraftReceiptsRef = useRef(new Map<string,string>());
   const draftUploadControllersRef = useRef(new Map<string, AbortController>());
   const draftTusUploadsRef = useRef(new Map<string, TusUploadClient>());
   const cancelledDraftUploadIdsRef = useRef(new Set<string>());
   const draftLoadedConversationRef = useRef<string | null>(null);
   const draftCacheRef = useRef(new Map<string, CachedComposerDraft>());
   const draftSyncedSignaturesRef = useRef(new Map<string, string>());
+  const [remoteConflict, setRemoteConflict] = useConversationState<ComposerDraft | null | undefined>(composerScope, undefined);
+  const [conflictCopy, setConflictCopy] = useConversationState<(DraftText & {editing?:string; files?:File[]}) | undefined>(composerScope, undefined);
+  const draftReadSequenceRef = useRef(0);
+  const appliedDraftReadsRef = useRef(new Map<string, number>());
+  const latestDraftJobRef = useRef(new Map<string, string|null>());
+  const draftScopeFor = (conversation:string, editing?:string) => ({account:session.accountId!,conversation,editing});
   const draftMutationGenerationRef = useRef(new Map<string, number>());
   const composerMutationsRef = useRef(new Map<string, number>());
   const draftSaveTimerRef = useRef<number | null>(null);
@@ -1224,13 +1313,11 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const touchDragRef = useRef<TouchDrag | null>(null);
   const sidebarResizeRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
   const executorCatalogTimesRef = useRef(new Map<string, string | null>());
-  const serverInstanceIdRef = useRef<string | null>(null);
   const maintenancePhaseRef = useRef(maintenancePhase);
   const deploymentPhaseRef = useRef<DeploymentPhase>("idle");
   const voiceInputActiveRef = useRef(false);
   const realtimeVoiceActiveRef = useRef(false);
   const handleRealtimeVoiceActivity = useCallback((active: boolean) => { realtimeVoiceActiveRef.current = active; setRealtimeVoiceActive(active); }, []);
-  const instanceReloadDeferredRef = useRef(false);
   const conversationSelectionReadyRef = useRef(conversationRoute.explicit);
   const creatingConversationProjectsRef = useRef(new Map<string, {
     scope: string;
@@ -1265,19 +1352,35 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     const source = new EventSource(`${BASE_PATH}/api/system/events`);
     let stopped = false;
     let statusRefreshInFlight = false;
-    const applySystemStatus = (status: SystemStatus): boolean => {
-      if (serverInstanceIdRef.current && status.instanceId && serverInstanceIdRef.current !== status.instanceId) {
-        serverInstanceIdRef.current = status.instanceId;
-        if (openingScopeRef.current || voiceInputActiveRef.current || realtimeVoiceActiveRef.current || instanceReloadDeferredRef.current || [...setSubmitting.entries()].some(([, busy]) => busy) || [...setDraftUploads.entries()].some(([, uploads]) => uploads.length > 0)) {
-          instanceReloadDeferredRef.current = true;
-          setInstanceReloadDeferred(true);
-        } else {
-          source.close();
-          window.location.reload();
-          return false;
-        }
+    let statusGeneration = 0;
+    const update = watchClientUpdate(BASE_PATH, api.systemStatus, () => {
+      const id=selectedIdRef.current;
+      if (openingScopeRef.current || composerMutationsRef.current.size || draftSaveTimerRef.current !== null ||
+        draftSaveQueuesRef.current.size || removingDraftFilesRef.current.size || maintenancePhaseRef.current !== 'idle' ||
+        [...setConflictCopy.entries()].some(([,copy])=>copy?.files?.length)) return false;
+      // Other tabs within the workspace can still own unsaved edits.
+      for (const [key,draft] of draftCacheRef.current) {
+        if (composerDraftSignature(draft.content,draft.quoteExcerpt)!==draftSyncedSignaturesRef.current.get(key)
+            && (draft.content || draft.quoteExcerpt || draftSyncedSignaturesRef.current.has(key))) return false;
       }
-      if (status.instanceId) serverInstanceIdRef.current = status.instanceId;
+      return canApplyDeferredInstanceReload({
+        voiceActive: voiceInputActiveRef.current || realtimeVoiceActiveRef.current,
+        submitting: [...setSubmitting.entries()].some(([, busy]) => busy),
+        conversationId: id,
+        editingPending: [...setEditingPending.entries()].some(([, prompt]) => Boolean(prompt)),
+        input: inputRef.current,
+        quoteExcerpt: askAgentQuoteRef.current,
+        looseFileCount: [...setFiles.entries()].reduce((n,[,f])=>n+f.length,0),
+        uploadCount: [...setDraftUploads.entries()].reduce((n,[,f])=>n+f.length,0),
+        draftLoaded: Boolean(id && draftLoadedConversationRef.current===id),
+        currentDraftSignature: composerDraftSignature(inputRef.current,askAgentQuoteRef.current),
+        syncedDraftSignature: id ? draftSyncedSignaturesRef.current.get(id) : undefined,
+      });
+    }, () => window.location.reload());
+    const applySystemStatus = (status: SystemStatus): boolean => {
+      if (stopped) return false;
+      statusGeneration++;
+      update.offer(status);
       const phase = normalizedMaintenancePhase(status.maintenancePhase, status.maintenance);
       maintenancePhaseRef.current = phase;
       deploymentPhaseRef.current = status.deployment?.phase ?? "idle";
@@ -1288,7 +1391,11 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     const refreshSystemStatus = async () => {
       if (stopped || statusRefreshInFlight) return;
       statusRefreshInFlight = true;
-      try { applySystemStatus(await api.systemStatus()); }
+      const requestedAt=statusGeneration;
+      try {
+        const status=await api.systemStatus();
+        if (requestedAt===statusGeneration && !stopped) applySystemStatus(status);
+      }
       catch { /* SSE reconnect and the next bounded poll remain available. */ }
       finally { statusRefreshInFlight = false; }
     };
@@ -1362,6 +1469,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     document.addEventListener("visibilitychange", reconcileWhenVisible);
     return () => {
       stopped = true;
+      update.dispose();
       source.close();
       window.clearInterval(reconcileTimer);
       window.removeEventListener("focus", reconcileWhenVisible);
@@ -1466,22 +1574,74 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const persistComposerDraft = useCallback((conversationId: string, content: string, quoteExcerpt: string, keepalive = false, voiceTranscriptionIds: string[] = []) => {
     const signature = composerDraftSignature(content, quoteExcerpt);
     const operation = (draftSaveQueuesRef.current.get(conversationId) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+      if (setRemoteConflict.get(conversationId) !== undefined) throw new Error("请先核对两个版本的草稿。");
       if (selectedIdRef.current === conversationId && !editingPendingRef.current) setDraftSaveState.for(conversationId, "saving");
-      const result = await api.saveConversationDraft(conversationId, content, quoteExcerpt, keepalive && new Blob([content, quoteExcerpt]).size < 60_000, voiceTranscriptionIds);
+      const scope = draftScopeFor(conversationId);
+      const generation = draftMutationGenerationRef.current.get(conversationId) ?? 0;
+      markDraftWrite(scope, {content,quoteExcerpt});
+      const base = draftCacheRef.current.get(conversationId)?.composerDraft ?? null;
+      const save = (revision:string|null) => api.saveConversationDraft(conversationId, content, quoteExcerpt,
+        keepalive && new Blob([content,quoteExcerpt]).size < 60_000, voiceTranscriptionIds, revision);
+      let result = await save(base?.updated_at ?? null);
+      if (result.conflict) {
+        const remote = result.composerDraft;
+        // Another attachment or this tab's own timed-out PUT can legitimately
+        // advance the revision. Retry once only with evidence for that body.
+        if (matchesDraftWrite(scope,remote) || ((base?.content??"") === (remote?.content??"")
+          && (base?.quote_excerpt??"") === (remote?.quote_excerpt??""))) {
+          result = await save(remote?.updated_at ?? null);
+        }
+      }
+      if (result.conflict) {
+        setRemoteConflict.for(conversationId,result.composerDraft);
+        throw new Error("草稿已在其他页面更改，请核对两个版本。");
+      }
+      if (!("composerDraft" in result) || (result.composerDraft?.content??"") !== content)
+        throw new Error("服务器未确认完整草稿，输入已保留。");
       draftMutationGenerationRef.current.set(conversationId, (draftMutationGenerationRef.current.get(conversationId) ?? 0) + 1);
       draftSyncedSignaturesRef.current.set(conversationId, signature);
+      if(result.composerDraft) localDraftReceiptsRef.current.set(conversationId,result.composerDraft.updated_at);
+      else localDraftReceiptsRef.current.delete(conversationId);
       const cached = draftCacheRef.current.get(conversationId);
-      if (cached) draftCacheRef.current.set(conversationId, { ...cached, composerDraft: result.composerDraft });
+      // A later file receipt may already have added or removed attachments.
+      const current = cached?.composerDraft;
+      const newerFiles = (draftMutationGenerationRef.current.get(conversationId) ?? 0) > generation + 1
+        && (!current || !result.composerDraft || current.updated_at >= result.composerDraft.updated_at);
+      const receipt = newerFiles ? current ?? null : result.composerDraft;
+      if (cached) {
+        draftCacheRef.current.set(conversationId, { ...cached, composerDraft: receipt });
+        // A late acknowledgement belongs to the text it sent, not the text
+        // that was typed during its flight.
+        if (composerDraftSignature(cached.content, cached.quoteExcerpt) === signature) {
+          forgetDraft(draftScopeFor(conversationId));
+        } else {
+          rememberDraft(draftScopeFor(conversationId), {
+            content:cached.content,quoteExcerpt:cached.quoteExcerpt,revision:receipt?.updated_at??null,
+            latestJob:latestDraftJobRef.current.get(conversationId)??null
+          });
+        }
+      }
       if (selectedIdRef.current === conversationId && !editingPendingRef.current) {
-        composerDraftRef.current = result.composerDraft;
-        setComposerDraft.for(conversationId, result.composerDraft);
+        composerDraftRef.current = receipt;
+        setComposerDraft.for(conversationId, receipt);
         setDraftSaveState.for(conversationId, composerDraftSignature(inputRef.current, askAgentQuoteRef.current) === signature ? "saved" : "unsaved");
       }
+      // The subsequent POST must present this exact receipt, never whichever
+      // version happens to be in the cache when the network becomes available.
+      return result.composerDraft;
     }).catch((reason) => {
-      if (selectedIdRef.current === conversationId && !editingPendingRef.current) setDraftSaveState.for(conversationId, "error");
+      // An unacknowledged save can already be on the server. Even reverting
+      // to the previously synced text (including empty) must trigger a retry.
+      draftSyncedSignaturesRef.current.set(conversationId, "");
+      if (selectedIdRef.current === conversationId && !editingPendingRef.current)
+        setDraftSaveState.for(conversationId, setRemoteConflict.get(conversationId) === undefined ? "error" : "unsaved");
       throw reason;
     });
-    draftSaveQueuesRef.current.set(conversationId, operation.catch(() => undefined));
+    const tail = operation.then(() => undefined, () => undefined);
+    draftSaveQueuesRef.current.set(conversationId, tail);
+    void tail.then(() => {
+      if (draftSaveQueuesRef.current.get(conversationId) === tail) draftSaveQueuesRef.current.delete(conversationId);
+    });
     return operation;
   }, []);
 
@@ -1494,7 +1654,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     setActivities(remoteActivity
       ? [
           ...(externallyRunning
-            ? [{ kind: "status", label: "正在本机客户端中执行", detail: "电脑端完成一个处理步骤后会自动同步到这里；确认空闲后，待发送任务会自动开始。" } as JobEvent]
+            ? [{ kind: "status", label: "正在本机客户端中执行", detail: "电脑端完成一个处理步骤后会自动同步到这里；确认空闲后，待发送消息会自动接续。" } as JobEvent]
             : []),
           ...snapshot.remoteActivities,
         ]
@@ -1509,7 +1669,8 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const refreshActivity = useCallback(async (id: string) => {
     const snapshot = await api.conversationActivity(id);
     applyActivitySnapshot(id, snapshot, true);
-    setDetail(current => current?.conversation.id === id ? { ...current, workflow: snapshot.workflow, workflowCapacity: snapshot.workflowCapacity } : current);
+    setDetail(current => current?.conversation.id === id ? { ...current, workflow: snapshot.workflow, workflowCapacity: snapshot.workflowCapacity,
+      activeJob: snapshot.activeJob, voiceDelivery: snapshot.voiceDelivery, voiceWait: snapshot.voiceWait } : current);
     return snapshot;
   }, [applyActivitySnapshot]);
 
@@ -1533,7 +1694,9 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         return { restoring: true as const, state: activation.state === "error" ? "error" as const : "restoring" as const, conversation: activation.conversation };
       }
     }
+    const readSequence = ++draftReadSequenceRef.current;
     const draftGenerationAtRequest = draftMutationGenerationRef.current.get(id) ?? 0;
+    const receiveSelection = selections.beginRead(composerSessionKeys.current.get(id) ?? id);
     let result = await api.conversation(id);
     if (selectedIdRef.current !== id) return result;
     if ("restoring" in result) {
@@ -1587,7 +1750,11 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     // All composer hydration paths must reject snapshots from before a local
     // mutation, including first-load drafts and pending-prompt edit recovery.
     const canRestoreComposer = !composerMutationsRef.current.has(id)
-      && (draftMutationGenerationRef.current.get(id) ?? 0) === draftGenerationAtRequest;
+      && (draftMutationGenerationRef.current.get(id) ?? 0) === draftGenerationAtRequest
+      && readSequence > (appliedDraftReadsRef.current.get(id) ?? 0)
+      && !(result.editingPrompt && result.editingPrompt.id === editingPendingRef.current?.id
+        && result.editingPrompt.updated_at < editingPendingRef.current.updated_at);
+    if (canRestoreComposer) appliedDraftReadsRef.current.set(id, readSequence);
     setDetail((current) => current?.conversation.id === id
       ? {
           ...result,
@@ -1598,8 +1765,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
           messagePage: preparedUnreadHistory ? result.messagePage : current.messagePage,
         }
       : result);
-    setSelectedModel(result.agentSelection.model);
-    setReasoningEffort(result.agentSelection.reasoningEffort);
+    receiveSelection(result.agentSelection);
     applyActivitySnapshot(id, {
       conversationStatus: result.conversation.status,
       externalStatus: result.conversation.external_status,
@@ -1615,18 +1781,39 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     if (result.activeJob?.status !== "queued" || latestQueueStatus?.label !== MAINTENANCE_QUEUE_GUIDANCE) {
       setNotice((current) => current === MAINTENANCE_QUEUE_GUIDANCE ? "" : current);
     }
+    if (canRestoreComposer) latestDraftJobRef.current.set(id,result.latestJob?.id??null);
+    const previousEdit = editingPendingRef.current;
+    const editChanged = previousEdit?.id !== result.editingPrompt?.id ||
+      previousEdit?.updated_at !== result.editingPrompt?.updated_at;
+    let displacedEdit = false;
+    if (canRestoreComposer && previousEdit && editChanged) {
+      const body = {content:setInput.get(id),quoteExcerpt:setAskAgentQuote.get(id)};
+      const localFiles = setFiles.get(id);
+      if (body.content !== previousEdit.content || body.quoteExcerpt !== (previousEdit.quote_excerpt??"") || localFiles.length) {
+        // A different tab finished or reopened this edit. Never apply stale
+        // input (or its locally picked files) to the next version.
+        displacedEdit = true;
+        const old = draftScopeFor(id,previousEdit.id);
+        keepDraftConflict(old,body);
+        setConflictCopy.for(id,{...body,editing:previousEdit.id,files:localFiles});
+      }
+    }
     if (canRestoreComposer && result.editingPrompt) {
       composerDraftRef.current = result.composerDraft;
       setComposerDraft.for(id, result.composerDraft);
       const cachedDraft = draftCacheRef.current.get(id);
       if (cachedDraft) draftCacheRef.current.set(id, { ...cachedDraft, composerDraft: result.composerDraft });
-      if (editingPendingRef.current?.id !== result.editingPrompt.id) {
+      if (editChanged) {
         editingPendingRef.current = result.editingPrompt;
         setEditingPending.for(id, result.editingPrompt);
         setRemovedEditingFileIds.for(id, []);
         setFiles.for(id, []);
-        setInput.for(id, result.editingPrompt.content);
-        setAskAgentQuote.for(id, result.editingPrompt.quote_excerpt ?? "");
+        const scope = draftScopeFor(id,result.editingPrompt.id);
+        const edit = recoverDraft(scope,result.editingPrompt.updated_at??null,null);
+        const copy = draftConflict(scope);
+        if (!displacedEdit && copy) setConflictCopy.for(id,{...copy,editing:scope.editing});
+        setInput.for(id, edit?.content ?? result.editingPrompt.content);
+        setAskAgentQuote.for(id, edit?.quoteExcerpt ?? result.editingPrompt.quote_excerpt ?? "");
       }
     } else if (canRestoreComposer) {
       const wasEditing = Boolean(editingPendingRef.current);
@@ -1636,10 +1823,20 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         setRemovedEditingFileIds.for(id, []);
         draftLoadedConversationRef.current = null;
       }
-      const saved = draftCacheRef.current.get(id);
+      const scope = draftScopeFor(id);
+      const tab = draftCacheRef.current.has(id) ? undefined :
+        recoverDraft(scope,result.composerDraft?.updated_at??null,result.latestJob?.id??null,{
+          server:result.composerDraft,
+          submitted:[...result.pendingPrompts,...result.messages.filter(m=>m.role==="user")],
+        });
+      if (!displacedEdit && (!draftCacheRef.current.has(id) || wasEditing)) {
+        const copy = draftConflict(scope);
+        if (copy) setConflictCopy.for(id,copy);
+      }
+      const saved = draftCacheRef.current.get(id) ?? (tab && {...tab,composerDraft:result.composerDraft});
       const localContent = setInput.get(id);
       const localQuote = setAskAgentQuote.get(id);
-      const cached = saved ?? (localContent || localQuote || setFiles.get(id).length
+      const cached = saved ?? (!wasEditing && (localContent || localQuote || setFiles.get(id).length)
         ? { content: localContent, quoteExcerpt: localQuote, composerDraft: setComposerDraft.get(id) } : undefined);
       const shouldRestore = wasEditing || draftLoadedConversationRef.current !== id;
       if (shouldRestore) {
@@ -1655,23 +1852,32 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         setComposerDraft.for(id, restored.composerDraft);
         setInput.for(id, restored.content);
         setAskAgentQuote.for(id, restored.quoteExcerpt);
-        if (!cached) setFiles.for(id, []);
+        if (wasEditing || !cached) setFiles.for(id, []);
         draftCacheRef.current.set(id, restored);
         if (!cachedIsDirty) draftSyncedSignaturesRef.current.set(id, composerDraftSignature(restored.content, restored.quoteExcerpt));
         setDraftSaveState.for(id, cachedIsDirty ? "unsaved" : restored.composerDraft ? "saved" : "idle");
         // The text may already be on screen. Setting the same value after
         // hydration will not retrigger the normal input-change autosave.
-        if (cachedIsDirty && !wasEditing) void persistComposerDraft(id, restored.content, restored.quoteExcerpt).catch(() => undefined);
+        if (cachedIsDirty && !wasEditing && !draftSaveQueuesRef.current.has(id))
+          void persistComposerDraft(id, restored.content, restored.quoteExcerpt).catch(() => undefined);
       } else {
-        const localSignature = composerDraftSignature(inputRef.current, askAgentQuoteRef.current);
+        // Scoped setters already see input from this event, even before React
+        // commits a render and copies it into the active textarea refs.
+        const localSignature = composerDraftSignature(setInput.get(id),setAskAgentQuote.get(id));
         const syncedSignature = draftSyncedSignaturesRef.current.get(id);
         const serverContent = result.composerDraft?.content ?? "";
         const serverQuote = result.composerDraft?.quote_excerpt ?? "";
         const serverSignature = composerDraftSignature(serverContent, serverQuote);
         const serverDraft = result.composerDraft;
-        composerDraftRef.current = serverDraft;
-        setComposerDraft.for(id, serverDraft);
-        if (localSignature === syncedSignature && serverSignature !== syncedSignature) {
+        const dirty = localSignature !== syncedSignature || draftSaveQueuesRef.current.has(id);
+        // A read cannot silently advance the optimistic base for a dirty PUT.
+        // Allow file-only changes and the current tab’s own lost response.
+        const canRebase = !dirty || serverSignature === syncedSignature || matchesDraftWrite(scope,serverDraft);
+        if (canRebase) {
+          composerDraftRef.current = serverDraft;
+          setComposerDraft.for(id, serverDraft);
+        }
+        if (!dirty && serverSignature !== syncedSignature) {
           setInput.for(id, serverContent);
           setAskAgentQuote.for(id, serverQuote);
           draftSyncedSignaturesRef.current.set(id, serverSignature);
@@ -1679,7 +1885,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
           setDraftSaveState.for(id, serverDraft ? "saved" : "idle");
         } else {
           const current = draftCacheRef.current.get(id);
-          if (current) draftCacheRef.current.set(id, { ...current, composerDraft: serverDraft });
+          if (current && canRebase) draftCacheRef.current.set(id, { ...current, composerDraft: serverDraft });
         }
       }
     }
@@ -1687,7 +1893,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       setError(result.jobEvents.findLast((event) => event.message)?.message || (result.latestJob?.status === "interrupted" ? "本轮已中断，请确认后继续" : "任务处理失败"));
     }
     return result;
-  }, [applyActivitySnapshot, persistComposerDraft, syncConversation]);
+  }, [applyActivitySnapshot, persistComposerDraft, selections, syncConversation]);
 
   useEffect(() => {
     void api.projects().then((result) => {
@@ -2024,16 +2230,20 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     let disposed = false;
     browserStorage.removeItem("codex-web:model");
     browserStorage.removeItem("codex-web:reasoning");
+    const receiveSelection = selections.beginRead(selectionScope);
     void api.agentOptions(selectedId ? { conversationId: selectedId } : activeProjectId ? { projectId: activeProjectId } : {}).then((options) => {
       if (disposed) return;
-      setAgentOptions(options);
-      if (!selectedIdRef.current) {
-        setSelectedModel(options.selection.model);
-        setReasoningEffort(options.selection.reasoningEffort);
+      setCatalog({ key: catalogKey, options });
+      const current = selections.get(selectionScope);
+      // A welcome screen can have a manual selection even when the account
+      // has a different pinned default for newly created conversations.
+      const manual = !selectedId && current?.explicit ? current.confirmed : undefined;
+      if (!manual || !options.models.some(model => model.id === manual.model && model.reasoningEfforts.includes(manual.reasoningEffort))) {
+        receiveSelection(options.selection);
       }
     }).catch((reason) => { if (!disposed) setError(reason instanceof Error ? reason.message : "模型选项加载失败"); });
     return () => { disposed = true; };
-  }, [activeProjectId, selectedId, executorCatalogEpoch, projectsLoaded, conversationSelectionReady]);
+  }, [activeProjectId, selectedId, catalogKey, executorCatalogEpoch, selectionScope, selections, projectsLoaded, conversationSelectionReady]);
   useLayoutEffect(() => {
     if (!conversationSelectionReady) return;
     if (conversationPollRef.current !== null) window.clearTimeout(conversationPollRef.current);
@@ -2052,35 +2262,46 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       setEditingPending(null); setRemovedEditingFileIds([]); setAskAgentQuote("");
       composerDraftRef.current = null; setComposerDraft(null); setDraftSaveState("idle");
       draftLoadedConversationRef.current = null;
-      if (agentOptions) {
-        setSelectedModel(agentOptions.selection.model);
-        setReasoningEffort(agentOptions.selection.reasoningEffort);
-      }
       return;
     }
     writeStoredSelection(browserStorage, selectionStorageKeys.conversation, selectedId);
     eventSourceRef.current?.close(); connectedJobRef.current = null; lastEventJobRef.current = null; lastEventIdRef.current = 0; setJob(null); setSending(false); setActivities([]); setActivitiesLoading(true);
     editingPendingRef.current = editingPending;
     const cached = draftCacheRef.current.get(selectedId);
-    draftLoadedConversationRef.current = cached ? selectedId : null;
+    draftLoadedConversationRef.current = cached && !editingPending ? selectedId : null;
     composerDraftRef.current = cached?.composerDraft ?? setComposerDraft.get(selectedId);
     setComposerDraft(composerDraftRef.current);
-    setInput(cached?.content ?? setInput.get(selectedId));
-    setAskAgentQuote(cached?.quoteExcerpt ?? setAskAgentQuote.get(selectedId));
+    // The scoped editor still owns its text when switching back to this task.
+    if (!editingPending) {
+      setInput(cached?.content ?? setInput.get(selectedId));
+      setAskAgentQuote(cached?.quoteExcerpt ?? setAskAgentQuote.get(selectedId));
+    }
     setDraftSaveState(cached ? "unsaved" : "idle");
     void reconcile(selectedId, true);
     setSidebarOpen(false);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationSelectionReady, selectedId, selectionStorageKeys.conversation]);
   useEffect(() => {
-    if (!selectedId || editingPending || composerMutationsRef.current.has(selectedId) || draftLoadedConversationRef.current !== selectedId) return;
+    if (!selectedId || composerMutationsRef.current.has(selectedId) || submitting) return;
+    if (editingPending) {
+      if (input!==editingPending.content || askAgentQuote!==(editingPending.quote_excerpt??'')) {
+        rememberDraft(draftScopeFor(selectedId,editingPending.id),{content:input,quoteExcerpt:askAgentQuote,
+          revision:editingPending.updated_at??null,latestJob:null});
+      } else forgetDraft(draftScopeFor(selectedId,editingPending.id));
+      return;
+    }
+    if (draftLoadedConversationRef.current !== selectedId) return;
     const signature = composerDraftSignature(input, askAgentQuote);
     draftCacheRef.current.set(selectedId, { content: input, quoteExcerpt: askAgentQuote, composerDraft: composerDraftRef.current });
-    if (signature === draftSyncedSignaturesRef.current.get(selectedId)) {
+    if (signature === draftSyncedSignaturesRef.current.get(selectedId) && !draftSaveQueuesRef.current.has(selectedId)) {
+      forgetDraft(draftScopeFor(selectedId));
       setDraftSaveState(composerDraftRef.current ? "saved" : "idle");
       return;
     }
+    rememberDraft(draftScopeFor(selectedId),{content:input,quoteExcerpt:askAgentQuote,
+      revision:composerDraftRef.current?.updated_at??null,latestJob:latestDraftJobRef.current.get(selectedId)??null});
     setDraftSaveState("unsaved");
+    if (setRemoteConflict.get(selectedId) !== undefined) return;
     if (draftSaveTimerRef.current !== null) window.clearTimeout(draftSaveTimerRef.current);
     draftSaveTimerRef.current = window.setTimeout(() => {
       draftSaveTimerRef.current = null;
@@ -2092,25 +2313,24 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     };
   }, [askAgentQuote, editingPending, input, persistComposerDraft, selectedId, submitting]);
   useEffect(() => {
-    if (!instanceReloadDeferred || openingScope) return;
-    const currentDraftSignature = composerDraftSignature(input, askAgentQuote);
-    if (!canApplyDeferredInstanceReload({
-      voiceActive: voiceInputActive || realtimeVoiceActive,
-      submitting: [...setSubmitting.entries()].some(([, busy]) => busy),
-      conversationId: selectedId,
-      editingPending: Boolean(editingPending),
-      input,
-      quoteExcerpt: askAgentQuote,
-      looseFileCount: files.length,
-      uploadCount: [...setDraftUploads.entries()].reduce((count, [, uploads]) => count + uploads.length, 0),
-      draftLoaded: Boolean(selectedId && draftLoadedConversationRef.current === selectedId),
-      currentDraftSignature,
-      syncedDraftSignature: selectedId ? draftSyncedSignaturesRef.current.get(selectedId) : undefined,
-    })) return;
-    instanceReloadDeferredRef.current = false;
-    setInstanceReloadDeferred(false);
-    window.location.reload();
-  }, [askAgentQuote, draftSaveState, draftUploads.length, editingPending, files.length, input, instanceReloadDeferred, openingScope, selectedId, submitting, voiceInputActive, realtimeVoiceActive]);
+    if (!selectedId || draftSaveState !== "error" || editingPending || submitting) return;
+    let stopped=false, delay=3000;
+    let timer=0;
+    const retry=async()=>{
+      clearTimeout(timer);
+      if(stopped || selectedIdRef.current!==selectedId || composerMutationsRef.current.has(selectedId)
+        || editingPendingRef.current || draftLoadedConversationRef.current!==selectedId) return;
+      if(navigator.onLine && !draftSaveQueuesRef.current.has(selectedId)){
+        const content=setInput.get(selectedId), quote=setAskAgentQuote.get(selectedId);
+        if(composerDraftSignature(content,quote)===draftSyncedSignaturesRef.current.get(selectedId))return;
+        try {await persistComposerDraft(selectedId,content,quote);return;} catch { /* Retry the latest draft only. */ }
+      }
+      if(!stopped)timer=window.setTimeout(retry,delay=Math.min(60000,delay*2));
+    };
+    timer=window.setTimeout(retry,delay);
+    window.addEventListener("online",retry);
+    return ()=>{stopped=true;clearTimeout(timer);window.removeEventListener("online",retry);};
+  }, [selectedId, draftSaveState, editingPending, submitting, persistComposerDraft]);
   useEffect(() => () => {
     if (draftSaveTimerRef.current !== null) window.clearTimeout(draftSaveTimerRef.current);
     const conversationId = selectedId;
@@ -3039,8 +3259,18 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       }
       if (data.type === "conversation_title") void refreshList();
       if (data.type && ["status", "progress"].includes(data.type)) setActivities((previous) => mergeJobEvents(previous, [stored]));
+      const messageId = activeJob.message_id;
+      const deliveryStatus = data.status;
+      if (messageId && (deliveryStatus === "running" || deliveryStatus === "queued")) {
+        setDetail(current => {
+          const previous = current?.voiceDelivery?.[messageId];
+          if (!current || !previous || current.activeJob?.id !== activeJob.id) return current;
+          const state = voiceDeliveryProgress(previous, deliveryStatus, Boolean(data.inputAccepted));
+          return { ...current, voiceWait: null, voiceDelivery: { ...current.voiceDelivery, [messageId]: state } };
+        });
+      }
       if (data.status === "running") setNotice((current) => current === MAINTENANCE_QUEUE_GUIDANCE ? "" : current);
-      if (data.type && ["done", "failed"].includes(data.type)) {
+      if (data.type && ["done", "failed", "delivery"].includes(data.type)) {
         setActivitiesLoading(false);
         source.close(); connectedJobRef.current = null;
         // Terminal job errors are rendered inline in the conversation, like the
@@ -3065,9 +3295,13 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         ? detail.conversation.project_id
         : activeProjectIdRef.current;
     if (retainedConversationRef.current?.id === id) retainedConversationRef.current = null;
-    draftCacheRef.current.delete(id);
+    forgetDraft(draftScopeFor(id)); draftCacheRef.current.delete(id);
     draftSyncedSignaturesRef.current.delete(id);
     draftMutationGenerationRef.current.delete(id);
+    appliedDraftReadsRef.current.delete(id);
+    discardDraftConflict(draftScopeFor(id));
+    setConflictCopy.for(id, undefined);
+    setRemoteConflict.for(id, undefined);
 
     const remaining = conversationsRef.current.filter((conversation) => conversation.id !== id);
     conversationsRef.current = remaining;
@@ -3269,13 +3503,14 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     setSidebarOpen(false);
     setError("");
     if (opening.request) return;
-    opening.request = Promise.all([flushed, ...draftSaveQueuesRef.current.values()]).then(() => api.createConversation(projectId, true, opening.scope.slice("opening:".length))).then(result => {
+    opening.request = Promise.all([flushed, ...draftSaveQueuesRef.current.values()]).then(() => api.createConversation(projectId, !selections.hasPending(), opening.scope.slice("opening:".length))).then(result => {
       const id = result.conversation.id;
       const voiceBinding = bindOpeningVoiceDraft(session.accountId!, opening.scope.slice("opening:".length), id).catch(() => undefined);
       const content = setInput.get(opening.scope);
       const quoteExcerpt = setAskAgentQuote.get(opening.scope);
       const attachments = setFiles.get(opening.scope);
       composerSessionKeys.current.set(id, opening.scope);
+      selections.opened(opening.scope, result.agentSelection);
       if (setSubmitting.get(opening.scope)) setSubmitting.for(id, true);
       if (!result.reused || content || quoteExcerpt || attachments.length) {
         setInput.for(id, content);
@@ -3289,7 +3524,6 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         dismissOpeningComposer();
         retainedConversationRef.current = result.conversation;
         selectedIdRef.current = id; setSelectedId(id);
-        setSelectedModel(result.agentSelection.model); setReasoningEffort(result.agentSelection.reasoningEffort);
       }
       if (!content && !quoteExcerpt) void voiceBinding.then(() => forgetOpeningDraft(session.accountId!, key, opening.scope));
       if (openings.get(key) === opening) openings.delete(key);
@@ -3298,7 +3532,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       return result;
     }).catch(reason => {
       opening.request = undefined;
-      setError(reason instanceof Error ? reason.message : "新任务创建失败，请重试新建");
+      setError(reason instanceof Error ? reason.message : "新会话创建失败，请重试新建");
       throw reason;
     });
     void opening.request.catch(() => undefined);
@@ -3311,17 +3545,33 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       if (opening.request) return opening.request;
       throw new Error("新会话创建失败，请重试新建");
     }
-    return api.createConversation(activeProjectId ?? undefined);
+    // The project welcome composer has no conversation yet. A pinned account
+    // default may differ from the user's explicit choice for this first turn.
+    return api.createConversation(activeProjectId ?? undefined, !selections.hasPending()).then(async created => {
+      const id = created.conversation.id;
+      const scope = composerSessionKeys.current.get(id) ?? id;
+      const confirmed = created.agentSelection;
+      selections.opened(scope, confirmed);
+      if (choice?.explicit && selection && (confirmed.model !== selection.model || confirmed.reasoningEffort !== selection.reasoningEffort)) {
+        await selections.save(scope, selection, async () => {
+          if (!selectionSession.current) throw new Error("登录已变更");
+          return (await api.updateAgentSelection(selection, id)).selection;
+        });
+        const saved = selections.get(scope);
+        if (saved?.error || saved?.pending) throw new Error(saved.error || "模型选择已更改，请确认后重新发送。");
+      }
+      return created;
+    });
   }
 
   async function requestContextHandoff() {
     const conversation = currentDetail?.conversation;
     if (!conversation || submitting) return;
     if (sending || currentDetail.pendingPrompts.length > 0 || conversation.active_wake_count > 0) {
-      setNotice("请先等待当前任务、待发送任务或自动续跑计划结束，再生成交接摘要。");
+      setNotice("请先等待当前执行、待发送消息或自动续跑计划结束，再生成交接摘要。");
       return;
     }
-    if (!window.confirm("生成一份受限长度的交接摘要？\n\n摘要会作为当前会话的一条真实任务执行；完成后仍需你确认，系统才会创建并启动新会话。")) return;
+    if (!window.confirm("生成一份受限长度的交接摘要？\n\n摘要会在当前会话中执行；完成后仍需你确认，系统才会创建并启动新会话。")) return;
     if (conversationMenuRef.current) conversationMenuRef.current.open = false;
     setError(""); setNotice(""); setSubmitting(true);
     setActivities([{ kind: "status", label: "正在生成交接摘要" }]);
@@ -3347,7 +3597,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       const created = await api.createConversation(source.project_id ?? undefined, false);
       createdId = created.conversation.id;
       await api.sendMessage(createdId, buildHandoffFirstTurn(handoff.summary), []);
-      setSelectedModel(created.agentSelection.model); setReasoningEffort(created.agentSelection.reasoningEffort);
+      selections.opened(createdId, created.agentSelection);
       await refreshList(false, source.project_id);
       selectedIdRef.current = createdId;
       setSelectedId(createdId);
@@ -3539,6 +3789,10 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   async function removeComposerDraftFile(file: WorkFile) {
     const conversationId = selectedIdRef.current;
     if (!conversationId || file.id === "") return;
+    const removing = removingDraftFilesRef.current.get(conversationId) ?? new Set<string>();
+    if (removing.has(file.id)) return;
+    removing.add(file.id);
+    removingDraftFilesRef.current.set(conversationId,removing);
     setError("");
     try {
       const result = await api.deleteConversationDraftFile(conversationId, file.id);
@@ -3547,12 +3801,22 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       composerDraftRef.current = result.composerDraft;
       setComposerDraft(result.composerDraft);
       const cached = draftCacheRef.current.get(conversationId);
-      if (cached) draftCacheRef.current.set(conversationId, { ...cached, composerDraft: result.composerDraft });
+      if (cached) {
+        draftCacheRef.current.set(conversationId, { ...cached, composerDraft: result.composerDraft });
+        if (composerDraftSignature(cached.content,cached.quoteExcerpt)!==draftSyncedSignaturesRef.current.get(conversationId)) {
+          rememberDraft(draftScopeFor(conversationId),{content:cached.content,quoteExcerpt:cached.quoteExcerpt,
+            revision:result.composerDraft?.updated_at??null,latestJob:latestDraftJobRef.current.get(conversationId)??null});
+        }
+      }
       const currentSignature = composerDraftSignature(inputRef.current, askAgentQuoteRef.current);
       setDraftSaveState(currentSignature === draftSyncedSignaturesRef.current.get(conversationId)
         ? result.composerDraft ? "saved" : "idle"
         : "unsaved");
     } catch (reason) { setError(reason instanceof Error ? reason.message : "删除草稿附件失败"); }
+    finally {
+      removing.delete(file.id);
+      if (!removing.size) removingDraftFilesRef.current.delete(conversationId);
+    }
   }
 
   function beginComposerMutation(conversationId: string) {
@@ -3574,6 +3838,31 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     };
   }
 
+  function resolveDraftConflict(useLocal:boolean) {
+    if (!selectedId || editingPending || remoteConflict === undefined || submitting) return;
+    const id=selectedId, remote=remoteConflict, scope=draftScopeFor(id);
+    const server={content:remote?.content??"",quoteExcerpt:remote?.quote_excerpt??""};
+    const local={content:setInput.get(id),quoteExcerpt:setAskAgentQuote.get(id)};
+    const backup=useLocal?server:local;
+    const next=useLocal?local:server;
+    keepDraftConflict(scope,backup);
+    setConflictCopy.for(id,backup);
+    setRemoteConflict.for(id,undefined);
+    draftMutationGenerationRef.current.set(id,(draftMutationGenerationRef.current.get(id)??0)+1);
+    draftSyncedSignaturesRef.current.set(id,composerDraftSignature(server.content,server.quoteExcerpt));
+    draftCacheRef.current.set(id,{...next,composerDraft:remote});
+    composerDraftRef.current=remote;
+    setComposerDraft.for(id,remote);
+    if (useLocal) {
+      rememberDraft(scope,{...local,revision:remote?.updated_at??null,latestJob:latestDraftJobRef.current.get(id)??null});
+      void persistComposerDraft(id,local.content,local.quoteExcerpt).catch(()=>undefined);
+    } else {
+      setInput.for(id,next.content);
+      setAskAgentQuote.for(id,next.quoteExcerpt);
+      setDraftSaveState.for(id,remote?"saved":"idle");
+    }
+  }
+
   async function clearComposerDraft() {
     const conversationId = selectedIdRef.current;
     if (!conversationId || editingPendingRef.current || draftUploads.length > 0) return;
@@ -3583,8 +3872,11 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     try {
       await draftSaveQueue(conversationId);
       await api.deleteConversationDraft(conversationId);
+      setRemoteConflict.for(conversationId,undefined);
+      discardDraftConflict(draftScopeFor(conversationId));
+      setConflictCopy.for(conversationId,undefined);
       draftMutationGenerationRef.current.set(conversationId, (draftMutationGenerationRef.current.get(conversationId) ?? 0) + 1);
-      draftCacheRef.current.delete(conversationId);
+      forgetDraft(draftScopeFor(conversationId)); draftCacheRef.current.delete(conversationId);
       setComposerDraft.for(conversationId, null); setInput.for(conversationId, ""); setAskAgentQuote.for(conversationId, ""); setFiles.for(conversationId, []);
       draftSyncedSignaturesRef.current.set(conversationId, composerDraftSignature("", ""));
       if (selectedIdRef.current === conversationId) {
@@ -3595,19 +3887,64 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     finally { finishMutation(); setSubmitting(false); }
   }
 
-  async function persistVoiceDraft(conversationId: string | null, content: string, quoteExcerpt: string, transcriptionId: string) {
+  async function persistVoiceDraft(conversationId: string | null, content: string, quoteExcerpt: string, transcriptionId: string, linkedIds?: string[]) {
     if (!conversationId) return;
     const selected = selectedIdRef.current === conversationId;
     const cached = draftCacheRef.current.get(conversationId);
     const cachedDraft = selected ? composerDraftRef.current : cached?.composerDraft ?? null;
     draftCacheRef.current.set(conversationId, { content, quoteExcerpt, composerDraft: cachedDraft });
-    setInput.for(conversationId, content); setAskAgentQuote.for(conversationId, quoteExcerpt);
+    if (!setEditingPending.get(conversationId) && (!selected || !editingPendingRef.current)) {
+      setInput.for(conversationId, content); setAskAgentQuote.for(conversationId, quoteExcerpt);
+    }
     if (selected && !editingPendingRef.current) {
       inputRef.current = content;
       askAgentQuoteRef.current = quoteExcerpt;
       setDraftSaveState.for(conversationId, "unsaved");
     }
-    await persistComposerDraft(conversationId, content, quoteExcerpt, false, [transcriptionId]);
+    await persistComposerDraft(conversationId, content, quoteExcerpt, false, linkedIds ?? [transcriptionId]);
+  }
+
+  function ensureAttachmentsReady(id:string) {
+    if (removingDraftFilesRef.current.has(id) || setDraftUploads.get(id).length)
+      throw new Error("请等附件上传或移除完成后再发送。");
+  }
+
+  // A guarded POST rejected the version. Show the actual attachment list, or
+  // pause autosave and present the conflicting text for explicit resolution.
+  function showDraftChange(id:string,reason:unknown) {
+    if (!(reason instanceof ApiError) || reason.changedDraft===undefined || setEditingPending.get(id)) return;
+    const remote=reason.changedDraft;
+    const local={content:setInput.get(id),quoteExcerpt:setAskAgentQuote.get(id)};
+    const cached=draftCacheRef.current.get(id);
+    const sameText=remote && ((remote.content===local.content && (remote.quote_excerpt??"")===local.quoteExcerpt)
+      || (remote.content===(cached?.composerDraft?.content??"") && (remote.quote_excerpt??"")===(cached?.composerDraft?.quote_excerpt??"")));
+    draftMutationGenerationRef.current.set(id,(draftMutationGenerationRef.current.get(id)??0)+1);
+    if (!sameText) {
+      setRemoteConflict.for(id,remote);
+      draftSyncedSignaturesRef.current.set(id,"");
+      setDraftSaveState.for(id,"unsaved");
+      rememberDraft(draftScopeFor(id),{...local,revision:cached?.composerDraft?.updated_at??null,latestJob:latestDraftJobRef.current.get(id)??null});
+    } else {
+      draftCacheRef.current.set(id,{...local,composerDraft:remote});
+      setComposerDraft.for(id,remote);
+      if (selectedIdRef.current===id) composerDraftRef.current=remote;
+    }
+  }
+
+  async function prepareDraftSend(id:string,body:string,quote:string,visible:string[],picked:File[] = []) {
+    ensureAttachmentsReady(id);
+    await draftSaveQueue(id);
+    if (picked.length) {
+      const uploaded=await api.uploadConversationDraftFiles(id,picked);
+      visible.push(...uploaded.uploadedFiles.map(f=>f.id));
+      setComposerDraft.for(id,uploaded.composerDraft);
+      setFiles.for(id,[]);
+    }
+    const draft=await persistComposerDraft(id,body,quote);
+    ensureAttachmentsReady(id);
+    if (!draft || !sameDraftFiles(visible,draft))
+      throw new Error("附件列表已变化，本次没有发送。请核对当前草稿。");
+    return draftReceipt(draft);
   }
 
   async function sendVoiceTranscription(conversationId: string | null, content: string, quoteExcerpt: string, voiceTranscriptionIds: string[]) {
@@ -3619,11 +3956,11 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       if (!sending) setActivities([{ kind: "status", label: "正在提交语音任务" }]);
     }
     try {
-      await draftSaveQueue(conversationId);
-      await persistComposerDraft(conversationId, content, quoteExcerpt);
-      const result = await api.sendMessage(conversationId, content, [], quoteExcerpt, true, voiceTranscriptionIds);
+      const visible=draftReceipt(setComposerDraft.get(conversationId)).fileIds;
+      const receipt=await prepareDraftSend(conversationId,content,quoteExcerpt,visible);
+      const result = await api.sendMessage(conversationId, content, [], quoteExcerpt, true, voiceTranscriptionIds, undefined, receipt);
       draftMutationGenerationRef.current.set(conversationId, (draftMutationGenerationRef.current.get(conversationId) ?? 0) + 1);
-      draftCacheRef.current.delete(conversationId);
+      forgetDraft(draftScopeFor(conversationId)); draftCacheRef.current.delete(conversationId);
       setComposerDraft.for(conversationId, null); setInput.for(conversationId, ""); setAskAgentQuote.for(conversationId, ""); setFiles.for(conversationId, []);
       draftSyncedSignaturesRef.current.set(conversationId, composerDraftSignature("", ""));
       if (selectedIdRef.current === conversationId) {
@@ -3640,12 +3977,46 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         void refreshList(false).catch(() => undefined);
       }
     } catch (reason) {
+      showDraftChange(conversationId,reason);
       if (selectedIdRef.current === conversationId) setError(reason instanceof Error ? reason.message : "语音任务发送失败");
       else setNotice("原会话的语音任务发送失败；切回该会话后可以从草稿重试。");
     } finally {
       finishMutation();
       setSubmitting(false);
     }
+  }
+
+  function resumeComposerAfterEdit(id:string, promptId:string, revision:string) {
+    const owner=setEditingPending.get(id);
+    if (owner?.id!==promptId || owner.updated_at!==revision) return false;
+    const scope=draftScopeFor(id);
+    const cached=draftCacheRef.current.get(id);
+    const server=cached ? cached.composerDraft : setComposerDraft.get(id);
+    const dirty=!!cached && composerDraftSignature(cached.content,cached.quoteExcerpt)!==draftSyncedSignaturesRef.current.get(id);
+    const submitted=!cached && currentDetail?.conversation.id===id
+      ? [owner,...currentDetail.pendingPrompts,...currentDetail.messages.filter(m=>m.role==="user")] : [owner];
+    const body=draftAfterEdit(scope,latestDraftJobRef.current.get(id)??null,{server,submitted},cached,dirty);
+    if (!cached) {
+      const copy=draftConflict(scope);
+      if (copy) setConflictCopy.for(id,copy);
+    }
+    if (!dirty) draftSyncedSignaturesRef.current.set(id,composerDraftSignature(server?.content??"",server?.quote_excerpt??""));
+    draftCacheRef.current.set(id,{...body,composerDraft:server});
+    forgetDraft(draftScopeFor(id,promptId));
+    setRemovedEditingFileIds.for(id,[]);
+    setFiles.for(id,[]);
+    setComposerDraft.for(id,server);
+    setInput.for(id,body.content);
+    setAskAgentQuote.for(id,body.quoteExcerpt);
+    if (selectedIdRef.current===id) {
+      draftLoadedConversationRef.current=id;
+      composerDraftRef.current=server;
+      inputRef.current=body.content;
+      askAgentQuoteRef.current=body.quoteExcerpt;
+      editingPendingRef.current=null;
+    }
+    setEditingPending.for(id,null);
+    return true;
   }
 
   async function sendVoiceRecording(audio: Blob, fileName: string, context: VoiceInputContext, voiceTranscriptionIds: string[], upload: VoiceUploadOptions) {
@@ -3660,18 +4031,74 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         if (!openingScope && selectedIdRef.current === null && activeProjectIdRef.current === activeProjectId) { selectedIdRef.current = id; setSelectedId(id); }
       }
       finishMutation = beginComposerMutation(id);
-      if (selectedIdRef.current === id && draftSaveTimerRef.current !== null) window.clearTimeout(draftSaveTimerRef.current);
-      await draftSaveQueue(id);
-      if (files.length) {
-        await api.uploadConversationDraftFiles(id, files);
-        setFiles([]);
+      if (context.pendingPromptId) {
+        const {pendingPromptId,edit}=context;
+        if (!edit) throw new Error("请回到原消息恢复录音。");
+        const {pendingPrompt}=await api.sendPendingVoiceEdit(id,pendingPromptId,edit,audio,fileName,
+          context.clientRecordingId,context.draftText,context.quoteExcerpt,upload);
+        if (resumeComposerAfterEdit(id,pendingPromptId,edit.expectedUpdatedAt)) {
+          setDetail(current=>current?.conversation.id !== id ? current : {
+            ...current, editingPrompt:null,
+            pendingPrompts: [...current.pendingPrompts.filter(row=>row.id!==pendingPromptId),
+              ...(pendingPrompt && !current.messages.some(m=>m.id===pendingPromptId)?[pendingPrompt]:[])].sort((a,b)=>a.position-b.position),
+          });
+        }
+        finishMutation();
+        void reconcile(id);
+        return;
       }
-      const { pendingPrompt } = await api.sendVoiceMessage(id, audio, fileName, context.clientRecordingId, context.draftText, context.quoteExcerpt, voiceTranscriptionIds, upload);
+      if (selectedIdRef.current === id && draftSaveTimerRef.current !== null) window.clearTimeout(draftSaveTimerRef.current);
+      const original=context.sendReceipt;
+      const visible=original ?? draftReceipt(composerDraft);
+      await draftSaveQueue(id);
+      ensureAttachmentsReady(id);
+      let current=draftCacheRef.current.has(id) ? draftCacheRef.current.get(id)!.composerDraft : setComposerDraft.get(id);
+      let receipt:DraftReceipt;
+      const owner=id;
+      const sameInput=()=>setInput.get(owner)===context.draftText && setAskAgentQuote.get(owner)===context.quoteExcerpt;
+      if (!original && context.retrying && !sameInput() && (current || setInput.get(id) || setAskAgentQuote.get(id) || files.length)) {
+        // An older browser may have saved audio without a guard. This is a
+        // receipt lookup only if an unrelated draft now owns the composer.
+        receipt={...visible,receiptOnly:true};
+      } else if (original) {
+        // Replays can arrive after another draft has taken the composer's
+        // place. Only ask for the old receipt in that case, never consume it.
+        const unchanged=sameDraftFiles(original.fileIds,current) && !files.length && !setEditingPending.get(id)
+          && setRemoteConflict.get(id)===undefined && (sameInput() || (!current && !setInput.get(id) && !setAskAgentQuote.get(id)));
+        const savedAgain=unchanged && current && current.content===context.draftText &&
+          (current.quote_excerpt??"")===context.quoteExcerpt;
+        receipt=savedAgain ? draftReceipt(current) : {...original,receiptOnly:!unchanged};
+      } else {
+        if (setRemoteConflict.get(id)!==undefined) throw new Error("请先核对两个版本的草稿，录音已保留。");
+        if ((current?.updated_at??null)!==visible.revision &&
+            (!current || current.updated_at!==localDraftReceiptsRef.current.get(id)))
+          throw new Error("草稿已变化，录音已保留，请核对后重试。");
+        if (files.length) {
+          const uploaded=await api.uploadConversationDraftFiles(id,files);
+          visible.fileIds.push(...uploaded.uploadedFiles.map(f=>f.id));
+          const before=current;
+          current=uploaded.composerDraft;
+          setComposerDraft.for(id,current);
+          setFiles.for(id,[]);
+          if (current.content!==(before?.content??"") || (current.quote_excerpt??"")!==(before?.quote_excerpt??""))
+            throw new ApiError("上传期间草稿已变化，录音已保留，请核对后重试。",412,undefined,current);
+        }
+        if (!sameDraftFiles(visible.fileIds,current)) throw new Error("附件列表已变化，录音已保留，请核对后重试。");
+        receipt=draftReceipt(current);
+        await context.retainReceipt?.(receipt);
+      }
+      const response = await api.sendVoiceMessage(id, audio, fileName, context.clientRecordingId, context.draftText, context.quoteExcerpt, voiceTranscriptionIds, upload, receipt);
+      const {pendingPrompt}=response;
       draftMutationGenerationRef.current.set(id, (draftMutationGenerationRef.current.get(id) ?? 0) + 1);
       if (pendingPrompt) setDetail(current => current?.conversation.id === id &&
         !current.pendingPrompts.some(item => item.id === pendingPrompt.id) && !current.messages.some(item => item.id === pendingPrompt.id)
         ? { ...current, pendingPrompts: [...current.pendingPrompts, pendingPrompt] } : current);
-      draftCacheRef.current.delete(id);
+      if (response.replay && (response.composerDraft || !sameInput())) {
+        finishMutation();
+        void reconcile(id);
+        return;
+      }
+      forgetDraft(draftScopeFor(id)); draftCacheRef.current.delete(id);
       setComposerDraft.for(id, null); setInput.for(id, ""); setAskAgentQuote.for(id, ""); setFiles.for(id, []);
       draftSyncedSignaturesRef.current.set(id, composerDraftSignature("", ""));
       if (selectedIdRef.current === id) {
@@ -3680,13 +4107,16 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       }
       finishMutation();
       void reconcile(id);
+    } catch(reason) {
+      if(targetId && !context.pendingPromptId) showDraftChange(targetId,reason);
+      throw reason;
     } finally { finishMutation?.(); if (targetId) setSubmitting.for(targetId, false); setSubmitting(false); }
   }
 
-  async function send(message = input, voiceTranscriptionIds: string[] = []) {
+  async function send(message = input, voiceTranscriptionIds: string[] = [], onEditAccepted?: () => void) {
     const hasRetainedEditingFile = Boolean(editingPending?.files.some((file) => !removedEditingFileIds.includes(file.id)));
     const hasComposerDraftFile = Boolean(!editingPending && composerDraft?.files.length);
-    if ((!message.trim() && !askAgentQuote && files.length === 0 && !hasRetainedEditingFile && !hasComposerDraftFile) || submitting || selectionSaving) return;
+    if ((!message.trim() && !askAgentQuote && files.length === 0 && !hasRetainedEditingFile && !hasComposerDraftFile && !editingPending?.voice_editor) || submitting || selectionSaving) return;
     if (draftUploads.length > 0) { setNotice("请等待草稿附件上传完成后再发送。"); return; }
     setError(""); setComposerError(""); setNotice(""); setSubmitting(true);
     if (!sending) setActivities([{ kind: "status", label: files.length ? "正在上传并准备文件" : "正在提交任务" }]);
@@ -3697,41 +4127,37 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       const useComposerDraft = Boolean((id || openingScope) && !editingPending);
       if (!id) {
         const created = await createForComposer(); id = created.conversation.id; targetId = id; setSubmitting.for(id, true);
-        if (!openingScope && selectedIdRef.current === null && activeProjectIdRef.current === activeProjectId) { setSelectedModel(created.agentSelection.model); setReasoningEffort(created.agentSelection.reasoningEffort); }
         if (!openingScope && selectedIdRef.current === null && activeProjectIdRef.current === activeProjectId) { selectedIdRef.current = id; setSelectedId(id); }
       }
       finishMutation = beginComposerMutation(id);
       if (editingPending) {
-        const result = await api.updatePendingPrompt(id, editingPending.id, message, files, removedEditingFileIds, askAgentQuote, voiceTranscriptionIds);
-        if (!result.needsInstruction) { setEditingPending.for(id, null); setRemovedEditingFileIds.for(id, []); }
-        if (selectedIdRef.current === id && result.needsInstruction) {
+        const result = await api.updatePendingPrompt(id, editingPending.id, message, files, removedEditingFileIds, askAgentQuote, voiceTranscriptionIds,editingPending.updated_at);
+        if (!result.needsInstruction) {
+          // A hidden editor can outlive a successful send. Retire its consumed receipts only after acknowledgement.
+          onEditAccepted?.();
+          resumeComposerAfterEdit(id,editingPending.id,editingPending.updated_at);
+          if (result.maintenance) setNotice(result.guidance || MAINTENANCE_QUEUE_GUIDANCE);
+          finishMutation();
+          void reconcile(id);
+          return;
+        }
+        if (selectedIdRef.current === id) {
           const persisted = result.editingPrompt ?? result.pendingPrompt ?? editingPending;
           editingPendingRef.current = persisted; setEditingPending(persisted); setRemovedEditingFileIds([]);
           setNotice(result.guidance || "文件已上传，请输入具体操作后再发送。");
-        } else if (selectedIdRef.current === id) {
-          editingPendingRef.current = null; setEditingPending(null); setRemovedEditingFileIds([]);
-          draftLoadedConversationRef.current = null;
         }
         if (result.maintenance) setNotice(result.guidance || MAINTENANCE_QUEUE_GUIDANCE);
       } else {
-        if (useComposerDraft) {
-          if (draftSaveTimerRef.current !== null) window.clearTimeout(draftSaveTimerRef.current);
-          await draftSaveQueue(id);
-          // Files picked while the create response was pending started as local files.
-          if (files.length) {
-            const uploaded = await api.uploadConversationDraftFiles(id, files);
-            setComposerDraft.for(id, uploaded.composerDraft);
-            setFiles.for(id, []);
-          }
-          await persistComposerDraft(id, message, askAgentQuote);
-        }
-        const result = await api.sendMessage(id, message, useComposerDraft ? [] : files, askAgentQuote, useComposerDraft, voiceTranscriptionIds);
+        const receipt = useComposerDraft
+          ? await prepareDraftSend(id,message,askAgentQuote,draftReceipt(composerDraft).fileIds,files)
+          : undefined;
+        const result = await api.sendMessage(id, message, useComposerDraft ? [] : files, askAgentQuote, useComposerDraft, voiceTranscriptionIds,undefined,receipt);
         if (result.needsInstruction) setNotice(result.guidance || "文件已上传，请输入具体操作后再发送。");
         else if (result.externalRunning) setNotice(result.guidance || "任务正在本机客户端中执行；刷新项目确认空闲后会自动开始。");
         else if (result.maintenance) setNotice(result.guidance || MAINTENANCE_QUEUE_GUIDANCE);
         if (useComposerDraft) {
           draftMutationGenerationRef.current.set(id, (draftMutationGenerationRef.current.get(id) ?? 0) + 1);
-          draftCacheRef.current.delete(id);
+          forgetDraft(draftScopeFor(id)); draftCacheRef.current.delete(id);
           setComposerDraft.for(id, null); setDraftSaveState.for(id, "idle");
           draftSyncedSignaturesRef.current.set(id, composerDraftSignature("", ""));
           if (selectedIdRef.current === id) {
@@ -3747,6 +4173,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       finishMutation();
       void reconcile(id);
     } catch (reason) {
+      if (targetId && !editingPending) showDraftChange(targetId,reason);
       setComposerError(reason instanceof Error ? reason.message : "发送失败");
     } finally { finishMutation?.(); if (targetId) setSubmitting.for(targetId, false); setSubmitting(false); }
   }
@@ -3782,12 +4209,10 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
     setSubmitting(true); setError("");
     const finishMutation = beginComposerMutation(selectedId);
     try {
-      if (editingPending.content.trim() || editingPending.quote_excerpt || editingPending.files.length) await api.restorePendingPrompt(selectedId, editingPending.id);
-      else await api.deletePendingPrompt(selectedId, editingPending.id);
+      if (editingPending.voice_editor || editingPending.voiceSubmission?.editable || editingPending.content.trim() || editingPending.quote_excerpt || editingPending.files.length) await api.restorePendingPrompt(selectedId, editingPending.id, editingPending.updated_at);
+      else await api.deletePendingPrompt(selectedId, editingPending.id, editingPending.updated_at);
+      resumeComposerAfterEdit(selectedId,editingPending.id,editingPending.updated_at);
       if (selectedIdRef.current !== selectedId) return;
-      inputRef.current = ""; askAgentQuoteRef.current = "";
-      editingPendingRef.current = null; setEditingPending(null); setRemovedEditingFileIds([]); setInput(""); setAskAgentQuote(""); setFiles([]);
-      draftLoadedConversationRef.current = null;
       setNotice("");
       finishMutation();
       void reconcile(selectedId);
@@ -3798,30 +4223,30 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   async function deletePendingPrompt(prompt: PendingPrompt) {
     if (!selectedId || submitting) return;
     setSubmitting(true); setError("");
-    try { await api.deletePendingPrompt(selectedId, prompt.id); void reconcile(selectedId); }
-    catch (reason) { setError(reason instanceof Error ? reason.message : "删除待发送任务失败"); }
+    try { await api.deletePendingPrompt(selectedId, prompt.id, prompt.updated_at); void reconcile(selectedId); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "删除待发送消息失败"); }
     finally { setSubmitting(false); }
   }
 
-  async function steerPendingPrompt(prompt: PendingPrompt, insert = false) {
-    if (!selectedId || submitting || steeringRef.current.has(selectedId)) return;
+  async function steerPendingPrompt(prompt: PendingPrompt, intent: PendingAction) {
+    if (!selectedId || selectedIdRef.current !== selectedId || prompt.conversation_id !== selectedId
+        || submitting || steeringRef.current.has(selectedId)) return;
     const id = selectedId;
-    const target = !insert && job?.conversation_id === id && ["queued", "running"].includes(job.status) ? job : null;
-    const action = target ? "引导当前任务" : "插入任务";
     steeringRef.current.add(id); setSteering(true); setError("");
     try {
-      const result = await api.steerPendingPrompt(id, prompt.id, target?.id ?? null);
+      const result = await api.steerPendingPrompt(id, prompt.id, intent, prompt.steer_version ?? 0);
       // The durable acknowledgement supplies the position before the next refresh.
       draftMutationGenerationRef.current.set(id, (draftMutationGenerationRef.current.get(id) ?? 0) + 1);
       setDetail((current) => current?.conversation.id === id
-        ? { ...current, pendingPrompts: result.mode === "deferred" && result.pendingPrompt
-          ? current.pendingPrompts.map(item => item.id === prompt.id ? result.pendingPrompt! : item)
+        ? { ...current, pendingPrompts: result.mode === "deferred"
+          ? current.pendingPrompts.map(item => item.id === prompt.id && result.pendingPrompt &&
+              (item.steer_version ?? 0) <= (result.pendingPrompt.steer_version ?? 0) ? result.pendingPrompt : item)
           : current.pendingPrompts.filter((item) => item.id !== prompt.id) }
         : current);
-      void reconcile(id);
+      if (selectedIdRef.current === id) void reconcile(id);
     } catch (reason) {
-      if (selectedIdRef.current === id) setError(reason instanceof Error ? reason.message : `${action}失败`);
-      void reconcile(id);
+      if (selectedIdRef.current === id) setError(reason instanceof ApiError ? reason.message : "引导回执未确认，请先核对本会话，避免重复发送。");
+      if (selectedIdRef.current === id) void reconcile(id);
     } finally { steeringRef.current.delete(id); setSteering(false); }
   }
 
@@ -3955,28 +4380,16 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
 
   async function logout() { try { await api.logout(); } finally { clearAntigravityUsageSnapshots(); onLogout(); } }
 
-  async function persistAgentSelection(selection: { model: string; reasoningEffort: ReasoningEffort }) {
-    const targetId = selectedIdRef.current;
-    const targetProjectId = detail?.conversation.project_id ?? activeProjectIdRef.current;
-    const targetExecutorId = projects.find((project) => project.id === targetProjectId)?.executor_id;
-    const previous = { model: selectedModel, reasoningEffort };
-    setSelectedModel(selection.model); setReasoningEffort(selection.reasoningEffort); setSelectionSaving(true); setError("");
-    try {
-      const result = await api.updateAgentSelection(selection, targetId ?? undefined, targetExecutorId);
-      if (selectedIdRef.current === targetId) {
-        setSelectedModel(result.selection.model);
-        setReasoningEffort(result.selection.reasoningEffort);
-      }
-      setAgentOptions((current) => current ? { ...current, selection: result.selection } : current);
-    } catch (reason) {
-      if (selectedIdRef.current === targetId) {
-        setSelectedModel(previous.model);
-        setReasoningEffort(previous.reasoningEffort);
-      }
-      setError(reason instanceof Error ? reason.message : "模型设置保存失败");
-    } finally {
-      setSelectionSaving(false);
-    }
+  function persistAgentSelection(selection: { model: string; reasoningEffort: ReasoningEffort }) {
+    const opening = creatingConversationProjectsRef.current.get(activeProjectId ?? "__default__");
+    const creating = opening?.scope === openingScope ? opening.request : undefined;
+    setError("");
+    return selections.save(selectionScope, selection, async () => {
+      if (openingScope && !creating) throw new Error("新会话创建失败，请重试新建");
+      const targetId = creating ? (await creating).conversation.id : selectedId ?? undefined;
+      if (!selectionSession.current) throw new Error("登录已变更");
+      return (await api.updateAgentSelection(selection, targetId, executorId)).selection;
+    });
   }
 
   function changeModel(modelId: string) {
@@ -4033,14 +4446,19 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
   const filtered = conversations;
   const currentDetail = detail?.conversation.id === selectedId ? detail : null;
   const queuePrompts = currentDetail?.pendingPrompts.filter(prompt => !prompt.voiceSubmission?.slot_at) ?? [];
-  async function retryVoice(prompt: PendingPrompt) {
-    await api.retryVoiceMessage(prompt.conversation_id, prompt.id);
-    await reconcile(prompt.conversation_id);
-  }
+  const retryVoice: RetryVoice = async (prompt, provider) => {
+    const submission = prompt.voiceSubmission;
+    if (submission?.state !== "failed") return;
+    try { await api.retryVoiceMessage(prompt.conversation_id, prompt.id, submission, provider); }
+    finally { if (selectedIdRef.current === prompt.conversation_id) await reconcile(prompt.conversation_id); }
+  };
   const showingGeminiMetrics = Boolean((job?.status === "running" ? job.agent_model : selectedModel)?.startsWith("antigravity:"));
   const showingClaudeMetrics = Boolean((job?.status === "running" ? job.agent_model : selectedModel)?.startsWith("claude:"));
   const displayedContextUsage = contextUsageForModel(job?.status === "running" ? job.agent_model : selectedModel, currentDetail?.contextUsage);
   const currentProject = currentDetail ? projects.find((project) => project.id === currentDetail.conversation.project_id) : undefined;
+  const destination = pendingDestination(selectedId, job, currentDetail?.activeJob, currentDetail?.pendingPrompts ?? [],
+    currentProject?.gemini_steering_capable);
+  const slotButton = usePendingAction(steerPendingPrompt);
   const remoteFileFetchEnabled = Boolean(currentProject?.executor_id.startsWith("remote:"));
   const restoringConversationSelection = !conversationSelectionReady;
   const loadingConversation = restoringConversationSelection || Boolean(selectedId && !currentDetail);
@@ -4158,7 +4576,7 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         <button className="icon-button mobile-only" onClick={() => setSidebarOpen(false)} aria-label="关闭"><X size={19} /></button>
       </div>
       <div className="sidebar-content" onScroll={(event) => { setProjectMenu(null); setProjectSectionMenu(null); setTaskMenu(null); if (!session.projectMode) handleConversationListScroll(event); }}>
-      <div className="search-box"><Search size={16} /><input ref={searchInputRef} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索" aria-label="搜索" /><SearchVoiceInput query={query} projectId={activeProjectId} disabled={conversationListLoading} onClear={() => { setQuery(""); searchInputRef.current?.focus(); }} onTranscript={(text) => setQuery((current) => current ? `${current} ${text}` : text)} /></div>
+      <div className="search-box"><Search size={16} /><input ref={searchInputRef} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索" aria-label="搜索" /><SearchVoiceInput query={query} projectId={activeProjectId} key={activeProjectId} disabled={conversationListLoading} onClear={() => { setQuery(""); searchInputRef.current?.focus(); }} onTranscript={(text) => setQuery((current) => current ? `${current} ${text}` : text)} /></div>
       <ExtensionsSidebar dot={Boolean(session.dotEligible) && features.ppDot !== false && <DotEntry onOpen={selectProjectConversation} onError={setError} />} judgments={features.judgmentBook && <JudgmentSidebar selected={judgmentVisible} query={query} onOpen={()=>openJudgments()} />} key={session.accountId} accountId={session.accountId!} query={query} onSettings={() => setFeatureSelectionOpen(true)} opportunities={features.opportunityCards && <OpportunitySidebar key={session.accountId} query={query} selected={opportunityVisible ? opportunityTopic : null} onOpen={openOpportunities} onCreate={() => openOpportunities(undefined, true)} />} boards={features.paraBoard && <ParaSidebar key={session.accountId} accountId={session.accountId!} query={query} selected={paraVisible ? paraBoardId : null} selectedProject={paraVisible ? paraProjectId : null} onOpen={openPara} onCreate={() => setCreateTypeOpen(true)} onDeleted={(id) => { if (id === paraBoardId) { setParaVisible(false); setOpportunityVisible(false); setParaBoardId(null); setParaProjectId(null); } }} />} />
       <div className="conversation-section">
         {session.projectMode && <div className="project-section">
@@ -4467,18 +4885,60 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
       <ConversationVoiceWorkspace>
       {currentDetail?.conversation.cold_storage_state === "restoring" && <ConversationRestoreStatus key={currentDetail.conversation.id} conversationId={currentDetail.conversation.id} compact/>}
       {conversationLinkError ? <section className="conversation-loading" role="alert"><span>{conversationLinkError}</span><button type="button" onClick={() => { resolvingLinkRef.current = true; setConversationRoute({ ...readConversationLocation(window.location.href), fromHistory: true }); }}>重试打开会话</button></section>
-          : currentDetail ? <Chat detail={currentDetail} renderVoiceStatus={(prompt, waiting) =>
-          <span className="voice-slot-status"><PendingVoiceStatus prompt={prompt} waiting={waiting} disabled={submitting || steering} onRetry={retryVoice} />
-            {prompt.voiceSubmission?.steer_state === "failed" && <>
-              <button disabled={submitting || steering} onClick={() => void steerPendingPrompt(prompt)}>{job && ["queued","running"].includes(job.status) ? "重新引导" : "插入发送"}</button>
-              <button disabled={submitting} onClick={() => void beginPendingEdit(prompt)}>编辑</button></>}
-            {(prompt.voiceSubmission?.steer_state === "failed" || prompt.voiceSubmission?.state === "failed") &&
-              <button disabled={submitting} onClick={() => void deletePendingPrompt(prompt)}>删除</button>}
-          </span>} activities={activities} activitiesLoading={activitiesLoading} sending={sending} loadingOlderMessages={loadingOlderMessages} messagesRef={messagesRef} onMessageLayout={followMessageLayout} onMessagesScroll={handleMessagesScroll} onAskAgent={askAgentAbout} onFetchRemoteFile={fetchRemoteMessageFile} remoteFileFetchEnabled={remoteFileFetchEnabled} userInitials={account.initials} chatFontSize={chatFontSize} onCancelWake={cancelWakePlan} onPostponeWake={postponeWakePlan} onTriggerWake={triggerWakePlan} onEditWake={() => openWakeDetails(currentDetail.conversation)} />
+          : currentDetail ? <Chat detail={currentDetail} agentOptions={agentOptions} renderVoiceStatus={(prompt, waiting, editOnly) => {
+            const edit = <button type="button" className="voice-slot-edit" aria-label="编辑" title="编辑"
+              disabled={Boolean(editingPending) || voiceInputActive || submitting || steering || Boolean(selectedId && voiceTransfers[selectedId])}
+              onClick={() => void beginPendingEdit(prompt)}><Pencil size={12} />编辑</button>;
+            const available = !prompt.voiceDelegation && !prompt.voice_editor && prompt.voiceSubmission?.editable
+              && !prompt.voiceSubmission.steer_state && prompt.steer_state !== "requested" && prompt.steer_state !== "sending";
+            if (editOnly) return available ? edit : null;
+            const failedGuide = prompt.voiceSubmission?.state !== "failed" && prompt.voiceSubmission?.steer_state === "failed";
+            const retryButton = failedGuide && slotButton(prompt, guideFor(prompt, destination));
+            return <span className="voice-slot-status">
+              <PendingVoiceStatus prompt={prompt} waiting={waiting} disabled={submitting || steering} onRetry={retryVoice} onDiscard={() => void deletePendingPrompt(prompt)} />
+              {available && !failedGuide ? edit : null}
+              {failedGuide && <>
+                {retryButton && <button type="button" disabled={submitting || steering} {...retryButton}>重新引导</button>}
+                {edit}
+                <button type="button" disabled={submitting || steering} onClick={() => void deletePendingPrompt(prompt)}>删除</button>
+              </>}
+            </span>;
+          }} activities={activities} activitiesLoading={activitiesLoading} sending={sending} loadingOlderMessages={loadingOlderMessages} messagesRef={messagesRef} onMessageLayout={followMessageLayout} onMessagesScroll={handleMessagesScroll} onAskAgent={askAgentAbout} onFetchRemoteFile={fetchRemoteMessageFile} remoteFileFetchEnabled={remoteFileFetchEnabled} userInitials={account.initials} chatFontSize={chatFontSize} onCancelWake={cancelWakePlan} onPostponeWake={postponeWakePlan} onTriggerWake={triggerWakePlan} onEditWake={() => openWakeDetails(currentDetail.conversation)} />
         : loadingConversation ? <ConversationLoading conversationId={selectedId??undefined} restoring={restoringConversationSelection} state={conversationLoad?.id === selectedId ? conversationLoad.state : undefined} onRetry={() => { if (selectedId) { setError(""); void reconcile(selectedId, true); } }} />
         : <Welcome onSuggestion={(text) => setInput(text)} />}
-      {(error || composerError) && <TransientNotice className="toast" role="alert" message={error || composerError} revision={`${errorRevision}:${composerScope}:${composerErrorNotice.revision}`} onDismiss={() => { setError(""); setComposerError(""); setCleanupRetry(null); }}><span>{error || composerError}</span>{cleanupRetry && <button type="button" onClick={() => void deleteConversation(cleanupRetry, true)}>重试清理</button>}<button aria-label="关闭错误提示" onClick={() => { setError(""); setComposerError(""); setCleanupRetry(null); }}><X size={16} /></button></TransientNotice>}
+      {(error || choice?.error || composerError) && <TransientNotice className="toast" role="alert" message={error || choice?.error || composerError} revision={`${errorRevision}:${composerScope}:${composerErrorNotice.revision}`} onDismiss={() => { setError(""); if (choice?.error) selections.clearError(selectionScope); setComposerError(""); setCleanupRetry(null); }}><span>{error || choice?.error || composerError}</span>{cleanupRetry && <button type="button" onClick={() => void deleteConversation(cleanupRetry, true)}>重试清理</button>}<button aria-label="关闭错误提示" onClick={() => { setError(""); if (choice?.error) selections.clearError(selectionScope); setComposerError(""); setCleanupRetry(null); }}><X size={16} /></button></TransientNotice>}
       {notice && <TransientNotice className="toast info" message={notice} revision={noticeRevision} onDismiss={() => setNotice("")}><span>{notice}</span><button aria-label="关闭提示" onClick={() => setNotice("")}><X size={16} /></button></TransientNotice>}
+      {selectedId && !editingPending && remoteConflict !== undefined && <div className="archived-conversation-banner draft-recovery" data-draft-versions>
+        <details>
+          <summary>另一页修改了草稿，自动保存已暂停。展开核对</summary>
+          <div className="draft-copy">
+            {remoteConflict?.quote_excerpt && <div>引用「{remoteConflict.quote_excerpt}」</div>}
+            {remoteConflict?.content || "（服务器正文为空）"}
+          </div>
+          <button type="button" disabled={submitting} onClick={()=>resolveDraftConflict(true)}>保存当前输入</button>
+          <button type="button" disabled={submitting} onClick={()=>resolveDraftConflict(false)}>使用服务器草稿</button>
+        </details>
+      </div>}
+      {selectedId && conflictCopy && <div className="archived-conversation-banner draft-recovery" data-draft-conflict>
+        <details>
+          <summary>已单独保留一份{conflictCopy.editing?"待发送编辑":"本页草稿"}，展开核对</summary>
+          <div className="draft-copy">
+            {conflictCopy.quoteExcerpt && <div>引用「{conflictCopy.quoteExcerpt}」</div>}
+            {conflictCopy.content || "（正文为空）"}
+          </div>
+          {conflictCopy.files?.map((file,index)=><button key={index} type="button" onClick={()=>{
+            const link=document.createElement("a");
+            link.href=URL.createObjectURL(file); link.download=file.name; link.click();
+            window.setTimeout(()=>URL.revokeObjectURL(link.href),60_000);
+          }}>另存本页附件 {file.name}</button>)}
+          <button type="button" onClick={()=>void copyTextToClipboard([conflictCopy.quoteExcerpt,conflictCopy.content].filter(Boolean).join("\n"))
+            .then(()=>setNotice("已复制草稿")).catch(()=>setError("请选中文字后手动复制。"))}>复制草稿</button>
+          <button type="button" onClick={()=>{
+            discardDraftConflict(draftScopeFor(selectedId,conflictCopy.editing));
+            setConflictCopy(undefined);
+          }}>移除此副本</button>
+        </details>
+      </div>}
       {currentDetail?.conversation.archived_at && <div className="archived-conversation-banner"><Archive size={15} /><span>这是已归档会话，只读查看；消息、附件和 rollout 仍保存在原处。</span><button type="button" onClick={() => void restoreConversation(currentDetail.conversation)}>恢复</button></div>}
       {conversationSelectionReady && !conversationLinkError && currentDetail?.finalChoices &&
         currentDetail.conversation.id === selectedId && !sending && !currentDetail.activeJob && !currentDetail.wakePlan &&
@@ -4492,21 +4952,22 @@ function Workspace({ session, onLogout, themePreference, onThemePreferenceChange
         conversationId={selectedId}
         savedVoiceLinks={composerDraft?.voice_transcription_ids_json}
         openingRecording={openingScope ? { requestId: openingScope.slice("opening:".length), projectId: activeProjectId, request: creatingConversationProjectsRef.current.get(activeProjectId ?? "__default__")?.request } : undefined}
-        pendingPrompts={queuePrompts} editingPending={editingPending} removedEditingFileIds={removedEditingFileIds}
+        pendingPrompts={queuePrompts} editingPending={editingPending && currentDetail?.editingPrompt?.id === editingPending.id
+          && currentDetail.editingPrompt.updated_at === editingPending.updated_at ? currentDetail.editingPrompt : editingPending} removedEditingFileIds={removedEditingFileIds}
         agentOptions={agentOptions} selectedModel={selectedModel} reasoningEffort={reasoningEffort}
         onModelChange={changeModel} onReasoningChange={changeReasoning}
         onReorderPending={(ordered) => void reorderPendingPrompts(ordered)} onEditPending={(prompt) => void beginPendingEdit(prompt)}
-        onDeletePending={(prompt) => void deletePendingPrompt(prompt)} onSteerPending={(prompt, insert) => void steerPendingPrompt(prompt, insert)} queuedTarget={job?.status === "queued"}
+        onDeletePending={(prompt) => void deletePendingPrompt(prompt)} onSteerPending={steerPendingPrompt} destination={destination}
         onRetryVoice={retryVoice}
-        pendingActionMode={pendingPromptActionMode(job, selectedModel, reasoningEffort, currentProject?.gemini_steering_capable)} runningModel={job?.agent_model} runningEffort={job?.reasoning_effort} waitingForWake={Boolean(currentDetail?.wakePlan)} onCancelPendingEdit={() => void cancelPendingEdit()}
+        waitingForWake={Boolean(currentDetail?.wakePlan)} onCancelPendingEdit={() => void cancelPendingEdit()}
         onAddFiles={(incoming) => void addComposerFiles(incoming)} onCancelDraftUpload={cancelComposerDraftUpload} onPauseDraftUpload={pauseComposerDraftUpload} onResumeDraftUpload={resumeComposerDraftUpload} onRemoveDraftFile={(file) => void removeComposerDraftFile(file)} onClearDraft={() => void clearComposerDraft()}
         onRemoveEditingFile={(fileId) => setRemovedEditingFileIds((current) => [...current, fileId])}
         onRestoreEditingFile={(fileId) => setRemovedEditingFileIds((current) => current.filter((id) => id !== fileId))}
-        onVoiceActivityChange={(active) => { voiceInputActiveRef.current = active; setVoiceInputActive(active); }}
+        onVoiceActivityChange={(active, _keep, _upload, mic) => { voiceInputActiveRef.current = active; setVoiceInputActive(Boolean(mic)); }}
         onVoiceTranscript={persistVoiceDraft}
         onVoiceSendRecording={sendVoiceRecording}
         onVoiceSendAfterTranscription={(conversationId, content, quoteExcerpt, voiceTranscriptionIds) => { void sendVoiceTranscription(conversationId, content, quoteExcerpt, voiceTranscriptionIds); }}
-        onSend={(message, voiceTranscriptionIds) => void send(message, voiceTranscriptionIds)} onCancel={job && selectedId ? () => void api.cancelConversation(selectedId).then(() => reconcile(selectedId)) : undefined} />}
+        onSend={send} onCancel={job && selectedId ? () => void api.cancelConversation(selectedId).then(() => reconcile(selectedId)) : undefined} />}
     </ConversationVoiceWorkspace></main></DotProvider></ConversationVoiceProvider>
   </div>;
 }
@@ -5265,7 +5726,7 @@ function ErrorBubble({ content }: { content: string }) {
   </div>;
 }
 
-function Chat({ detail, renderVoiceStatus, activities, activitiesLoading, sending, loadingOlderMessages, messagesRef, onMessageLayout, onMessagesScroll, onAskAgent, onFetchRemoteFile, remoteFileFetchEnabled, userInitials, chatFontSize, onCancelWake, onPostponeWake, onTriggerWake, onEditWake }: { detail: ConversationDetail; renderVoiceStatus: (prompt: PendingPrompt, waiting: boolean) => React.ReactNode; activities: JobEvent[]; activitiesLoading: boolean; sending: boolean; loadingOlderMessages: boolean; messagesRef: React.RefObject<HTMLDivElement | null>; onMessageLayout: () => void; onMessagesScroll: (event: React.UIEvent<HTMLDivElement>) => void; onAskAgent: (selectedText: string) => void; onFetchRemoteFile: (messageId: string, sourcePath: string) => Promise<WorkFile>; remoteFileFetchEnabled: boolean; userInitials: string; chatFontSize: number; onCancelWake: (plan: WakePlan) => Promise<void>; onPostponeWake: (plan: WakePlan) => Promise<void>; onTriggerWake: (plan: WakePlan) => Promise<void>; onEditWake: () => void }) {
+function Chat({ detail, agentOptions, renderVoiceStatus, activities, activitiesLoading, sending, loadingOlderMessages, messagesRef, onMessageLayout, onMessagesScroll, onAskAgent, onFetchRemoteFile, remoteFileFetchEnabled, userInitials, chatFontSize, onCancelWake, onPostponeWake, onTriggerWake, onEditWake }: { detail: ConversationDetail; agentOptions: AgentOptions | null; renderVoiceStatus: (prompt: PendingPrompt, waiting: boolean, editOnly?: boolean) => React.ReactNode; activities: JobEvent[]; activitiesLoading: boolean; sending: boolean; loadingOlderMessages: boolean; messagesRef: React.RefObject<HTMLDivElement | null>; onMessageLayout: () => void; onMessagesScroll: (event: React.UIEvent<HTMLDivElement>) => void; onAskAgent: (selectedText: string) => void; onFetchRemoteFile: (messageId: string, sourcePath: string) => Promise<WorkFile>; remoteFileFetchEnabled: boolean; userInitials: string; chatFontSize: number; onCancelWake: (plan: WakePlan) => Promise<void>; onPostponeWake: (plan: WakePlan) => Promise<void>; onTriggerWake: (plan: WakePlan) => Promise<void>; onEditWake: () => void }) {
   const slots = detail.pendingPrompts.filter(prompt => prompt.voiceSubmission?.slot_at)
     .sort((a,b) => a.voiceSubmission!.slot_at!.localeCompare(b.voiceSubmission!.slot_at!) || a.id.localeCompare(b.id));
   const messages = slots.length ? [...detail.messages, ...slots.filter(prompt => !detail.messages.some(message => message.id === prompt.id))
@@ -5361,10 +5822,11 @@ function Chat({ detail, renderVoiceStatus, activities, activitiesLoading, sendin
         const failed = voice?.state === "failed" || voice?.steer_state === "failed";
         const transcribing = !failed && (voice?.state === "queued" || voice?.state === "processing");
         const waiting = Boolean(slot?.voiceSubmission?.steer_state && slots.some(prompt =>
-          prompt.voiceSubmission?.steer_state && prompt.voiceSubmission.slot_at! < slot.voiceSubmission!.slot_at!));
+          prompt.voiceSubmission?.slot_at && !prompt.steer_expired && prompt.voiceSubmission.state !== "cancelled"
+          && prompt.voiceSubmission.slot_at < slot.voiceSubmission!.slot_at!));
         const errorNotice = isErrorNoticeMessage(message);
         const scheduledMessage = message.role === "user" && Boolean(message.is_scheduled);
-        const remoteFiles = message.role === "assistant" && remoteFileFetchEnabled
+        const remoteFiles = message.role === "assistant" && remoteFileFetchEnabled && !message.resultDelivery
           ? remoteMessageFileReferences(message.content, message.files, true)
           : [];
         return {
@@ -5372,17 +5834,20 @@ function Chat({ detail, renderVoiceStatus, activities, activitiesLoading, sendin
           avatarClassName: scheduledMessage ? "scheduled" : undefined,
           avatar: errorNotice ? <CircleAlert size={16} /> : scheduledMessage ? <Clock size={15} /> : message.role === "assistant" ? <BrandIcon size={15} /> : userInitials,
           name: errorNotice ? "任务错误" : scheduledMessage ? "定时任务" : message.role === "assistant" ? instance.productName : "你",
+          nameDetail: message.role === "assistant" && !errorNotice ? <ExecutionLabel execution={message} options={agentOptions} /> : null,
           timeLabel: formatMessageDateTime(message.created_at),
           timeTitle: formatFullDateTime(message.created_at),
           hideQuote: errorNotice,
           renderEmptyUser: transcribing,
           statusLabel: slot && !failed ? (transcribing
-            ? (voice?.steer_action === "steer" ? "等待引导" : undefined)
-            : renderVoiceStatus(slot, waiting)) : message.voice_delivery === "steer" ? "已引导" : message.voice_delivery ? "已发送" : undefined,
+            ? (voice?.steer_action === "steer" ? "等待引导" : renderVoiceStatus(slot, waiting, true))
+            : detail.voiceWait && !voice?.steer_action ? `已转录，${detail.voiceWait}`
+            : renderVoiceStatus(slot, waiting)) : message.voice_delivery === "steer" ? "已引导"
+              : message.voice_delivery ? voiceDeliveryLabel(detail.voiceDelivery?.[message.id]) : undefined,
           beforeContent: slot && failed ? renderVoiceStatus(slot, waiting) : message.voice_playback === "unconfirmed" ? <small className="live-label">语音转写（部分内容可能未播出）</small> : !errorNotice && message.role !== "assistant" && message.attachment_references.length > 0 ? <div className="message-reference" title={message.attachment_references.join("、")}><Paperclip size={14} /><span><strong>引用</strong>{message.attachment_references.join("、")}</span></div> : null,
-          renderAssistant: () => errorNotice ? <ErrorBubble content={message.content} /> : <><AssistantMarkdown content={message.content} files={message.files} citationFiles={citationFiles} messageId={message.id} remoteFileFetchEnabled={remoteFileFetchEnabled} onFetchRemoteFile={onFetchRemoteFile} />{message.content && <AssistantCopyButton content={message.content} messageId={message.id} />}</>,
+          renderAssistant: () => errorNotice ? <ErrorBubble content={message.content} /> : <>{message.resultDelivery && <RemoteResult delivery={message.resultDelivery} />}<AssistantMarkdown content={message.content} files={message.files} citationFiles={citationFiles} messageId={message.id} remoteFileFetchEnabled={remoteFileFetchEnabled && !message.resultDelivery} onFetchRemoteFile={onFetchRemoteFile} />{message.content && <AssistantCopyButton content={message.content} messageId={message.id} />}</>,
           renderUser: () => errorNotice ? <ErrorBubble content={message.content} /> : <>
-            <p data-agent-selectable={message.content ? "true" : undefined}>{transcribing && <span className="voice-transcribing" role="status"><LoaderCircle className="spin" size="1em" aria-hidden="true" />正在转录…</span>}{message.content}</p>
+            <p data-agent-selectable={message.content ? "true" : undefined}>{transcribing && <VoiceTranscriptionStatus retry={voice?.retry} clipProgress={voice?.clipProgress} />}{message.content}</p>
             <ParaCollectButton messageId={message.id} />
           </>,
           afterContent: !errorNotice && (message.files.length > 0 || remoteFiles.length > 0) ? <div className="file-grid">
@@ -5396,32 +5861,12 @@ function Chat({ detail, renderVoiceStatus, activities, activitiesLoading, sendin
           <div className="message-avatar"><CircleAlert size={16} /></div>
           <div className="message-body"><div className="message-meta"><span className="message-name">任务错误</span>{detail.latestJob?.updated_at && <time dateTime={detail.latestJob.updated_at} title={formatFullDateTime(detail.latestJob.updated_at)}>{formatMessageDateTime(detail.latestJob.updated_at)}</time>}</div><ErrorBubble content={latestJobError} /></div>
         </article>}
-        {(sending || workflow) && <article className="message assistant running"><div className="message-avatar"><BrandIcon size={15} /></div><div className="message-body"><div className="message-meta"><span className="message-name">{instance.productName}</span><span className="live-label">{sending ? "实时进度" : "任务状态"}</span></div><ProcessPanel key={`${detail.conversation.id}:${detail.remoteTurnId ?? "job"}`} activities={activities} loading={activitiesLoading} jobId={detail.activeJob?.status === "running" ? detail.activeJob.id : undefined} messages={detail.messages} runningModel={detail.activeJob?.agent_model} workflow={workflow} activeAttempt={sending} /></div></article>}
+        {(sending || workflow) && <article className="message assistant running"><div className="message-avatar"><BrandIcon size={15} /></div><div className="message-body"><div className="message-meta"><span className="message-name">{instance.productName}<ExecutionLabel execution={detail.activeJob} options={agentOptions} /></span><span className="live-label">{sending ? "实时进度" : "任务状态"}</span></div><ProcessPanel key={`${detail.conversation.id}:${detail.remoteTurnId ?? "job"}`} activities={activities} loading={activitiesLoading} jobId={detail.activeJob?.status === "running" ? detail.activeJob.id : undefined} messages={detail.messages} runningModel={detail.activeJob?.agent_model} workflow={workflow} activeAttempt={sending} /></div></article>}
         {detail.wakePlan && <WakePlanCard plan={detail.wakePlan} onCancel={onCancelWake} onPostpone={onPostponeWake} onTrigger={onTriggerWake} onEdit={onEditWake} />}
         <div />
       </>}
     />{askSelection && <button type="button" className={`ask-agent-selection ${askSelection.below ? "below" : "above"}`} style={{ left: askSelection.left, top: askSelection.top }} onPointerDown={(event) => { event.preventDefault(); useSelectedText(); }} onClick={(event) => { if (event.detail === 0) useSelectedText(); }} title="询问 Agent" aria-label="询问 Agent"><Bot size={14} /></button>}
   </section>;
-}
-
-function PendingVoiceStatus({ prompt, disabled, onRetry, waiting = false }: { prompt: PendingPrompt; disabled: boolean; onRetry: (prompt: PendingPrompt) => Promise<void>; waiting?: boolean }) {
-  const [retrying, setRetrying] = useState(false);
-  const [error, setError] = useState("");
-  const voice = prompt.voiceSubmission!;
-  const failed = voice.state === "failed" || voice.steer_state === "failed";
-  const action = voice.steer_action === "steer" ? "引导" : "发送";
-  const status = voice.state === "failed" ? "转录失败" : voice.steer_state === "failed" ? `${action}未确认`
-    : voice.steer_state === "requested" && action === "引导" ? (voice.state === "completed" ? (waiting ? "已转录，等待前序" : "等待引导") : "等待引导 · 正在转录")
-    : voice.steer_state === "sending" ? `正在${action}`
-    : voice.state === "completed" ? (waiting ? "已转录，等待前序" : `已转录，等待${action}`) : "正在转录";
-  return <span className={`pending-voice-status ${failed ? "failed" : ""}`} role="status" aria-live="polite">
-    <span className="pending-voice-caption">{failed ? <CircleAlert size={12} /> : <LoaderCircle className="spin" size={12} />}{status}</span>
-    {voice.state === "failed" && <button type="button" disabled={disabled || retrying} onClick={() => {
-      setRetrying(true); setError("");
-      void onRetry(prompt).catch(reason => setError(reason instanceof Error ? reason.message : "重试失败")).finally(() => setRetrying(false));
-    }}>重试识别</button>}
-    {(error || voice.steer_error || (failed && voice.error)) && <span className="pending-voice-error">{error || voice.steer_error || voice.error}</span>}
-  </span>;
 }
 
 function WakePlanCard({ plan, onCancel, onPostpone, onTrigger, onEdit }: { plan: WakePlan; onCancel: (plan: WakePlan) => Promise<void>; onPostpone: (plan: WakePlan) => Promise<void>; onTrigger: (plan: WakePlan) => Promise<void>; onEdit: () => void }) {
@@ -5458,7 +5903,7 @@ function ProcessPanel({ activities, loading, runningModel, workflow, activeAttem
     ? waitingForWorkflow ? validation.ready ? "验证已就绪，等待名额" : workflow?.phase
       : validation.ready ? "正在验证" : "等待执行退出" : undefined;
   const workflowTitle = validationTitle ?? (exitUnverified ? "等待核验退出" : pendingAcceptance ? "发布待验收" : waitingForWorkflow ? "正在排队" : workflow?.state === "closing" ? "正在收尾" : workflow?.state === "blocked" ? "等待处理" : idleWorkflow ? "等待续跑或验收" : undefined);
-  const workflowHint = validationTitle ? validation?.checkpoint : exitUnverified ? (workflow?.reason || "先核验旧执行退出，再恢复原任务；名额继续保留") : pendingAcceptance ? "发布已登记，仍需真实验收和收尾" : waitingForWorkflow ? (workflow?.waitingFor || (queueStatus?.label?.includes("完整修改任务") ? "前项验收收尾后自动开始" : queueStatus?.label || "排队中，获准后自动开始")) : workflow?.state === "closing" ? "确认执行结束后继续下一项" : workflow?.state === "blocked" ? (workflow.reason || workflow.phase || "本项尚未收尾，后续任务继续排队") : idleWorkflow ? "本项完成前，后续任务继续排队" : workflow && workflow.phase !== "执行中" ? workflow.phase : undefined;
+  const workflowHint = validationTitle ? validation?.checkpoint : exitUnverified ? (workflow?.reason || "先核验旧执行退出，再恢复原任务；名额继续保留") : pendingAcceptance ? "发布已登记，仍需真实验收和收尾" : waitingForWorkflow ? (workflow?.waitingFor || (queueStatus?.label?.includes("完整修改任务") ? "前项验收收尾后自动开始" : queueStatus?.label || "排队中，获准后自动开始")) : workflow?.state === "closing" ? "正在核对本轮执行和待处理的补充" : workflow?.state === "blocked" ? (workflow.reason || workflow.phase || "本任务尚未收尾，补充内容会保留") : idleWorkflow ? "等待本任务继续处理" : workflow && workflow.phase !== "执行中" ? workflow.phase : undefined;
 
   return <div className={`activity-card${compact ? " activity-compact" : ""}`} role="status" aria-live="polite">
     <div className="activity-title">{waitingForWorkflow || idleWorkflow ? <Clock size={17} /> : <LoaderCircle className="spin" size={17} />}<strong>{workflowTitle ?? (queued ? "正在排队" : retrying ? "正在自动重试" : "正在处理")}</strong><span title={workflow?.waitingFor || workflow?.reason || undefined}>{workflowHint ?? (queued ? (queueStatus?.label || (queueStatus?.jobsAhead ? `前面还有 ${queueStatus.jobsAhead} 个任务，完成后自动开始` : "即将自动开始")) : retrying ? latestStatus?.label : starting ? "正在准备执行" : (runningModel?.startsWith("claude:") ? "可引导或排队；引导在当前工具完成后处理" : runningModel?.startsWith("antigravity:") ? "阶段说明和具体操作会在下方实时更新" : runningModel ? "完成前持续保留，可随时引导" : "完成前持续保留，补充消息可加入队列"))}</span></div>
@@ -5654,24 +6099,24 @@ function FileCard({ file }: { file: WorkFile }) {
   </div>;
 }
 
-function PendingQueue({ prompts, busy, actionMode, runningModel, runningEffort, queuedTarget, waitingForWake, onReorder, onEdit, onDelete, onSteer, onRetryVoice }: {
+function PendingQueue({ prompts, busy, editLocked, destination, waitingForWake, onReorder, onEdit, onDelete, onSteer, onRetryVoice }: {
   prompts: PendingPrompt[];
   busy: boolean;
-  actionMode: "steer" | "insert" | "queue";
-  runningModel?: string;
-  runningEffort?: string;
+  editLocked: boolean;
+  destination: PendingDestination | null;
   waitingForWake: boolean;
   onReorder: (ordered: PendingPrompt[]) => void;
   onEdit: (prompt: PendingPrompt) => void;
   onDelete: (prompt: PendingPrompt) => void;
-  onSteer: (prompt: PendingPrompt, insert?: boolean) => void;
-  queuedTarget: boolean;
-  onRetryVoice: (prompt: PendingPrompt) => Promise<void>;
+  onSteer: SubmitPendingAction;
+  onRetryVoice: RetryVoice;
 }) {
-  const actionLabel = actionMode === "steer" ? "引导" : "插入";
+  const actionButton = usePendingAction(onSteer);
+  const queuedTarget = destination?.selection.status === "queued";
+  const runningModel = destination?.selection.agent_model;
   const queueSummary = waitingForWake
-    ? "等待计划结束后依次发送"
-    : actionMode !== "insert" ? "当前任务完成后依次发送" : "即将依次发送";
+    ? "等待计划唤醒后继续"
+    : "按顺序补充到本任务";
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragTargetId, setDragTargetId] = useState<string | null>(null);
   const touchDragRef = useRef<{ pointerId: number; sourceId: string; targetId: string | null } | null>(null);
@@ -5721,10 +6166,14 @@ function PendingQueue({ prompts, busy, actionMode, runningModel, runningEffort, 
     setDraggingId(null);
     setDragTargetId(null);
   }
-  return <section className={`pending-queue ${draggingId ? "drag-active" : ""}`} aria-label="待发送任务队列">
-    <div className="pending-queue-heading"><strong>待发送</strong><span>{prompts.length} 个任务 · {queueSummary}</span></div>
+  return <section className={`pending-queue ${draggingId ? "drag-active" : ""}`} aria-label="待发送消息队列">
+    <div className="pending-queue-heading"><strong>待发送</strong><span>{prompts.length} 条消息 · {queueSummary}</span></div>
     <div className="pending-queue-list">
-      {prompts.map((prompt) => <article key={prompt.id} data-pending-prompt-id={prompt.id} className={`pending-queue-item ${draggingId === prompt.id ? "dragging" : ""} ${dragTargetId === prompt.id ? "drag-target" : ""}`}
+      {prompts.map((prompt) => {
+        const intent = guideFor(prompt, destination);
+        const retryingGuide = prompt.steer_state === "failed" || prompt.voiceSubmission?.steer_state === "failed";
+        const guideButton = actionButton(prompt, intent);
+        return <article key={prompt.id} data-pending-prompt-id={prompt.id} className={`pending-queue-item ${draggingId === prompt.id ? "dragging" : ""} ${dragTargetId === prompt.id ? "drag-target" : ""}`}
         onDragOver={(event) => { if (draggingId) event.preventDefault(); }} onDrop={() => { setDragTargetId(null); dropOn(draggingId, prompt.id); }}>
         <button type="button" className="pending-drag-handle" draggable={!busy}
           onDragStart={(event) => { setDraggingId(prompt.id); event.dataTransfer.effectAllowed = "move"; }}
@@ -5734,23 +6183,26 @@ function PendingQueue({ prompts, busy, actionMode, runningModel, runningEffort, 
           title="按住并上下拖动调整顺序" aria-label="按住并上下拖动调整顺序" aria-grabbed={draggingId === prompt.id}><GripVertical size={17} /></button>
         <div className="pending-queue-copy" title={prompt.content || prompt.quote_excerpt || prompt.files.map((file) => file.original_name).join("、")}>
           <div className="pending-queue-title">
-            <span className="pending-queue-label">{prompt.content || prompt.quote_excerpt || prompt.files.map((file) => file.original_name).join("、") || (prompt.voiceSubmission ? "语音消息" : "附件任务")}</span>
-            {prompt.steer_state && <span role="status" className={`pending-voice-status ${prompt.steer_state === "failed" ? "failed" : ""}`}>
-              {prompt.steer_state === "failed" ? prompt.steer_error || "引导未确认，请核对原任务。" : "等待引导"}
-            </span>}
-            {prompt.voiceSubmission && (prompt.voiceSubmission.state !== "completed" || prompt.voiceSubmission.steer_state) && <PendingVoiceStatus prompt={prompt} disabled={busy} onRetry={onRetryVoice} />}
+            <span className="pending-queue-label">{prompt.content || prompt.quote_excerpt || prompt.files.map((file) => file.original_name).join("、") || (prompt.voiceSubmission ? "语音消息" : "附件消息")}</span>
           </div>
           {prompt.quote_excerpt && <small><CornerUpLeft size={11} />含引用</small>}
           {prompt.files.length > 0 && <small><Paperclip size={11} />{prompt.files.length} 个附件</small>}
         </div>
         <div className="pending-queue-actions">
-          {queuedTarget && actionMode !== "insert" && !prompt.steer_state && !prompt.voiceSubmission?.steer_state &&
-            <button type="button" disabled={busy || prompt.voiceSubmission?.state === "failed" || prompt.voiceSubmission?.state === "cancelled"} onClick={() => onSteer(prompt, true)} title="立即插入并发送这项任务">插入</button>}
-          {(prompt.voiceSubmission?.steer_state || canRunPendingPromptImmediately(actionMode, prompt.agent_model, runningModel, prompt.reasoning_effort, runningEffort)) && <button type="button" className="steer-action" disabled={busy || (prompt.steer_state === "failed" && actionMode !== "steer") || prompt.steer_state === "requested" || prompt.steer_state === "sending" || prompt.voiceSubmission?.state === "failed" || prompt.voiceSubmission?.state === "cancelled" || prompt.voiceSubmission?.steer_state === "requested" || prompt.voiceSubmission?.steer_state === "sending"} onClick={() => onSteer(prompt)} title={prompt.voiceSubmission?.steer_state === "requested" ? `语音识别完成后会自动${prompt.voiceSubmission.steer_action === "insert" ? "发送" : "引导"}` : actionMode === "steer" ? (runningModel?.startsWith("claude:") ? "当前工具完成后处理引导" : "立即引导当前任务") : "立即插入并发送这项任务"}><CornerUpLeft size={14} /><span>{actionLabel}</span></button>}
-          <button type="button" disabled={busy || prompt.steer_state === "requested" || prompt.steer_state === "sending" || prompt.voiceDelegation || Boolean(prompt.voiceSubmission && (prompt.voiceSubmission.state !== "completed" || prompt.voiceSubmission.steer_state === "requested" || prompt.voiceSubmission.steer_state === "sending"))} onClick={() => onEdit(prompt)} title="编辑"><Pencil size={14} /></button>
+          {guideButton && <button type="button" className="steer-action" disabled={busy} {...guideButton}
+            title={retryingGuide ? "核对后重新引导本任务" : queuedTarget ? "本任务开始后引导"
+              : runningModel?.startsWith("claude:") ? "当前工具完成后处理引导" : "立即引导当前任务"}>
+            <CornerUpLeft size={14} /><span>{retryingGuide ? "重新引导" : "引导"}</span></button>}
+          <button type="button" disabled={busy || editLocked || prompt.steer_state === "requested" || prompt.steer_state === "sending" || prompt.voiceDelegation || Boolean(prompt.voiceSubmission && ((!prompt.voiceSubmission.editable && prompt.voiceSubmission.state !== "completed") || prompt.voiceSubmission.steer_state === "requested" || prompt.voiceSubmission.steer_state === "sending"))} onClick={() => onEdit(prompt)} title="编辑"><Pencil size={14} /></button>
           <button type="button" disabled={busy || prompt.steer_state === "sending" || prompt.voiceSubmission?.steer_state === "sending"} onClick={() => onDelete(prompt)} title="删除"><Trash2 size={14} /></button>
         </div>
-      </article>)}
+        {prompt.steer_state && <span role="status" className={`pending-voice-status ${prompt.steer_state === "failed" ? "failed" : ""}`}>
+          {prompt.steer_state === "failed" ? prompt.steer_error || "引导未确认，请核对本任务。"
+            : prompt.steer_continuation ? "已保留，等待本任务继续" : prompt.steer_state === "sending" ? "正在引导" : "等待引导"}
+        </span>}
+        {prompt.voiceSubmission && (prompt.voiceSubmission.state !== "completed" || prompt.voiceSubmission.steer_state) &&
+          <PendingVoiceStatus prompt={prompt} disabled={busy} onRetry={onRetryVoice} />}
+      </article>; })}
     </div>
   </section>;
 }
@@ -5761,29 +6213,32 @@ function ComposerSessions({ sessionKey, onTransfersChange, ...props }: Component
   sessionKey: string;
   onTransfersChange: (transfers: Record<string, boolean>) => void;
 }) {
-  const key = sessionKey;
+  // Keep the ordinary dictation alive while an unrelated queue row is
+  // being edited. Each editor has its own capture, callbacks and recovery.
+  const key = props.editingPending ? sessionKey + ":edit:" + props.editingPending.id : sessionKey;
   const retained = useRef(new Map<string, ComponentProps<typeof Composer>>());
-  const [sessions, setSessions] = useState<Record<string, { active: boolean; retained: boolean; uploading: boolean }>>({});
+  const [sessions, setSessions] = useState<Record<string, { active: boolean; retained: boolean; uploading: boolean; mic: boolean }>>({});
   retained.current.set(key, props);
   for (const id of retained.current.keys()) if (id !== key && !sessions[id]?.retained) retained.current.delete(id);
   useEffect(() => {
-    props.onVoiceActivityChange(Object.values(sessions).some((session) => session.active));
-    onTransfersChange(Object.fromEntries(Object.entries(sessions).filter(([, session]) => session.uploading).map(([id]) => [id, true])));
+    const all = Object.values(sessions);
+    props.onVoiceActivityChange(all.some(session => session.active), false, false, all.some(session => session.mic));
+    onTransfersChange(Object.fromEntries(Object.entries(sessions).filter(([, session]) => session.uploading).map(([id]) => [retained.current.get(id)?.conversationId ?? id, true])));
   // callbacks address Workspace state and do not depend on the visible conversation.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessions, onTransfersChange]);
   return <>{[...retained.current].map(([id, saved]) => <div key={id} style={{ display: id === key ? "contents" : "none" }} aria-hidden={id !== key || undefined}>
-    <Composer {...saved} active={id === key} onVoiceActivityChange={(active, keep = active, uploading = false) => {
+    <Composer {...saved} active={id === key} onVoiceActivityChange={(active, keep = active, uploading = false, mic = false) => {
       setSessions((current) => {
         const previous = current[id];
-        if (previous?.active === active && previous.retained === keep && previous.uploading === uploading) return current;
-        return { ...current, [id]: { active, retained: keep, uploading } };
+        if (previous?.active === active && previous.retained === keep && previous.uploading === uploading && previous.mic === mic) return current;
+        return { ...current, [id]: { active, retained: keep, uploading, mic } };
       });
     }} />
   </div>)}</>;
 }
 
-function Composer({ active = true, focusOnMount, accountId, conversationId, openingRecording, savedVoiceLinks, input, setInput, askAgentQuote, onClearAskAgentQuote, focusRequest, files, setFiles, draftFiles, draftUploads, draftSaveState, sending, submitting, pendingBusy, selectionSaving, pendingPrompts, editingPending, removedEditingFileIds, agentOptions, selectedModel, reasoningEffort, onModelChange, onReasoningChange, onReorderPending, onEditPending, onDeletePending, onSteerPending, onRetryVoice, pendingActionMode, runningModel, runningEffort, queuedTarget, waitingForWake, onCancelPendingEdit, onAddFiles, onCancelDraftUpload, onPauseDraftUpload, onResumeDraftUpload, onRemoveDraftFile, onClearDraft, onRemoveEditingFile, onRestoreEditingFile, onVoiceActivityChange, onSend, onVoiceTranscript, onVoiceSendAfterTranscription, onVoiceSendRecording, onCancel }: {
+function Composer({ active = true, focusOnMount, accountId, conversationId, openingRecording, savedVoiceLinks, input, setInput, askAgentQuote, onClearAskAgentQuote, focusRequest, files, setFiles, draftFiles, draftUploads, draftSaveState, sending, submitting, pendingBusy, selectionSaving, pendingPrompts, editingPending, removedEditingFileIds, agentOptions, selectedModel, reasoningEffort, onModelChange, onReasoningChange, onReorderPending, onEditPending, onDeletePending, onSteerPending, onRetryVoice, destination, waitingForWake, onCancelPendingEdit, onAddFiles, onCancelDraftUpload, onPauseDraftUpload, onResumeDraftUpload, onRemoveDraftFile, onClearDraft, onRemoveEditingFile, onRestoreEditingFile, onVoiceActivityChange, onSend, onVoiceTranscript, onVoiceSendAfterTranscription, onVoiceSendRecording, onCancel }: {
   active?: boolean;
   focusOnMount?: boolean;
   savedVoiceLinks?: string;
@@ -5815,12 +6270,9 @@ function Composer({ active = true, focusOnMount, accountId, conversationId, open
   onReorderPending: (ordered: PendingPrompt[]) => void;
   onEditPending: (prompt: PendingPrompt) => void;
   onDeletePending: (prompt: PendingPrompt) => void;
-  onSteerPending: (prompt: PendingPrompt, insert?: boolean) => void;
-  queuedTarget: boolean;
-  onRetryVoice: (prompt: PendingPrompt) => Promise<void>;
-  pendingActionMode: "steer" | "insert" | "queue";
-  runningModel?: string;
-  runningEffort?: string;
+  onSteerPending: SubmitPendingAction;
+  destination: PendingDestination | null;
+  onRetryVoice: RetryVoice;
   waitingForWake: boolean;
   onCancelPendingEdit: () => void;
   onAddFiles: (files: File[]) => void;
@@ -5831,9 +6283,9 @@ function Composer({ active = true, focusOnMount, accountId, conversationId, open
   onClearDraft: () => void;
   onRemoveEditingFile: (fileId: string) => void;
   onRestoreEditingFile: (fileId: string) => void;
-  onVoiceActivityChange: (active: boolean, retained?: boolean, uploading?: boolean) => void;
-  onSend: (message?: string, voiceTranscriptionIds?: string[]) => void;
-  onVoiceTranscript: (conversationId: string | null, content: string, quoteExcerpt: string, transcriptionId: string) => Promise<void>;
+  onVoiceActivityChange: (active: boolean, retained?: boolean, uploading?: boolean, mic?: boolean) => void;
+  onSend: (message?: string, voiceTranscriptionIds?: string[], onEditAccepted?: () => void) => void;
+  onVoiceTranscript: (conversationId: string | null, content: string, quoteExcerpt: string, transcriptionId: string, linkedIds?: string[]) => Promise<void>;
   onVoiceSendRecording: (audio: Blob, fileName: string, context: VoiceInputContext, ids: string[], upload: VoiceUploadOptions) => Promise<void>;
   onVoiceSendAfterTranscription: (conversationId: string | null, content: string, quoteExcerpt: string, transcriptionIds: string[]) => void;
   onCancel?: () => void;
@@ -5872,14 +6324,20 @@ function Composer({ active = true, focusOnMount, accountId, conversationId, open
     accountId,
     persistDraft: true,
     draftScope: "main-composer",
+    progressVisible: active,
     openingRecording,
     conversationId,
     pendingPromptId: editingPending?.id ?? null,
+    pendingEditRevision: editingPending?.updated_at,
+    pendingEdit: editingPending ? () => ({
+      expectedUpdatedAt: editingPending.updated_at, insertAt: textareaRef.current?.selectionStart ?? input.length,
+      files,removedFileIds:removedEditingFileIds,transcriptionIds:currentVoiceTranscriptionIds(),
+    }) : undefined,
     draftText: input,
     quoteExcerpt: askAgentQuote,
     attachmentNames: voiceAttachmentNames,
     disabled: submitting || selectionSaving,
-    maxDurationMs: 10 * 60 * 1000,
+    maxDurationMs: VOICE_INPUT_LIMIT_MS,
     unsupportedMessage: "当前浏览器不支持录音，请改用最新版 Chrome、Edge 或 Safari。",
     fileNamePrefix: "recording",
     onSendRecording: onVoiceSendRecording,
@@ -5888,27 +6346,33 @@ function Composer({ active = true, focusOnMount, accountId, conversationId, open
       // A queued edit is a separate draft. Never persist its transcription as
       // the ordinary composer draft, even when recognition finishes later.
       if (context?.pendingPromptId && (sourceConversationId !== conversationIdRef.current
-        || context.pendingPromptId !== editingPendingRef.current?.id)) {
-        throw new Error("录音对应的待发送任务已退出编辑，请回到原任务的编辑状态后重试识别；录音已保留。");
+        || context.pendingPromptId !== editingPendingRef.current?.id
+        || context.edit?.expectedUpdatedAt !== editingPendingRef.current?.updated_at)) {
+        throw new Error("录音对应的待发送消息已退出编辑，请回到原任务的编辑状态后重试识别；录音已保留。");
       }
       const sameComposer = sourceConversationId === conversationIdRef.current
         && (context?.pendingPromptId ?? null) === (editingPendingRef.current?.id ?? null);
       const existing = sameComposer ? inputRef.current : context?.draftText ?? "";
       const retained = sameComposer && !context?.pendingPromptId && savedVoiceLinksRef.current?.includes(JSON.stringify(transcriptionId));
       const previous = appliedTranscript.current;
-      const combined = retained ? existing : previous?.id === transcriptionId ? (sameComposer ? existing : previous.content) : existing ? `${existing}${/\s$/.test(existing) ? "" : "\n"}${text}` : text;
+      const insertAt = context?.edit?.insertAt ?? existing.length;
+      const parts = context?.transcriptParts;
+      const linkedIds = parts?.map(part => part.transcriptionId);
+      const combined = retained ? existing : previous?.id === transcriptionId ? (sameComposer ? existing : previous.content)
+        : parts ? mergeVoiceParts(existing, parts)
+        : insertAt < existing.length ? existing.slice(0,insertAt)+text+existing.slice(insertAt) : existing ? `${existing}${/\s$/.test(existing) ? "" : "\n"}${text}` : text;
       appliedTranscript.current = {id:transcriptionId,content:combined};
       if (sameComposer) {
         inputRef.current = combined;
         if (!sourceConversationId || context?.pendingPromptId) setInput(combined);
       }
-      if (!context?.pendingPromptId) return onVoiceTranscript(sourceConversationId, combined, context?.quoteExcerpt ?? askAgentQuote, transcriptionId);
+      if (!context?.pendingPromptId) return onVoiceTranscript(sourceConversationId, combined, context?.quoteExcerpt ?? askAgentQuote, transcriptionId, linkedIds);
     },
     onSendAfterTranscription: (text, ids, context) => {
       if (context?.pendingPromptId) {
         // Use the same submission path as the visible Send button, including
         // attachments, failure retention, clearing and ordinary-draft restore.
-        onSendRef.current(text, ids);
+        onSendRef.current(text, ids, voice.clearTranscriptionIds);
       } else {
         onVoiceSendAfterTranscription(context?.conversationId ?? conversationIdRef.current, text, context?.quoteExcerpt ?? askAgentQuote, ids);
       }
@@ -5922,7 +6386,7 @@ function Composer({ active = true, focusOnMount, accountId, conversationId, open
   }, [conversationId]);
 
   useEffect(() => {
-    onVoiceActivityChange(voice.state !== "idle" || voice.starting, voice.state !== "idle" || voice.starting || Boolean(voice.pendingDraft) || voice.transcriptionIds.length > 0, voice.uploading);
+    onVoiceActivityChange(voice.state !== "idle" || voice.starting, voice.state !== "idle" || voice.starting || Boolean(voice.pendingDraft) || voice.transcriptionIds.length > 0, voice.uploading, voice.starting || voice.state === "recording");
   }, [onVoiceActivityChange, voice.state, voice.starting, voice.pendingDraft, voice.transcriptionIds.length, voice.uploading]);
 
   useEffect(() => {
@@ -5953,8 +6417,9 @@ function Composer({ active = true, focusOnMount, accountId, conversationId, open
   function startRecording() { if (!dotCallActive) return voice.start(); }
   function finishRecording(sendAfter: boolean) { voice.finish(sendAfter); }
   function cancelRecording() { voice.cancel(); }
+  const attachmentsLocked = submitting || (voice.state === "transcribing" && !voice.canSendPending);
   function addFiles(list: FileList | File[] | null) {
-    if (!list) return;
+    if (!list || attachmentsLocked) return;
     onAddFiles(Array.from(list));
   }
   function pasted(event: ClipboardEvent<HTMLTextAreaElement>) {
@@ -5977,11 +6442,31 @@ function Composer({ active = true, focusOnMount, accountId, conversationId, open
     window.clearTimeout(pasteTimer.current);
     pasteTimer.current = window.setTimeout(() => setPasteNotice(""), 2600);
   }
+  const restoredEditAudio = useRef("");
+  useEffect(()=>{
+    const draft=voice.pendingDraft;
+    if (!draft?.edit || !editingPending || !draft.pendingPromptId || voice.state!=="idle" || draft.conversationId!==conversationId
+      || draft.pendingPromptId!==editingPending.id || draft.edit.expectedUpdatedAt!==editingPending.updated_at
+      || restoredEditAudio.current===draft.id) return;
+    restoredEditAudio.current=draft.id;
+    if (!files.length && draft.edit.files.length) setFiles(draft.edit.files);
+    if (!removedEditingFileIds.length) draft.edit.removedFileIds.forEach(onRemoveEditingFile);
+  },[voice.state,voice.pendingDraft,conversationId,editingPending,files.length,removedEditingFileIds.length,onRemoveEditingFile,setFiles]);
+  const serverVoice = editingPending?.voiceSubmission;
+  const recognizingEdit = serverVoice && (serverVoice.state === "processing" || serverVoice.state === "queued")
+    && (!serverVoice.clipProgress || serverVoice.clipProgress.completed < serverVoice.clipProgress.total);
+  const retainedEditAudio=Boolean(editingPending && voice.state==="idle" && voice.pendingDraft?.pendingPromptId===editingPending.id);
+  function cancelEditing() {
+    if (voice.starting || voice.state==="recording") voice.cancel();
+    if (editingPending && voice.pendingDraft?.pendingPromptId===editingPending.id) voice.discardPending();
+    voice.clearTranscriptionIds();
+    onCancelPendingEdit();
+  }
   function currentVoiceTranscriptionIds() {
     return voice.transcriptionConversationId === conversationId && voice.transcriptionPendingPromptId === (editingPending?.id ?? null)
       ? voice.transcriptionIds : [];
   }
-  function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); voice.state === "recording" ? finishRecording(true) : voice.canSendPending ? voice.sendPending() : onSend(undefined, currentVoiceTranscriptionIds()); } }
+  function keyDown(event: KeyboardEvent<HTMLTextAreaElement>) { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) { event.preventDefault(); if (retainedEditAudio || voice.starting || (voice.state==="transcribing" && !voice.canSendPending)) return; voice.state === "recording" ? finishRecording(true) : voice.canSendPending ? voice.sendPending() : onSend(undefined, currentVoiceTranscriptionIds(), voice.clearTranscriptionIds); } }
   const selectedModelOption = agentOptions?.models.find((model) => model.id === selectedModel);
   const effortOptions = modelReasoningOptions(agentOptions, selectedModel);
   const modelOptions = modelMenuOptions(agentOptions);
@@ -6008,38 +6493,44 @@ function Composer({ active = true, focusOnMount, accountId, conversationId, open
     running: Boolean(sending && onCancel),
     hasText: Boolean(input.trim() || askAgentQuote),
     hasAttachments: files.length > 0 || draftFiles.length > 0 || draftUploads.length > 0 || hasRetainedEditingFile,
-    voiceActive: voice.state !== "idle",
+    voiceActive: voice.state !== "idle" || Boolean(editingPending?.voice_editor),
   });
   const hasUnsentDraft = !editingPending && Boolean(input || askAgentQuote || draftFiles.length || draftUploads.length);
   const draftStatusLabel = draftUploads.length > 0 ? "正在上传附件…"
     : draftSaveState === "saving" ? "正在保存草稿…"
     : draftSaveState === "unsaved" ? "草稿将在停止输入后自动保存"
-    : draftSaveState === "error" ? "草稿暂未保存，将在继续编辑时重试"
+    : draftSaveState === "error" ? "草稿尚未同步，联网后会自动重试"
     : draftSaveState === "saved" || draftFiles.length > 0 ? "草稿已保存到服务器"
     : "";
-  const pendingQueueGuidance = queuedTarget && pendingActionMode === "steer" ? "选择“引导”可在任务开始后自动送达补充内容。" : pendingActionMode === "steer"
-    ? (runningModel?.startsWith('claude:') ? "新内容会先排队；选择“引导”后，Claude 将在当前工具完成后处理补充。" : "任务运行中，新内容会先进入待发送队列；也可选择“引导”立即调整当前任务。")
-    : pendingActionMode === "queue"
-    ? (runningModel?.startsWith("antigravity:") ? "当前节点尚未启用 Gemini 实时引导，或补充消息的模型/思考深度不同；内容保留在队列中。" : "任务运行中，新内容会按所选模型和思考深度排队，当前任务完成后依次发送。")
-    : waitingForWake
-    ? "会话正在等待时间或事件，待发送任务会保持排队；可选择“插入”立即发送。"
-    : "新内容会进入待发送队列；可选择“插入”立即发送。";
+  const runningModel = destination?.selection.agent_model;
+  const canGuide = pendingPromptActionMode(destination?.selection, selectedModel, reasoningEffort, destination?.gemini) === "steer";
+  const pendingQueueGuidance = waitingForWake
+    ? "会话正在等待时间或事件。补充内容会保留，唤醒后继续处理。"
+    : !destination ? "追问会继续本任务。要开始独立任务，请新建会话。"
+    : !canGuide ? "暂时无法实时引导。补充内容会按所选模型和思考深度在本任务中继续处理。"
+    : destination.selection.reasoning_effort && destination.selection.reasoning_effort !== reasoningEffort ? "引导会沿用当前任务的思考深度。正常排队会保留所选深度。"
+    : destination.selection.status === "queued" ? "本任务尚未开始。可选择“引导”，开始后按顺序送达。"
+    : runningModel?.startsWith("claude:") ? "选择“引导”后，Claude 会在当前工具完成后处理补充。"
+    : "新消息会按顺序补充到本任务，也可选择“引导”调整当前执行。";
   return <div className={`composer-wrap ${compactWrap ? "compact" : ""}`}>
-    {pendingPrompts.length > 0 && <PendingQueue prompts={pendingPrompts} busy={pendingBusy} actionMode={pendingActionMode} queuedTarget={queuedTarget} runningModel={runningModel} runningEffort={runningEffort} waitingForWake={waitingForWake}
+    {active && pendingPrompts.length > 0 && <PendingQueue prompts={pendingPrompts} busy={pendingBusy}
+      editLocked={Boolean(editingPending) || voice.starting || voice.state === "recording" || voice.uploading} destination={destination} waitingForWake={waitingForWake}
       onReorder={onReorderPending} onEdit={onEditPending} onDelete={onDeletePending} onSteer={onSteerPending} onRetryVoice={onRetryVoice} />}
-    {editingPending && <div className="editing-pending-banner"><span><Pencil size={13} />正在编辑待发送任务</span><button type="button" onClick={onCancelPendingEdit} disabled={submitting}><X size={14} />取消编辑</button></div>}
+    {editingPending && <div className="editing-pending-banner"><span><Pencil size={13} />正在编辑待发送消息</span>
+      {recognizingEdit && <VoiceTranscriptionStatus retry={serverVoice?.retry} clipProgress={serverVoice?.clipProgress} />}
+      <button type="button" onClick={cancelEditing} disabled={submitting || voice.uploading}><X size={14} />取消编辑</button></div>}
     <div ref={composerRef} className={`composer ${composerExpanded ? "expanded" : "compact"}`}
       onBlurCapture={(event) => {
         const next = event.relatedTarget;
         if (!(next instanceof Node) || !composerRef.current?.contains(next)) setInputFocused(false);
       }}
       onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); addFiles(e.dataTransfer.files); }}>
-    {askAgentQuote && <ConversationComposerReference className="ask-agent-reference" reference={{ excerpt: askAgentQuote, kind: "conversation" }} onRemove={onClearAskAgentQuote} />}
+    {askAgentQuote && <ConversationComposerReference className="ask-agent-reference" reference={{ excerpt: askAgentQuote, kind: "conversation" }} onRemove={attachmentsLocked ? undefined : onClearAskAgentQuote} />}
     {editingPending && editingPending.files.length > 0 && <div className="editing-pending-files">{editingPending.files.map((file) => {
       const removed = removedEditingFileIds.includes(file.id);
-      return <span key={file.id} className={removed ? "removed" : ""}><DraftAttachmentLabel file={file} onPreview={setPreviewFile} /><button type="button" onClick={() => removed ? onRestoreEditingFile(file.id) : onRemoveEditingFile(file.id)} aria-label={`${removed ? "恢复" : "移除"}附件 ${file.original_name}`} title={removed ? "恢复附件" : "移除附件"}>{removed ? <Plus size={13} /> : <X size={13} />}</button></span>;
+      return <span key={file.id} className={removed ? "removed" : ""}><DraftAttachmentLabel file={file} onPreview={setPreviewFile} /><button type="button" disabled={attachmentsLocked} onClick={() => removed ? onRestoreEditingFile(file.id) : onRemoveEditingFile(file.id)} aria-label={`${removed ? "恢复" : "移除"}附件 ${file.original_name}`} title={removed ? "恢复附件" : "移除附件"}>{removed ? <Plus size={13} /> : <X size={13} />}</button></span>;
     })}</div>}
-    {!editingPending && draftFiles.length > 0 && <div className="pending-files">{draftFiles.map((file) => <span key={file.id}><DraftAttachmentLabel file={file} onPreview={setPreviewFile} /><button type="button" aria-label={`移除附件 ${file.original_name}`} title="移除附件" onClick={() => onRemoveDraftFile(file)}><X size={13} /></button></span>)}</div>}
+    {!editingPending && draftFiles.length > 0 && <div className="pending-files">{draftFiles.map((file) => <span key={file.id}><DraftAttachmentLabel file={file} onPreview={setPreviewFile} /><button type="button" aria-label={`移除附件 ${file.original_name}`} title="移除附件" disabled={attachmentsLocked} onClick={() => onRemoveDraftFile(file)}><X size={13} /></button></span>)}</div>}
     {!editingPending && draftUploads.length > 0 && <div className="pending-files">{draftUploads.map((file) => <span key={file.id} className={`uploading ${file.status}`}>
       <DraftAttachmentLabel file={file.file} onPreview={setPreviewFile} icon={file.status === "paused" || file.status === "error" ? <Pause size={14} /> : <LoaderCircle className="spin" size={14} />}>
         <span className="attachment-upload-copy"><span className="attachment-chip-name">{file.name}</span><small>{file.resumable ? `${file.status === "retrying" ? "正在重试 · " : file.status === "paused" ? "已暂停 · " : file.status === "error" ? "等待继续 · " : ""}${Math.round(file.progress * 100)}%` : "正在上传"}</small>{file.resumable && <i style={{ width: `${Math.max(2, file.progress * 100)}%` }} />}</span>
@@ -6049,31 +6540,31 @@ function Composer({ active = true, focusOnMount, accountId, conversationId, open
         : file.resumable ? <button type="button" aria-label={`暂停上传 ${file.name}`} title="暂停上传" onClick={() => onPauseDraftUpload(file.id)}><Pause size={12} /></button> : null}
       <button type="button" aria-label={`取消上传 ${file.name}`} title="取消并删除上传" onClick={() => onCancelDraftUpload(file.id)}><X size={13} /></button>
     </span>)}</div>}
-    {files.length > 0 && <div className="pending-files">{files.map((file, index) => <span key={`${file.name}-${index}`}><DraftAttachmentLabel file={file} onPreview={setPreviewFile} /><button type="button" aria-label={`移除附件 ${file.name}`} title="移除附件" onClick={() => setFiles(files.filter((_, i) => i !== index))}><X size={13} /></button></span>)}</div>}
+    {files.length > 0 && <div className="pending-files">{files.map((file, index) => <span key={`${file.name}-${index}`}><DraftAttachmentLabel file={file} onPreview={setPreviewFile} /><button type="button" aria-label={`移除附件 ${file.name}`} title="移除附件" disabled={attachmentsLocked} onClick={() => setFiles(files.filter((_, i) => i !== index))}><X size={13} /></button></span>)}</div>}
     {active && previewFile && <DraftImagePreview file={previewFile} onClose={() => setPreviewFile(null)} />}
     {pasteNotice && <div className="paste-notice" role="status" aria-live="polite"><Check size={14} />{pasteNotice}</div>}
-    <textarea ref={textareaRef} autoFocus={focusOnMount} value={input} onFocus={() => setInputFocused(true)} onChange={(e) => setInput(e.target.value)} onKeyDown={keyDown} onPaste={pasted} placeholder={voice.state === "recording" ? "可以继续输入文字；发送后在云端识别…" : editingPending ? "修改这条待发送任务…" : askAgentQuote ? "输入你想询问的问题…" : sending ? "继续输入，新任务会先进入待发送队列…" : "给 Agent 发送任务，或粘贴、拖入文件…"} rows={1} disabled={submitting || voice.state === "transcribing"} />
-    <ConversationVoicePanel voice={voice} />
-    <div className="composer-actions"><div className="composer-primary-actions"><button type="button" className="attach-button" onClick={() => fileInput.current?.click()} disabled={submitting} title="添加文件" aria-label="添加文件"><Paperclip size={17} /><span>添加文件</span></button><input ref={fileInput} type="file" multiple hidden onChange={(e) => { addFiles(e.target.files); e.currentTarget.value = ""; }} />
-      <SettingMenu className="model" label="模型" value={selectedModel} options={modelOptions} placeholder="加载中" unavailableValueLabel={agentOptions ? `${selectedModel}（当前不可用）` : undefined} title={selectedModelOption?.description || "选择任务使用的模型"} disabled={submitting || selectionSaving || !agentOptions} open={openSettingMenu === "model"} onOpenIntent={() => setSettingMenuIntent(true)} onOpenIntentCancel={() => setSettingMenuIntent(false)} onOpenChange={(open) => {
+    <textarea ref={textareaRef} autoFocus={focusOnMount} value={input} onFocus={() => setInputFocused(true)} onChange={(e) => setInput(e.target.value)} onKeyDown={keyDown} onPaste={pasted} placeholder={voice.state === "recording" ? "可以继续输入文字；发送后在云端识别…" : editingPending ? "修改这条待发送消息…" : askAgentQuote ? "输入你想询问的问题…" : sending ? "继续输入，补充到本任务…" : "给 Agent 发消息，或粘贴、拖入文件…"} rows={1} disabled={submitting || voice.uploading} />
+    {active && <ConversationVoicePanel voice={voice} micDisabled={submitting || selectionSaving} />}
+    <div className="composer-actions"><div className="composer-primary-actions"><button type="button" className="attach-button" onClick={() => fileInput.current?.click()} disabled={attachmentsLocked} title="添加文件" aria-label="添加文件"><Paperclip size={17} /><span>添加文件</span></button><input ref={fileInput} type="file" multiple hidden onChange={(e) => { addFiles(e.target.files); e.currentTarget.value = ""; }} />
+      <SettingMenu className="model" label="模型" value={selectedModel} options={modelOptions} placeholder="加载中" unavailableValueLabel={agentOptions ? `${selectedModel}（当前不可用）` : undefined} title={selectedModelOption?.description || "选择任务使用的模型"} disabled={submitting || !agentOptions} open={openSettingMenu === "model"} onOpenIntent={() => setSettingMenuIntent(true)} onOpenIntentCancel={() => setSettingMenuIntent(false)} onOpenChange={(open) => {
         if (open) window.dispatchEvent(new Event("codex-web-models-changed"));
         setOpenSettingMenu((current) => open ? "model" : current === "model" ? null : current);
       }} onChange={onModelChange} />
-      <SettingMenu className="effort" label="思考" value={reasoningEffort} options={effortOptions} placeholder="加载中" title="选择模型的思考深度" disabled={submitting || selectionSaving || effortOptions.length === 0} open={openSettingMenu === "effort"} onOpenIntent={() => setSettingMenuIntent(true)} onOpenIntentCancel={() => setSettingMenuIntent(false)} onOpenChange={(open) => {
+      <SettingMenu className="effort" label="思考" value={reasoningEffort} options={effortOptions} placeholder="加载中" title="选择模型的思考深度" disabled={submitting || effortOptions.length === 0} open={openSettingMenu === "effort"} onOpenIntent={() => setSettingMenuIntent(true)} onOpenIntentCancel={() => setSettingMenuIntent(false)} onOpenChange={(open) => {
         setOpenSettingMenu((current) => open ? "effort" : current === "effort" ? null : current);
       }} onChange={(value) => onReasoningChange(value as ReasoningEffort)} />
     </div>
       <div className="composer-submit-actions">
-        {voice.state === "idle" && !voice.starting && <button type="button" className="mic-button" onClick={() => void startRecording()} disabled={submitting || selectionSaving || dotCallActive} title={dotCallActive ? "请先挂断通话再录音" : "录音输入"} aria-label="录音输入"><Mic size={18} /></button>}
-        {active && <ConversationCallControl conversationId={conversationId} disabled={submitting || selectionSaving || voice.starting || voice.state !== "idle"} />}
+        {voice.canStart && <button type="button" className="mic-button" onClick={() => void startRecording()} disabled={submitting || selectionSaving || dotCallActive} title={dotCallActive ? "请先挂断通话再录音" : "录音输入"} aria-label="录音输入"><Mic size={18} /></button>}
+        {active && <ConversationCallControl conversationId={conversationId} disabled={submitting || selectionSaving || voice.starting || voice.state === "recording"} />}
         {primaryAction === "stop" && onCancel
           ? <button type="button" className="send-button stop" onClick={onCancel} title="停止当前显示的任务" aria-label="停止当前显示的任务"><Square size={15} fill="currentColor" /></button>
-          : <button type="button" className="send-button" onClick={() => voice.state === "recording" ? finishRecording(true) : voice.canSendPending ? voice.sendPending() : onSend(undefined, currentVoiceTranscriptionIds())} disabled={submitting || selectionSaving || draftUploads.length > 0 || (voice.state === "transcribing" && !voice.canSendPending) || (voice.state !== "recording" && !voice.canSendPending && !input.trim() && !askAgentQuote && files.length === 0 && draftFiles.length === 0 && !hasRetainedEditingFile)} title={voice.state === "recording" ? "发送语音" : "发送"} aria-label={voice.state === "recording" ? "发送语音" : "发送"}>{submitting || (voice.state === "transcribing" && !voice.canSendPending) ? <LoaderCircle className="spin" size={17} /> : <ArrowUp size={18} />}</button>}
+          : <button type="button" className="send-button" onClick={() => voice.state === "recording" ? finishRecording(true) : voice.canSendPending ? voice.sendPending() : onSend(undefined, currentVoiceTranscriptionIds(), voice.clearTranscriptionIds)} disabled={retainedEditAudio || voice.starting || submitting || selectionSaving || draftUploads.length > 0 || (voice.state === "transcribing" && !voice.canSendPending) || (voice.state !== "recording" && !voice.canSendPending && !input.trim() && !askAgentQuote && files.length === 0 && draftFiles.length === 0 && !hasRetainedEditingFile && !editingPending?.voice_editor)} title={editingPending ? "确认编辑" : voice.state === "recording" ? "发送语音" : "发送"} aria-label={editingPending ? "确认编辑" : voice.state === "recording" ? "发送语音" : "发送"}>{submitting || (voice.state === "transcribing" && !voice.canSendPending) ? <LoaderCircle className="spin" size={17} /> : <ArrowUp size={18} />}</button>}
       </div>
     </div>
   </div>
     {openSettingMenu === "model" && hasMultipleEngines(agentOptions) && <p className="composer-note engine-switch-note">可在同一会话切换当前可用的引擎。切换从下一条请求生效，交接最近 20 条消息（最多约 24,000 字符）并共用项目文件；更早历史请先生成交接摘要。</p>}
-    {composerExpanded && <p className="composer-note"><span>{draftStatusLabel || pendingQueueGuidance}</span>{hasUnsentDraft && conversationId && <button type="button" onClick={onClearDraft} disabled={submitting || draftUploads.length > 0}>清空草稿</button>}</p>}</div>;
+    {composerExpanded && <p className="composer-note"><span>{draftStatusLabel || pendingQueueGuidance}</span>{hasUnsentDraft && conversationId && <button type="button" onClick={onClearDraft} disabled={attachmentsLocked || voice.state !== "idle" || draftUploads.length > 0}>清空草稿</button>}</p>}</div>;
 }
 
 function clipboardTimestamp(date: Date): string {

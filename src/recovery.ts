@@ -21,7 +21,10 @@ export function mergeJobEvents(current: JobEvent[], incoming: JobEvent[]): JobEv
     if (event.kind === "assistant_stream") continue;
     merged.set(event.seq ?? -(merged.size + 1), event);
   }
-  const ordered = [...merged.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+  const sorted = [...merged.values()].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+  const latest = sorted.findLast(event => event.status && TERMINAL_JOB_STATUSES.has(event.status)
+    || ["queued","running","retrying"].includes(event.status ?? ""));
+  const ordered = sorted.filter(event => event.status !== "queued" || event === latest);
   const rollingStart = Math.max(0, ordered.length - PROCESS_EVENT_WINDOW);
   const retainedStageFeedback = ordered
     .slice(0, rollingStart)
@@ -47,4 +50,26 @@ function retainExpiredAgentEvents(events: JobEvent[], rollingStart: number): Job
   }
   const expired = new Set(events.slice(0, rollingStart));
   return [...new Set([...latestByAgent.values(), ...pathByAgent.values()])].filter((event) => expired.has(event));
+}
+
+// Preserve the same-task marker from the server across incremental events.
+export function voiceDeliveryProgress(previous: string, status: "running" | "queued", accepted: boolean): string {
+  const prefix = previous.startsWith("continuation:") ? "continuation:" : "";
+  const next = status === "queued" ? "queued" : accepted || previous === prefix + "running" ? "running" : "dispatching";
+  return prefix + next;
+}
+
+export function voiceDeliveryLabel(state?: string): string | undefined {
+  switch (state) {
+    case "continuation:queued": return "已保留，等待本任务继续";
+    case "continuation:dispatching": return "正在接续本任务，等待确认";
+    case "continuation:running": return "已接续本任务";
+    case "queued": return "已排队";
+    case "dispatching": return "已派发，等待线程确认";
+    case "running": return "正在执行";
+    case "completed": return "已完成";
+    case "cancelled": return "已取消";
+    case "failed": return "执行失败";
+    case "interrupted": return "执行中断，待核对";
+  }
 }

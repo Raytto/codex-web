@@ -120,11 +120,13 @@ export function VoiceLexiconDialog({ onClose }: { onClose: () => void }) {
         {!loading && !data && <div className="personal-memory-state"><CircleDashed size={20} />暂时无法读取语音关键词</div>}
         {data && <>
           <section className="voice-lexicon-summary">
-            <div className="voice-lexicon-summary-copy"><span>Luna</span><div><strong>每次选取最重要的 {data.maxSelectedTerms} 个词</strong><small>{data.model} · 词库预算约 {data.tokenBudget} token · {data.batchThreshold} 条或最老等待 {Math.round(data.delayMs / 3_600_000)} 小时复核</small><small>{data.lastRun ? `最近复核 ${formatDate(data.lastRun.completed_at)} · ${data.lastRun.status === "succeeded" ? "成功" : "失败"} · 发现 ${data.lastRun.candidate_count} 个候选` : "还没有完成过复核批次"}</small></div></div>
+            <div className="voice-lexicon-summary-copy"><span>复核</span><div><strong>每次选取最重要的 {data.maxSelectedTerms} 个词</strong><small>{data.model} · 词库预算约 {data.tokenBudget} token · {data.batchThreshold} 条或最老等待 {Math.round(data.delayMs / 3_600_000)} 小时复核</small><small>{data.lastRun ? `最近复核 ${formatDate(data.lastRun.completed_at)} · ${data.lastRun.status === "succeeded" ? "成功" : "失败"} · 发现 ${data.lastRun.candidate_count} 个候选` : "还没有完成过复核批次"}</small></div></div>
             <div className="voice-lexicon-summary-metrics">
               <div><strong>{data.selectedTerms.length}/{data.maxSelectedTerms}</strong><span>前列已选（激活 {data.activeCount}）</span></div>
               <div><strong>{data.candidateCount}</strong><span>全部候选</span></div>
-              <div><strong>{data.submitted_pending}</strong><span>待复核语音</span></div>
+              <div><strong>{data.submitted_pending}</strong><span>待复核语音</span>
+                {data.suspended_reviews > 0 && <small>{data.suspended_reviews} 条已达重试上限</small>}
+              </div>
               <div><strong>{data.run_count}</strong><span>累计批次</span></div>
             </div>
             <button type="button" onClick={() => void load()} disabled={loading || pendingId !== null}><RefreshCw className={loading ? "spin" : ""} size={15} />刷新</button>

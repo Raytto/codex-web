@@ -29,10 +29,9 @@ export class VoiceTranscripts {
     // Unconfirmed/withheld output cannot close a caller's turn. Actual overlaps
     // keep the ongoing caller bubble; the next caller onset after a reply closes it.
     let user:Fragment[]|undefined,assistant:Fragment[]|undefined,withheldAssistant:Fragment[]|undefined;
-    let replies:Fragment[]=[];
+    let replies:Fragment[]=[], previousEnd=-Infinity;
     for(const f of ordered){
       if(f.role==='user'){
-        const previousEnd=user?.reduce((n,x)=>Math.max(n,x.birth+x.endMs),-Infinity)??-Infinity;
         // A reply may begin on the caller's final token. Later audible reply
         // fragments still prove a role change before the next caller onset.
         const previous=user?.at(-1);
@@ -41,9 +40,12 @@ export class VoiceTranscripts {
         // recordings also require a new browser speech/recovery epoch.
         const hasEpoch=f.epoch!==undefined&&previous?.epoch!==undefined;
         const newOnset=!hasEpoch||f.callId!==previous?.callId||f.epoch!==previous?.epoch||(f.duplex&&f.birth+f.startMs>previousEnd+1200);
-        const before=replies.filter(r=>r.birth+r.endMs<=f.birth+f.startMs&&(hasEpoch||r.birth+r.startMs>=previousEnd));
+        const before=newOnset?replies.filter(r=>r.birth+r.endMs<=f.birth+f.startMs&&(hasEpoch||r.birth+r.startMs>=previousEnd)):[];
         const replyBetween=newOnset&&before.length>0&&!(f.duplex&&listeningCue(before));
-        if(!user||user[0].dialogue!==f.dialogue||replyBetween){user=[];groups.push(user);replies=[];assistant=undefined;withheldAssistant=undefined;}
+        if(!user||user[0].dialogue!==f.dialogue||replyBetween){user=[];groups.push(user);replies=[];previousEnd=-Infinity;assistant=undefined;withheldAssistant=undefined;}
+        // The high-water timestamp changes only on input, not on each
+        // caption or playback receipt. Avoid rescanning long utterances.
+        previousEnd=Math.max(previousEnd,f.birth+f.endMs);
         user.push(f);
       }else{
         // Withheld audit fragments must not break the same visible reply.

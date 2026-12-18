@@ -87,7 +87,7 @@ test("armed waits hold ordinary pending prompts and put their continuation first
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("manual insert materializes a selected pending prompt without cancelling an armed wait", async (context) => {
+test("a missing guide target retains the original input without disturbing an armed wait", async (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-web-wake-manual-insert-"));
   const instance = createApp({ basePath: "",
     projectRoot: process.cwd(),
@@ -130,14 +130,14 @@ test("manual insert materializes a selected pending prompt without cancelling an
   assert.equal(instance.db.listActiveJobsForConversation(conversationId).length, 0);
   assert.equal(instance.db.listPendingPrompts(conversationId)[0]?.id, pending.id);
 
-  const inserted = await browser.post(`/api/conversations/${conversationId}/pending-prompts/${pending.id}/steer`)
+  const held = await browser.post(`/api/conversations/${conversationId}/pending-prompts/${pending.id}/steer`)
     .set("X-CSRF-Token", login.body.csrfToken)
-    .expect(200);
-  assert.equal(inserted.body.mode, "insert");
-  assert.equal(instance.db.listPendingPrompts(conversationId).length, 0);
-  assert.deepEqual(instance.db.listMessages(conversationId).map((message) => message.content), ["现在插入执行"]);
-  assert.equal(instance.db.listMessages(conversationId)[0]?.is_scheduled, 0);
-  assert.equal(instance.db.listActiveJobsForConversation(conversationId)[0]?.status, "queued");
+    .expect(409);
+  assert.equal(held.body.code, "STEER_TARGET_CHANGED");
+  assert.equal(instance.db.getPendingPrompt(pending.id)?.steer_expired, 1);
+  assert.equal(instance.db.getPendingPrompt(pending.id)?.content, "现在插入执行");
+  assert.deepEqual(instance.db.listMessages(conversationId), []);
+  assert.deepEqual(instance.db.listActiveJobsForConversation(conversationId), []);
   assert.equal(instance.db.getWakePlan(plan.id)?.state, "armed");
 });
 

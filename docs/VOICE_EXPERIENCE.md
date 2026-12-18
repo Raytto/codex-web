@@ -20,3 +20,9 @@ Official references (verified 2026-11-18):
 - [Realtime VAD](https://developers.openai.com/api/docs/guides/realtime-vad): semantic VAD is a different API; do not add its fields to a Live session.
 
 Production acceptance must use a fresh isolated conversation and actual model/audio playback. Compare stop-to-first-voice latency using the same inputs; distinguish the spoken content from transcript arrival. Exercise long explanations, pauses, backchannels, noise, changed intent, stop/mute, connection recovery, native result return and prepared context. Mobile CSS viewports do not establish physical iOS, Bluetooth, cellular, lock-screen or acoustic echo behavior.
+
+## Live connection checks
+
+Live calls are optional and separate from recorded speech. Use the [setup guide](SETUP_GUIDE.en.md) to select a compatible model and a secure WebSocket endpoint. Keep the key file outside the checkout and mount it read-only. Check that your selected proxy permits CONNECT to the endpoint and that both ends support 24 kHz mono PCM. If you use a managed proxy pair, test the fallback before relying on it. A connection failure does not authorize direct access.
+
+持续通话和录音转写分别配置。按[安装指南](SETUP_GUIDE.zh-CN.md)选择兼容的模型与 WebSocket 服务。API 密钥文件放在仓库外并只读挂载。排查断连时检查代理的 CONNECT 权限、备用线路和音频格式。未配置通话时，仍可独立使用文字和已配置的录音转写。

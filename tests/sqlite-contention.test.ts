@@ -1,3 +1,5 @@
+import { heavySample } from './verification-samples.js';
+import { withSqliteWriter } from './with-sqlite-writer.js';
 import { SqliteJobEventQueue } from '../server/sqlite-job-events.js';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -37,7 +39,8 @@ function receive(socket:WebSocket,type:string) {
   });
 }
 
-test('real 32-second writer preserves durable progress, Worker heartbeats, queued work and quota recovery', {timeout:55_000},async()=>{
+const longWriter = heavySample('sqlite', 'queue', 'remote');
+test(`real ${longWriter ? '32-second' : 'short'} writer preserves durable progress, Worker heartbeats, queued work and quota recovery`, {timeout:55_000},async()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'sqlite-web-busy-'));
   const instance=createApp({projectRoot:process.cwd(),dataRoot:path.join(root,'data'),tenantRoot:path.join(root,'tenants'),
     sessionSecret:'test-secret-'.repeat(5),queueAutoStart:false,remoteWorkerEnrollmentToken:'enroll-test'});
@@ -53,19 +56,20 @@ test('real 32-second writer preserves durable progress, Worker heartbeats, queue
     await authenticated;
     let ack=receive(socket,'heartbeat_ack');socket.send(JSON.stringify({type:'heartbeat',activeJobs:[]}));await ack;
     const cid=crypto.randomUUID(),jid=crypto.randomUUID();db.createConversation(cid,'busy-test');db.createJob(jid,cid);
-    const unlocked=await writer(path.join(root,'data','codex-web.sqlite'),32000);
     const queue=new SqliteJobEventQueue(db.sqlite,{journal:{directory:path.join(root,'data','job-event-spool'),jobId:jid,userId:db.getConversation(cid)!.user_id}});
-    queue.enqueue(()=>db.appendEvent(jid,'progress',{kind:'update',detail:'one'}),{kind:'update',detail:'one'});
-    queue.enqueue(()=>db.appendEvent(jid,'progress',{kind:'update',detail:'two'}),{kind:'update',detail:'two'});
-    const persisted=queue.waitFor(Promise.resolve('completed once'));
-    ack=receive(socket,'heartbeat_ack');socket.send(JSON.stringify({type:'heartbeat',activeJobs:[]}));
-    socket.send(JSON.stringify({type:'quota_usage',accountId,usage:{remainingPercent:72}}));
-    await ack;
-    assert.equal(socket.readyState,WebSocket.OPEN);
-    assert.equal((await fetch(`http://127.0.0.1:${address.port}/api/health`)).status,200);
-    // Rejected writes are bounded and explicit, not silently acknowledged.
-    assert.throws(()=>shortSqliteAttempt(db.sqlite,()=>db.createConversation(crypto.randomUUID(),'must-retry')),isSqliteBusy);
-    await unlocked.exited;
+    let persisted!:Promise<string>;
+    await withSqliteWriter(path.join(root,'data','codex-web.sqlite'),longWriter ? 32_000 : 600,async()=>{
+      queue.enqueue(()=>db.appendEvent(jid,'progress',{kind:'update',detail:'one'}),{kind:'update',detail:'one'});
+      queue.enqueue(()=>db.appendEvent(jid,'progress',{kind:'update',detail:'two'}),{kind:'update',detail:'two'});
+      persisted=queue.waitFor(Promise.resolve('completed once'));
+      ack=receive(socket,'heartbeat_ack');socket.send(JSON.stringify({type:'heartbeat',activeJobs:[]}));
+      socket.send(JSON.stringify({type:'quota_usage',accountId,usage:{remainingPercent:72}}));
+      await ack;
+      assert.equal(socket.readyState,WebSocket.OPEN);
+      assert.equal((await fetch(`http://127.0.0.1:${address.port}/api/health`)).status,200);
+      // Rejected writes are bounded and explicit, not silently acknowledged.
+      assert.throws(()=>shortSqliteAttempt(db.sqlite,()=>db.createConversation(crypto.randomUUID(),'must-retry')),isSqliteBusy);
+    });
     assert.equal(await persisted,'completed once');queue.close();
     assert.deepEqual(db.listEvents(jid).map(e=>JSON.parse(e.payload).detail),['one','two']);
     // A fresh heartbeat/usage sample also recovers an exhausted telemetry budget.
@@ -139,7 +143,8 @@ test('a real lock acquired after database construction cannot crash application 
   }
 });
 
-test('voice lexicon timer survives a real eight-second writer and resumes one retained review', {timeout:25_000},async()=>{
+const longReview = heavySample('voice', 'sqlite');
+test(`voice lexicon timer survives a real ${longReview ? 'eight-second' : 'short'} writer and resumes one retained review`, {timeout:25_000},async()=>{
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'sqlite-voice-timer-')),db=new AppDatabase(root,undefined,false);
   const cid=crypto.randomUUID(),mid=crypto.randomUUID(),vid=crypto.randomUUID();
   db.createConversation(cid,'retained voice',undefined,LEGACY_USER_ID);
@@ -147,13 +152,13 @@ test('voice lexicon timer survives a real eight-second writer and resumes one re
   db.createVoiceTranscription({id:vid,userId:LEGACY_USER_ID,conversationId:cid,rawText:'Codex Web',model:'fixture',promptVersion:'fixture'});
   db.attachVoiceTranscriptions({ids:[vid],userId:LEGACY_USER_ID,conversationId:cid,messageId:mid});
   let calls=0;
-  const service=new VoiceLexiconService({...loadConfig({dataRoot:root}),voiceLexiconPollMs:1000,voiceLexiconBatchThreshold:1},db,async()=>{calls++;return '{"reviews":[]}';});
+  const service=new VoiceLexiconService({...loadConfig({dataRoot:root}),voiceLexiconPollMs:longReview ? 1000 : 100,voiceLexiconBatchThreshold:1},db,async()=>{calls++;return '{"reviews":[]}';});
   try {
-    const locked=await writer(path.join(root,'codex-web.sqlite'),8000);
-    service.start();
-    await delay(6000);
-    assert.equal(calls,0);assert.equal(db.voiceReviewQueueStats(LEGACY_USER_ID,new Date().toISOString()).pending,1);
-    await locked.exited;
+    await withSqliteWriter(path.join(root,'codex-web.sqlite'),longReview ? 8000 : 800,async()=>{
+      service.start();
+      await delay(longReview ? 6000 : 600);
+      assert.equal(calls,0);assert.equal(db.voiceReviewQueueStats(LEGACY_USER_ID,new Date().toISOString()).pending,1);
+    });
     const deadline=Date.now()+3000;
     while(db.voiceReviewQueueStats(LEGACY_USER_ID,new Date().toISOString()).pending && Date.now()<deadline)await delay(50);
     assert.equal(calls,1);assert.equal(db.voiceReviewQueueStats(LEGACY_USER_ID,new Date().toISOString()).pending,0);

@@ -93,7 +93,7 @@ The following matrix is the short version. The detailed procedures are below.
 | Personal Memory extraction | Off | `PERSONAL_MEMORY_API_KEY` + `PERSONAL_MEMORY_BASE_URL` | Bounded draft/history context goes to the configured model; local memory files remain user data | Blank both `PERSONAL_MEMORY_*`, extraction is reported unconfigured |
 | Host/root bridge | Off | Root host service, Unix socket, four host paths, shared-auth policy | Root process can read/write configured host paths and launch host Codex | Stop/disable root service and clear socket/path values |
 | Remote Worker | Off | Host-root Web account, HTTPS `PUBLIC_BASE_URL`, ≥32-char enrollment token, bundled release | Desktop user's local files/Codex are used only for approved projects | Revoke/disable executor, remove token, stop Worker |
-| Encrypted cold storage | Off | Provider CLI + Drive/remote ID + `age` recipient/identity + scheduler | Encrypted archives leave the server; keys and provider credentials stay outside Git | Stop scheduler, clear four values, verify no new upload |
+| Encrypted cold storage | Off | Provider CLI + Drive/remote ID + `age` recipient/identity + scheduler | Encrypted archives leave the server; keys and provider credentials stay outside Git | Pause maintenance, restore and verify originals before disabling |
 | Shared Codex auth/account management | Off | Root bridge plus reviewed source/lock/policy files | One protected authority file may serve selected accounts; it is not public login state | Stop bridge and remove policy/mount |
 | Self-publish coordinator | Off | Reviewed path and systemd queue templates | Can build/restart the configured checkout after an explicit queued request | Disable `.path` and remove/retain queue per operator policy |
 
@@ -262,8 +262,18 @@ feature off; the base tenant continues to work. See
 
 ## 6. Encrypted cold storage (optional and advanced)
 
-Cold storage is not enabled merely by filling one variable. Configure all four
-values together:
+For a new installation, keep everything local with no setup or use the
+[host lifecycle deployment helper](STORAGE_LIFECYCLE.md#destination) for
+encrypted storage on your own drive and dedicated folder. It saves local space
+at the cost of network-dependent restores and key management. Keep the host
+file outside the app and rehearse recovery before enabling a schedule.
+
+### Existing conversation archive installations
+
+These four settings belong to the separate conversation archive CLI. Do not
+mix them with the host lifecycle configuration or schedule both for the same
+data. Keep your current keys and destination on upgrade. Configure all four
+values together in a protected host environment:
 
 ```dotenv
 CODEX_WEB_COLD_STORAGE_CLI=/absolute/path/to/provider-cli
@@ -283,7 +293,7 @@ outside public issue reports.
 Use a separately reviewed timer/cron for retention and upload; there is no
 implicit background upload in the base Compose profile. Acceptance requires a
 manifest/hash check, an encrypted remote object, a successful restore, and a
-documented deletion/retention policy. To disable, stop the scheduler, clear all
+documented deletion/retention policy. To disable, stop the scheduler, restore and verify required originals, clear all
 four values, recreate the app, and verify that a new archive remains `local`
 or fails closed. Existing remote archives and keys are not deleted by this
 switch.
@@ -361,7 +371,7 @@ routes use `/codex-web`; the exact Worker connect route permits WSS upgrades.
 
 Project boards are an authenticated local product feature. They start empty and hidden until an account enables them in personal settings, use existing tenant/database volumes, and grant no host or external-provider capability. `CWW_PARA_ENABLED=false` disables its routes while retaining data; the default is `true`. Plan backup and explicit resource deletion separately from conversation deletion. See [project lifecycle](features/PERSONAL_KANBAN.md), [account visibility](features/FEATURE_SELECTION.md), and the historical [PARA storage boundary](features/PARA_BOARD.md).
 
-Voice now permits ten-minute recordings and 30 MiB requests; keep reverse-proxy limits at least as large as the application ceiling. Configure your own compatible HTTPS endpoint/model. No private model switch is applied. Keywords can be suppressed/restored per account; no keyword content ships with the application.
+Voice now permits twenty-minute recordings and 30 MiB requests; keep reverse-proxy limits at least as large as the application ceiling. Configure your own compatible HTTPS endpoint/model. No private model switch is applied. Keywords can be suppressed/restored per account; no keyword content ships with the application.
 
 Configured account-management deployments may inspect reset credits without spending them. Redemption is explicit and requires a compatible Codex runtime plus Worker 1.19.6 or newer on a remote machine. Worker 1.19.7 additionally supports size-only rollout reads. The public edition does not provide real account balances, credentials or acceptance sessions. Optional deployment details show only fields emitted by an operator-configured coordinator; configuring the display does not install or run backup/deploy services.
 

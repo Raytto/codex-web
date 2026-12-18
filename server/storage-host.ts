@@ -1,16 +1,19 @@
+import {assertPersistentOwner} from './storage-early-upload.js';
+import {storageUploadActive,storageRestoreActive,storageJobsActive,releaseItemIdle} from './storage-release-scope.js';
+import {verifyPortableNative,verifyPortableVersion} from './storage-recovery-proof.js';
 import { StorageAntigravityLifecycle } from './storage-antigravity.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
-import {storagePolicy} from './storage-lifecycle-policy.js';
+import {persistentStorageFile,storagePolicy} from './storage-lifecycle-policy.js';
 import {StorageCatalog,type StorageItem,type StorageLease} from './storage-catalog.js';
 import {StorageChunkStore} from './storage-chunks.js';
 import {StorageFileLifecycle,safeStorageMember,assertFileNotOpen,type FileLocator} from './storage-file-lifecycle.js';
 import {AliyunChunkTransport} from './storage-aliyun.js';
 import {AliyunStorageReader} from './storage-aliyun-reader.js';
-import {enrollRegisteredFiles,enrollVoiceFiles,enrollRecoveryDependencies,enrollTree,itemForFile,storageRoot,reconcileStorageRoots,type StorageRoots} from './storage-inventory.js';
+import {enrollRegisteredFiles,itemForFile,storageRoot,type StorageRoots} from './storage-inventory.js';
 import {importLegacyConversation} from './storage-legacy-import.js';
 import {StorageNativeLifecycle,nativeFamily,nativeUnitSuccessor,legacyNativeRolloutPaths,validateLegacyNativeRollouts} from './storage-native-lifecycle.js';
 import {acquireCodexLifecycleLock,assertNoUnmanagedCodexRuntime} from './codex-lifecycle-lock.js';
@@ -22,7 +25,7 @@ import {StorageRestoreProgress} from './storage-progress.js';
 import type {ColdStorageRoots} from './conversation-cold-storage.js';
 import {assertStorageIdentity} from './storage-key.js';
 import {importLegacyResource} from './storage-legacy-resources.js';
-import {storageMetadataRows} from './storage-scan.js';
+import {runInventory,assertCheckpointCoverage,type InventoryControls,type InventoryReceipt} from './storage-inventory-cycle.js';
 import {startupSqliteRetry} from './sqlite-contention.js';
 
 export function storageProcessIdentity(pid=process.pid):string {
@@ -57,8 +60,10 @@ export class StorageHost {
   readonly policy=storagePolicy();readonly db:DatabaseSync;readonly catalog:StorageCatalog;
   readonly roots:StorageRoots;readonly chunks:StorageChunkStore;readonly files:StorageFileLifecycle;readonly reader:AliyunStorageReader;
   readonly native:StorageNativeLifecycle;readonly agy:StorageAntigravityLifecycle;
+  private readonly background:boolean;
   private progress?:StorageRestoreProgress;
   constructor(readonly legacyRoots:ColdStorageRoots,options:{background?:boolean}={}){
+    this.background=options.background===true;
     if(!this.policy.enabled)throw new Error('storage_lifecycle_disabled');
     assertStorageIdentity(this.policy.identity,this.policy.recipient);
     this.legacyRoots={...legacyRoots,...storageEnvironment()};legacyRoots=this.legacyRoots;
@@ -70,13 +75,14 @@ export class StorageHost {
     this.db=new DatabaseSync(legacyRoots.databasePath);this.db.exec('PRAGMA busy_timeout=10000; PRAGMA foreign_keys=ON;');
     try{
       const initialize=startupSqliteRetry(this.db,10_000);
-      if(!initialize('storage_host_schema',()=>this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='storage_items'").get()))throw new Error('storage_migration_required');
+      if(!initialize('storage_host_schema',()=>this.db.prepare(`SELECT COUNT(*)=4 ready FROM sqlite_master
+        WHERE type='table' AND name IN ('storage_items','storage_upload_leases','storage_file_work','storage_inventory_changes')`).get()?.ready))throw new Error('storage_migration_required');
     }catch(error){this.db.close();throw error;}
     this.catalog=new StorageCatalog(this.db);
     if(this.catalog.local24h){
       const activation=JSON.parse(String(this.db.prepare("SELECT value_json FROM storage_scan_state WHERE name='local-protection-policy'").get()!.value_json));
       if(activation.instanceId!==this.policy.instanceId)throw new Error('storage_policy_instance_mismatch');
-      this.policy.finalReadback=true;this.policy.graceMs=86_400_000;
+      this.policy.finalReadback=!this.catalog.immediate;this.policy.graceMs=this.catalog.localHoldMs;
     }
     const allowedLegacy=(process.env.STORAGE_LEGACY_REMOTE_ROOTS??'').split(',').map(s=>s.trim()).filter(Boolean);
     const interval=options.background?Number(process.env.STORAGE_BACKGROUND_REQUEST_INTERVAL_MS??1000):0;
@@ -90,8 +96,15 @@ export class StorageHost {
     const scratch=path.join(lifecycleRoot,'scratch');
     this.chunks=new StorageChunkStore(this.catalog,this.policy,scratch,transport,legacyRoots.age,[scratch,transferRoot,path.join(lifecycleRoot,'materialized')]);
     this.files=new StorageFileLifecycle(this.catalog,this.chunks,path.join(lifecycleRoot,'isolated'),(u,r)=>storageRoot(this.catalog,this.roots,u,r),(item,file)=>this.guard(item,file));
+    // Only the non-evicting copy stage may run during the observation hold.
+    // The same owner, process, job, lease and open-file fences still apply.
+    this.files.copyGuard=(item,file)=>this.guardUsage(item,file,true);
     this.agy=new StorageAntigravityLifecycle(this);
     this.native=new StorageNativeLifecycle(this.catalog,this.chunks,this.roots,path.join(lifecycleRoot,'isolated'),(item,file)=>this.guardObject(item,file));
+    if(this.catalog.immediate){
+      this.files.beforeIsolation=(user,id)=>verifyPortableVersion(this,user,id);
+      this.native.beforeIsolation=(id,user,sha)=>verifyPortableNative(this,id,user,sha);
+    }
   }
   close():void{this.db.close();}
   private async tracked(userId:string,kind:'file'|'item'|'conversation',id:string,operation:()=>Promise<void>):Promise<void>{
@@ -109,10 +122,21 @@ export class StorageHost {
     if(JSON.parse(item.locator_json).root.startsWith('agy:'))throw new Error('storage_agy_consistent_unit_required');
     if(item.kind==='native-history')throw new Error('storage_native_consistent_unit_required');
   }
-  guardObject(item:StorageItem,file:string):void {
-    if(item.usage_not_before>this.catalog.now())throw new Error('storage_usage_observation_gap_grace');
+  guardObject(item:StorageItem,file:string):void {this.guardUsage(item,file,false);}
+  private guardUsage(item:StorageItem,file:string,copyOnly:boolean):void {
+    if(this.background && this.catalog.immediate){
+      if(storageRestoreActive(this.db)||storageUploadActive(this.db))throw new Error('storage_yield_to_user');
+      if(storageJobsActive(this.db) && !releaseItemIdle(this.db,item))throw new Error('storage_release_scope_busy');
+    }
+    if(!copyOnly && (persistentStorageFile(item) ||
+      item.current_version && this.catalog.version(item.user_id,item.current_version).early_uploaded_at))assertPersistentOwner(this,item);
+    if(!copyOnly && this.db.prepare(`SELECT 1 FROM storage_item_links l JOIN files f ON f.id=l.subject_id
+      WHERE l.item_id=? AND l.user_id=? AND l.kind='file' AND (f.composer_draft_id IS NOT NULL OR f.pending_prompt_id IS NOT NULL)
+      LIMIT 1`).get(item.id,item.user_id))throw Error('storage_active_draft');
+    if(!copyOnly && item.usage_not_before>this.catalog.now())throw new Error('storage_usage_observation_gap_grace');
     const locator=JSON.parse(item.locator_json);
-    if(!['events','native-snapshots'].includes(locator.root)){
+    if(!copyOnly && !['events','native-snapshots'].includes(locator.root)){
+      assertCheckpointCoverage(this,item.user_id,locator.root);
       const monitor=this.db.prepare("SELECT * FROM storage_scan_state WHERE name='access-monitor'").get();
       if(!monitor || Number(monitor.updated_at)<this.catalog.now()-150_000 || !JSON.parse(String(monitor.value_json)).ready)throw new Error('storage_access_monitor_not_ready');
       if(file===this.source(item) && fs.existsSync(file) && !JSON.parse(String(monitor.value_json)).items?.includes(item.id))throw new Error('storage_object_watch_pending');
@@ -216,23 +240,8 @@ export class StorageHost {
       .run(new Date().toISOString(),conversationId);
     });
   }
-  inventory(includeTrees=false):{files:ReturnType<typeof enrollRegisteredFiles>;voice:number;trees:number;roots:ReturnType<typeof reconcileStorageRoots>;agy?:ReturnType<StorageAntigravityLifecycle['inventory']>} {
-    const files=enrollRegisteredFiles(this.catalog,this.roots),voice=enrollVoiceFiles(this.catalog);let trees=0;
-    if(includeTrees){
-      for(const user of storageMetadataRows(this.db,'SELECT rowid AS _storage_rowid,id FROM users')){
-        trees+=enrollTree(this.catalog,this.roots,{userId:String(user.id),root:'library',kind:'library'}).enrolled;
-        trees+=enrollTree(this.catalog,this.roots,{userId:String(user.id),root:'native-images',kind:'image'}).enrolled;
-      }
-      for(const c of storageMetadataRows(this.db,'SELECT rowid AS _storage_rowid,id,user_id,last_active_at FROM conversations WHERE deleted_at IS NULL')){
-        trees+=enrollTree(this.catalog,this.roots,{userId:String(c.user_id),root:`conversation:${c.id}`,kind:'file',conversationId:String(c.id),knownUpperBound:Date.parse(String(c.last_active_at))}).enrolled;
-      }
-      for(const reader of storageMetadataRows(this.db,'SELECT rowid AS _storage_rowid,id,user_id,last_accessed_at FROM reading_source_versions WHERE normalized_root IS NOT NULL')){
-        trees+=enrollTree(this.catalog,this.roots,{userId:String(reader.user_id),root:`reader:${reader.id}`,kind:'reader',knownUpperBound:Date.parse(String(reader.last_accessed_at))}).enrolled;
-      }
-    }
-    const agy=includeTrees?this.agy.inventory():undefined;
-    enrollRecoveryDependencies(this.catalog,this.roots);
-    return {files,voice,trees,roots:reconcileStorageRoots(this.catalog,this.roots),...(agy?{agy}:{})};
+  inventory(force=false,controls:InventoryControls={}):InventoryReceipt {
+    return runInventory(this,force,controls);
   }
   /** Deliberately not a fake original file. One small index per logical root
    * documents original path, immutable version and the explicit restore API. */
@@ -241,11 +250,11 @@ export class StorageHost {
     if(!fs.existsSync(directory))return;
     const rows=this.db.prepare(`SELECT i.*,v.sha256,v.logical_bytes,v.generation,v.state,v.manifest_json FROM storage_items i
       LEFT JOIN storage_versions v ON v.id=i.current_version AND v.user_id=i.user_id
-      WHERE i.user_id=? AND json_extract(i.locator_json,'$.root')=? ORDER BY i.id LIMIT 201`).all(userId,rootKey);
+      WHERE i.user_id=? AND json_valid(i.locator_json) AND json_extract(i.locator_json,'$.root')=? ORDER BY i.id LIMIT 201`).all(userId,rootKey);
     const files=rows.slice(0,200).map(r=>({accountId:userId,fileId:r.id,name:r.display_name,path:JSON.parse(String(r.locator_json)).path,
       bytes:r.logical_bytes??null,sha256:r.sha256??null,version:r.current_version??null,generation:r.generation??null,state:r.state??'local',
       cloud:r.current_version?this.db.prepare(`SELECT c.remote_drive,c.remote_path FROM storage_version_chunks vc JOIN storage_chunks c ON c.id=vc.chunk_id WHERE vc.version_id=? ORDER BY vc.ordinal`).all(r.current_version):[],
-      localProtection:this.catalog.local24h?{hours:24,finalCloudReadbackRequired:true}:undefined,
+      localProtection:this.catalog.local24h?{hours:this.catalog.localHoldMs/3600000,finalCloudReadbackRequired:!this.catalog.immediate}:undefined,
       restore:r.kind==='native-history'?{tool:'pp_agent_storage',action:'native',id:this.db.prepare("SELECT r.ref_id FROM storage_references r JOIN storage_native_units u ON u.id=r.ref_id WHERE r.version_id=? AND r.kind='native-unit' AND u.state!='stale' ORDER BY u.rowid DESC LIMIT 1").get(r.current_version)?.ref_id}:{tool:'pp_agent_storage',action:'restore',id:r.id},blocked:r.blocked_reason??null}));
     const body=JSON.stringify({format:'pp-storage-directory-v1',originalFiles:false,files,complete:rows.length<=200,next:rows.length>200?(rootKey==='native'?{tool:'pp_agent_storage',action:'native'}:{tool:'pp_agent_storage',action:'list',root:rootKey,after:rows[199].id}):null},null,2)+'\n';
     if(Buffer.byteLength(body)>8*1024**2)throw new Error('storage_directory_index_budget');

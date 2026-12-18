@@ -39,17 +39,11 @@ export function modelMenuOptions(options: AgentOptions | null | undefined) {
   }));
 }
 
-export function pendingPromptActionMode(job: { status: string; agent_model?: string; reasoning_effort?: string } | null | undefined, selectedModel: string, selectedEffort = job?.reasoning_effort, geminiSteeringCapable = false): "insert" | "steer" | "queue" {
-  if (job?.status !== "running" && job?.status !== "queued") return "insert";
+export function pendingPromptActionMode(job: { status: string; agent_model?: string; reasoning_effort?: string } | null | undefined, selectedModel: string, selectedEffort = job?.reasoning_effort, geminiSteeringCapable = false): "steer" | "queue" {
+  if (job?.status !== "running" && job?.status !== "queued") return "queue";
   if (job.agent_model?.startsWith("antigravity:") && !geminiSteeringCapable) return "queue";
   if (liveSteeringUnavailableReason(job, { agent_model: selectedModel, reasoning_effort: selectedEffort })) return "queue";
   return "steer";
-}
-
-export function canRunPendingPromptImmediately(actionMode: "insert" | "steer" | "queue", promptModel: string, runningModel?: string, promptEffort?: string, runningEffort?: string): boolean {
-  return actionMode === "insert" || (actionMode === "steer" && !liveSteeringUnavailableReason(
-    { agent_model: runningModel, reasoning_effort: runningEffort }, { agent_model: promptModel, reasoning_effort: promptEffort },
-  ));
 }
 
 export function hasMultipleEngines(options: AgentOptions | null | undefined): boolean {

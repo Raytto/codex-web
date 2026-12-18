@@ -16,6 +16,8 @@ export type ChunkTransport = {
   /** Must reject mismatched/ambiguous remote objects. put is create-if-absent. */
   put: (file:string,remotePath:string) => Promise<void>;
   get: (remotePath:string,file:string,known?:{fileId?:string|null;bytes:number}) => Promise<void>;
+  /** Returns the immutable provider ID only after a confirmed complete commit. */
+  commit?: (file:string,remotePath:string)=>Promise<string>;
   fileId?: (remotePath:string) => string|undefined;
 };
 type Pending = Omit<StorageChunk,'verified_at'> & {stage_path:string;created_at:number;last_error:string|null};
@@ -31,15 +33,17 @@ function processExit(child:ReturnType<typeof spawn>,label:string):Promise<void> 
     child.once('exit',(code,signal)=>code===0?resolve():reject(new Error(`${label}_failed:${code??signal}`)));
   });
 }
-async function encodeRange(source:string,start:number,length:number,target:string,recipient:string,age:string):Promise<void> {
+async function encodeRange(source:string,start:number,length:number,target:string,recipient:string,age:string,expectedHash:string):Promise<void> {
   const child=spawn(age,['-R',recipient],{stdio:['pipe','pipe','ignore']});
   const unwatch=watchStorageChild(child);
-  const meter=new Transform({transform(data:Buffer,_encoding,done){storageTransferProgress('chunk_encrypt',data.length);done(null,data);}});
+  const digest=crypto.createHash('sha256');
+  const meter=new Transform({transform(data:Buffer,_encoding,done){digest.update(data);storageTransferProgress('chunk_encrypt',data.length);done(null,data);}});
   const input=length ? fs.createReadStream(source,{fd:fs.openSync(source,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW),autoClose:true,start,end:start+length-1}) : (await import('node:stream')).Readable.from([]);
   const output=fs.createWriteStream(target,{flags:'wx',mode:0o600});
   const work=[processExit(child,'storage_encrypt'),pipeline(input,meter,createGzip(),child.stdin!),pipeline(child.stdout!,output)];
   try {
     await Promise.all(work);storageTransferCheck();
+    if(digest.digest('hex')!==expectedHash)throw new Error('storage_source_changed');
     const fd=fs.openSync(target,'r');try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
   } catch(e){await stopStorageTransfer([child],[input,meter,child.stdin,child.stdout,output],work);throw e;}finally{unwatch();}
 }
@@ -122,7 +126,7 @@ export class StorageChunkStore {
         if(!pending){
           this.checkBudget(chunkBytes);const id=crypto.randomUUID(),stage=path.join(this.scratch,`${id}.age`);
           try {
-            await encodeRange(source,offset,bytes,stage,this.policy.recipient,this.age);
+            await encodeRange(source,offset,bytes,stage,this.policy.recipient,this.age,plainHash);
             const cipherHash=sha256Path(stage),cipherBytes=fs.statSync(stage).size;
             pending={id,user_id:userId,plaintext_sha256:plainHash,plaintext_bytes:bytes,ciphertext_sha256:cipherHash,ciphertext_bytes:cipherBytes,
               remote_drive:this.policy.driveId,remote_path:`${this.policy.remoteRoot}/${userId}/chunks/${plainHash.slice(0,2)}/${plainHash}-${cipherHash}.gz.age`,
@@ -139,14 +143,27 @@ export class StorageChunkStore {
           // A retry may coexist with interrupted uploads. Include the existing
           // ciphertext and reserve space for verification before any transfer.
           this.checkBudget(chunkBytes,pending.ciphertext_bytes);
-          if(ciphertextMatches(pending.stage_path,pending))await this.transport.put(pending.stage_path,pending.remote_path);
-          // After interruption, a lost stage is recoverable only from this exact
-          // immutable remote name. Never generate different ciphertext under it.
-          await this.transport.get(pending.remote_path,download);storageTransferCheck();
-          if(!ciphertextMatches(download,pending))throw new Error('storage_ciphertext_hash_mismatch');
-          await decodeVerified(download,this.policy.identity,this.age,{sha256:plainHash,bytes});
-          storageTransferCheck();chunk=this.catalog.recordChunk({...pending,remote_file_id:this.transport.fileId?.(pending.remote_path)??null,verified_at:this.catalog.now()});
-          this.catalog.db.prepare('DELETE FROM storage_chunk_uploads WHERE id=?').run(pending.id);
+          let fileId:string|null;
+          if(this.catalog.immediate){
+            if(!this.transport.commit || pending.ciphertext_bytes<1 || pending.stage_path!==path.join(this.scratch,pending.id+'.age')
+              || !ciphertextMatches(pending.stage_path,pending))throw new Error('storage_commit_stage_required');
+            fileId=await this.transport.commit(pending.stage_path,pending.remote_path);
+            if(!fileId || !ciphertextMatches(pending.stage_path,pending))throw new Error('storage_commit_unconfirmed');
+          }else{
+            if(ciphertextMatches(pending.stage_path,pending))await this.transport.put(pending.stage_path,pending.remote_path);
+            await this.transport.get(pending.remote_path,download);storageTransferCheck();
+            if(!ciphertextMatches(download,pending))throw new Error('storage_ciphertext_hash_mismatch');
+            await decodeVerified(download,this.policy.identity,this.age,{sha256:plainHash,bytes});
+            fileId=this.transport.fileId?.(pending.remote_path)??null;
+          }
+          storageTransferCheck();
+          const receipt={...pending,remote_file_id:fileId,verified_at:this.catalog.now()};
+          chunk=this.catalog.transaction(()=>{
+            const committed=this.catalog.recordChunk(receipt);
+            if(this.catalog.immediate)this.catalog.audit(userId,null,null,'chunk_committed',bytes,{chunk:committed.id});
+            this.catalog.db.prepare('DELETE FROM storage_chunk_uploads WHERE id=?').run(receipt.id);
+            return committed;
+          });
           try{fs.unlinkSync(pending.stage_path);}catch{}
         } catch(e) {
           // Keep the fixed upload identity and original due time for a retry.

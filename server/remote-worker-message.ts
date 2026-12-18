@@ -123,7 +123,29 @@ const artifact = z.object({
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
 }).strict();
 
+const resultProgress = z.object({
+  state: z.enum(["ready", "retrying", "paused", "blocked", "missing"]),
+  generation: z.number().int().min(0).max(1_000_000), attempt: z.number().int().min(0).max(6),
+  retryAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  diagnostic: z.object({
+    stage: z.enum(["snapshot", "connect", "upload", "response", "download"]),
+    code: text(80, 1).regex(/^[A-Z0-9_]+$/), requestId: text(80, 8).regex(/^[a-zA-Z0-9_-]+$/),
+    bytes: z.number().int().min(0).max(REMOTE_TRANSFER_MAX_FILE_BYTES),
+    elapsedMs: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  }).strict().optional(),
+}).strict();
 const remoteWorkerMessage = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("result_offer"), jobId: uuid, deliveryId: uuid, progress: resultProgress,
+    manifest: z.object({
+      finalResponse: text(2_000_000), omittedArtifacts: z.array(omittedArtifact).max(100),
+      files: z.array(z.object({
+        name: text(500, 1), mimeType: text(200, 1).regex(/^[a-zA-Z0-9._+/-]+$/),
+        size: z.number().int().min(0).max(REMOTE_TRANSFER_MAX_FILE_BYTES),
+        sha256: text(64).regex(/^[a-f0-9]{64}$/),
+      }).strict()).max(256).refine(files => files.reduce((n, f) => n + f.size, 0) <= 8 * 1024 ** 3),
+    }).strict().optional(),
+  }).strict(),
   z.object({ type: z.literal("gemini_accounts_result"), requestId: uuid, ok: z.boolean(), message: text(2_000, 1).optional(), catalog: runtimeStatus.agentOptions.optional(),
     usage: antigravityUsage.optional(),
     state: z.object({ accounts: z.array(z.object({ id: uuid, label: text(60, 1), email: text(254, 3).nullable(), createdAt: iso, lastUsedAt: iso.nullable(), active: z.boolean(), authenticated: z.boolean() }).strict()).max(20), activeAccountId: uuid.nullable(), runtimeAvailable: z.boolean(), loginAvailable: z.boolean().optional(), error: text(2_000, 1).optional() }).strict().optional(),

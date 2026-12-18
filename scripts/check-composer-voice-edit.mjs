@@ -26,18 +26,21 @@ try {
   browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_EXECUTABLE || undefined, ignoreDefaultArgs: ['--disable-dev-shm-usage'], args: ['--disable-gpu'], env: { ...process.env, TMPDIR: shortTemp } });
   const context = await browser.newContext();
   assert.equal((await context.request.post(`${origin}/api/auth/login`, { data: { username: 'demo-owner', password } })).status(), 200);
-  const checks = await run({ context, origin, assert, expectBug: process.argv.includes('--expect-bug'), audioBase64: Buffer.from('isolated microphone audio').toString('base64'), onCheck: (check) => console.log(check),
+  let receipts = 0;
+  const checks = await run({ context, origin, assert, expectedText: 'recognized voice instruction', audioBase64: Buffer.from('isolated microphone audio').toString('base64'), onCheck: (check) => console.log(check),
     cleanupFixture: ({ conversationId, recordingIds }) => {
       const voices = instance.db.sqlite.prepare('SELECT client_recording_id FROM voice_transcriptions WHERE conversation_id=?').all(conversationId);
-      assert.ok(voices.length > 0);
+      receipts += voices.length;
       assert.ok(voices.every((voice) => recordingIds.includes(voice.client_recording_id)), 'Cleanup must track every recording made by its fixture');
     },
   });
+  assert.ok(receipts >= 2, 'Both viewport runs must persist recordings');
   console.log(JSON.stringify({ ok: true, checks }));
   await context.close();
 } finally {
   await browser?.close(); server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
+  instance.beginShutdown(); await instance.waitForBackgroundTasks();
   instance.db.close(); TranscriptionService.prototype.transcribe = original;
   fs.unlinkSync(shortTemp); fs.rmSync(root, { recursive: true, force: true });
 }

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-export type OwnedStagingRoot = "remote-worker-staging" | "remote-worker-fetch-staging";
+export type OwnedStagingRoot = "remote-result-staging" | "remote-worker-staging" | "remote-worker-fetch-staging";
 export const OWNED_STAGING_PROTECTION_MS = 24 * 60 * 60 * 1_000;
 
 export function ownedStagingDirectory(dataRoot: string, rootName: OwnedStagingRoot, ownerId: string): string {

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type {UploadCapacity} from './upload-capacity.js';
 import fs from "node:fs";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -35,9 +36,11 @@ export function parseRemoteContentLength(value: string | string[] | undefined): 
   return size;
 }
 
-export async function streamRemoteUpload(source: Readable, temporaryPath: string, expectedSize: number): Promise<{ size: number; sha256: string }> {
+export async function streamRemoteUpload(source: Readable, temporaryPath: string, expectedSize: number, capacity?:UploadCapacity): Promise<{ size: number; sha256: string }> {
   let size = 0;
   const hash = crypto.createHash("sha256");
+  let output:fs.WriteStream|undefined;
+  const lease=capacity?.begin('worker',expectedSize,()=>output?.bytesWritten??0);
   const counter = new Transform({
     transform(chunk: Buffer | string, encoding, callback) {
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
@@ -46,12 +49,14 @@ export async function streamRemoteUpload(source: Readable, temporaryPath: string
         callback(new RemoteTransferError("请求体字节数超过声明值或文件上限。", 400, "REMOTE_BODY_SIZE_MISMATCH"));
         return;
       }
+      try{lease?.beforeWrite(bytes.length);}catch(e){callback(e as Error);return;}
       hash.update(bytes);
       callback(null, bytes);
     },
   });
   try {
-    await pipeline(source, counter, fs.createWriteStream(temporaryPath, { flags: "wx", mode: 0o600 }));
+    output=fs.createWriteStream(temporaryPath, { flags: "wx", mode: 0o600 });
+    await pipeline(source, counter, output);
     if (size !== expectedSize) {
       throw new RemoteTransferError("请求体字节数与 Content-Length 不一致。", 400, "REMOTE_BODY_SIZE_MISMATCH");
     }
@@ -59,5 +64,5 @@ export async function streamRemoteUpload(source: Readable, temporaryPath: string
   } catch (error) {
     await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined);
     throw error;
-  }
+  } finally {lease?.finish();}
 }

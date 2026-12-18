@@ -13,7 +13,9 @@ export type DeferredInstanceReloadState = {
 };
 
 export function canApplyDeferredInstanceReload(state: DeferredInstanceReloadState): boolean {
-  if (state.voiceActive || state.submitting) return false;
+  if (state.voiceActive || state.submitting || state.editingPending || state.looseFileCount || state.uploadCount) return false;
+  // An unsynchronized deletion is also an edit.
+  if (state.syncedDraftSignature !== undefined && state.currentDraftSignature !== state.syncedDraftSignature) return false;
   const hasEphemeralInput = Boolean(
     state.input
     || state.quoteExcerpt

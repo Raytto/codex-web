@@ -41,6 +41,12 @@ export class DurableOutbox {
     return { accepted: this.items.includes(message), dropped };
   }
 
+  flushBeforeFreshHeartbeat(send: (message: WorkerMessage) => void): number {
+    // Only the current process knows which runs are still alive. Send retained
+    // events and result offers before letting the gateway reconcile that set.
+    return this.flush(message => { if (message.type !== "heartbeat") send(message); });
+  }
+
   flush(send: (message: WorkerMessage) => void): number {
     if (this.items.length === 0) return 0;
     const queued = [...this.items];

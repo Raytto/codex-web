@@ -22,6 +22,12 @@ class Publisher(unittest.TestCase):
    for name in ['storage-publish-recovery-catalog.mjs','storage-recover-file.py','STORAGE_CLOUD_RECOVERY.md']:
     shutil.copyfile(ROOT/'deploy'/name,tools/name)
    (tools/'storage-recovery-catalog.py').write_text('import sys,shutil\nshutil.copyfile(sys.argv[2],sys.argv[4])\n')
+   # Use the same statically traced publisher as the installed host.
+   for module in ('storage-publisher','storage-release-scope'):
+    source_ts=ROOT/'server'/(module+'.ts')
+    (modules/(module+'.js')).write_bytes(subprocess.check_output(['node','--input-type=module','-e',
+     "import ts from 'typescript';import fs from 'node:fs';process.stdout.write(ts.transpileModule(fs.readFileSync(0,'utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText)"],
+     cwd=ROOT,input=source_ts.read_bytes()))
    (modules/'storage-environment.js').write_text('export const storageEnvironment=()=>({});')
    (modules/'storage-maintenance.js').write_text('export const maintenanceLock=()=>()=>{};')
    (modules/'storage-process.js').write_text('export const runStorageProcess=f=>f();')
@@ -29,7 +35,7 @@ class Publisher(unittest.TestCase):
 const root=process.env.TEST_ROOT;
 export class StorageHost{
  constructor(){this.roots={lifecycleRoot:path.join(root,'state')};this.policy={remoteRoot:'/instance',recipient:path.join(root,'recipient'),identity:path.join(root,'key')};
- this.db={prepare:()=>({get:()=>undefined})};this.reader={fileId:()=>"fixture-file-id",
+ this.db={prepare:sql=>({get:()=>sql.includes("storage_upload_leases")&&fs.existsSync(path.join(root,'foreground'))?{active:1}:undefined})};this.reader={fileId:()=>"fixture-file-id",
  putImmutable:async(source,remote)=>{let target=path.join(root,'cloud',remote);fs.mkdirSync(path.dirname(target),{recursive:true});
  if(fs.existsSync(target)&&!fs.readFileSync(target).equals(fs.readFileSync(source)))throw Error('immutable mismatch');
  fs.copyFileSync(source,target);fs.appendFileSync(path.join(root,'calls'),'put\\n');},
@@ -47,6 +53,7 @@ export class StorageHost{
     p=subprocess.run(['node',str(tools/'storage-publish-recovery-catalog.mjs'),str(code)],env=env,capture_output=True,text=True)
     self.assertEqual(p.returncode,expected,p.stderr)
     return p
+   (root/'foreground').touch();run();self.assertFalse((root/'calls').exists());(root/'foreground').unlink()
    run();calls=(root/'calls').read_text();run();self.assertEqual((root/'calls').read_text(),calls)
    catalog['versions']=[dict(id='v1',name='规划')]
    (root/'fail').write_text('once');run(1)

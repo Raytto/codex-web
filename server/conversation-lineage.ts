@@ -55,16 +55,32 @@ export function parentFrom(source: unknown): string | null {
 function firstMeta(file: string): { id: string; parentId: string | null } {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
-    const buffer = Buffer.alloc(1024 * 1024);
-    const length = fs.readSync(fd, buffer, 0, buffer.length, 0);
-    const line = buffer.subarray(0, length).toString("utf8").split("\n")[0];
+    // Read one UTF-8 record, keeping the previous 1 MiB safety limit.
+    // Most sessions fit in a single page. Never decode a split character.
+    const limit = 1024 * 1024;
+    let buffer = Buffer.allocUnsafe(4096), used = 0;
+    while (used < limit) {
+      if (used === buffer.length) {
+        const next = Buffer.allocUnsafe(Math.min(limit, used * 2));
+        buffer.copy(next, 0, 0, used); buffer = next;
+      }
+      const count = fs.readSync(fd, buffer, used, buffer.length - used, used);
+      if (!count) break;
+      const end = buffer.subarray(used, used + count).indexOf(10);
+      if (end >= 0) { used += end; break; }
+      used += count;
+    }
+    const line = buffer.toString("utf8", 0, used);
     const item = JSON.parse(line) as { type?: string; payload?: { id?: string; source?: unknown } };
     if (item.type !== "session_meta" || !UUID.test(item.payload?.id ?? "")) throw new Error("invalid_session_meta");
     return { id: item.payload!.id!, parentId: parentFrom(item.payload?.source) };
   } finally { fs.closeSync(fd); }
 }
 
-export function readLineageInventory(home: string): LineageInventory {
+export function readLineageInventory(home: string, available?: () => boolean): LineageInventory {
+  let scanned = 0;
+  const check = () => { if (available && !available()) throw new Error("storage_native_inventory_yield"); };
+  check();
   const inventory: LineageInventory = { rollouts: [], rows: [], edges: [], related: {}, problems: new Map(), unclassified: [] };
   const problem = (id: string, reason: string) => inventory.problems.set(id, [...(inventory.problems.get(id) ?? []), reason]);
   if (!fs.existsSync(home)) return inventory;
@@ -74,6 +90,7 @@ export function readLineageInventory(home: string): LineageInventory {
       if (!fs.existsSync(directory)) return;
       if (fs.lstatSync(directory).isSymbolicLink()) throw new Error("rollout_directory_symlink");
       for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        if (++scanned % 32 === 0) check();
         const file = path.join(directory, entry.name);
         if (entry.isDirectory()) { walk(file); continue; }
         const relativePath = path.relative(home, file);
@@ -91,6 +108,7 @@ export function readLineageInventory(home: string): LineageInventory {
     };
     walk(path.join(home, folder));
   }
+  check();
   const versions = fs.readdirSync(home).filter((name) => /^state_\d+\.sqlite$/.test(name));
   if (versions.some((name) => Number(name.match(/\d+/)![0]) > 5)) throw new Error("codex_index_version_unsupported");
   const file = path.join(home, "state_5.sqlite");
@@ -144,7 +162,9 @@ export function conversationThreadReferences(db: DatabaseSync, userId: string, e
     for (const row of db.prepare("SELECT conversation_id,codex_thread_id FROM conversation_thread_segments").all() as Array<{ conversation_id: string; codex_thread_id: string }>) if (ids.has(row.conversation_id)) add(row.conversation_id, row.codex_thread_id);
   }
   if (hasTable(db, "job_recovery_checkpoints")) {
-    for (const row of db.prepare("SELECT j.conversation_id,cp.checkpoint_json FROM job_recovery_checkpoints cp JOIN jobs j ON j.id=cp.job_id").all() as Array<{ conversation_id: string; checkpoint_json: string }>) {
+    for (const row of db.prepare(`SELECT j.conversation_id,cp.checkpoint_json FROM job_recovery_checkpoints cp
+      JOIN jobs j ON j.id=cp.job_id JOIN conversations c ON c.id=j.conversation_id
+      JOIN projects p ON p.id=c.project_id WHERE c.user_id=? AND p.executor_id=?`).all(userId,executorId) as Array<{ conversation_id: string; checkpoint_json: string }>) {
       if (ids.has(row.conversation_id)) add(row.conversation_id, (JSON.parse(row.checkpoint_json) as { threadId?: string }).threadId);
     }
   }

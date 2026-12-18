@@ -1,4 +1,5 @@
 process.env.PERSONAL_MEMORY_MODEL = "test-memory-model";
+import { heavySample } from './verification-samples.js';
 import { CodexRunner } from "../server/codex-runner.js";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -111,8 +112,18 @@ test("CLI deadline kills a stubborn process before returning timeout", async con
   delete process.env.CODEX_HOME; delete process.env.CODEX_PRIMARY_HTTP_PROXY; process.env.CWW_TENANT_USER_ID = userId;
   const executable = path.join(root, "codex"), pidFile = path.join(root, "pid");
   process.env.CODEX_RUNTIME_PATH = executable;
-  fs.writeFileSync(executable, `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.on('SIGTERM',()=>{});setInterval(()=>{},100);`, { mode: 0o700 });
-  await assert.rejects(runCodexPersonalMemory({ userId, prompt: "synthetic", timeoutMs: 30000 }, { signal: new AbortController().signal }), /personal_memory_timeout/);
+  fs.writeFileSync(executable, `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.on('SIGTERM',()=>{});process.stdout.write('ready');setInterval(()=>{},100);`, { mode: 0o700 });
+  // Keep the production minimum deadline and exercise the real process group,
+  // TERM resistance, KILL escalation and close-before-return in both modes.
+  const deadline = new AbortController();
+  if (!heavySample("cli", "memory")) {
+    const original = AbortSignal.timeout.bind(AbortSignal);
+    context.mock.method(AbortSignal, "timeout", (ms: number) => ms === 30_000 ? deadline.signal : original(ms));
+  }
+  await assert.rejects(runCodexPersonalMemory({ userId, prompt: "synthetic", timeoutMs: 30000 }, {
+    signal: new AbortController().signal,
+    onAuthReady: () => deadline.abort(),
+  }), /personal_memory_timeout/);
   assert.throws(() => process.kill(Number(fs.readFileSync(pidFile, "utf8")), 0), /ESRCH/);
 });
 

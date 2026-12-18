@@ -1,6 +1,8 @@
 # From the minimum install to a complete workstation
 
-[中文详细步骤](SETUP_GUIDE.zh-CN.md) · [Quick start](../README.en.md#quick-start) · [Upgrade checks](UPGRADE_20261208.md)
+[中文详细步骤](SETUP_GUIDE.zh-CN.md) · [Quick start](../README.en.md#quick-start) · [Upgrade checks](UPGRADE_20261218.md)
+
+> Check the private `.env` before upgrading. Remove the obsolete `OPENAI_TRANSCRIPTION_PROXY=direct` line or change it to `codex` to avoid startup rejection. Leave keys and models empty for text-only use. OpenAI transcription requires an HTTP(S) proxy origin or, in `codex` mode, both `CODEX_PRIMARY_HTTP_PROXY` and `CODEX_BACKUP_HTTP_PROXY` (HTTP origins with explicit non-default ports). Live accepts its own `CODEX_WEB_LIVE_PROXY_URL` and otherwise needs that pair. Vocabulary review requires the pair in its execution environment. These routes never fall back to a direct connection.
 
 Start with a working password login and a real text task. Enable optional services individually, using your own accounts, paths and keys. This repository contains no account state, device bindings, personal memories or cloud backups. “Settings” means the personal settings menu in Codex Web; the container, host bridge and remote computers are separate execution locations.
 
@@ -106,3 +108,13 @@ continuation/callback/reply migrations, bounded transcription, recovery files an
 rollback. Optional integrations retain empty credentials and explicit setup.
 
 2026-12-13: Base installation commands and environment templates are unchanged. Transcription selection is per account; the optional 24-hour storage policy requires separate operator activation. See [upgrade and verification](UPGRADE_20261213.md).
+
+## 2026-12-18 upgrade / 本轮升级
+
+See [upgrade checks / 升级检查](UPGRADE_20261218.md): preserve instance data and matching rollback revision; title naming now requires an explicit `CWW_CONVERSATION_TITLE_MODEL` (empty disables it). Storage immediate release remains opt-in and is never enabled by an upgrade.
+
+## File placement
+
+**Where do files live?** Local storage is the default. It needs no cloud setup and keeps reads fast and independent of a network connection. For large histories or a small disk, [choose an encrypted archive](STORAGE_LIFECYCLE.md#destination) on your own Aliyun Drive in a dedicated folder. Verified, eligible files can free local space. Restores require connectivity and your decryption key, take time and may incur storage or traffic charges. Keep independent backups in either case.
+
+Skip this step for local storage. For a cloud archive, run `python3 deploy/configure-storage.py --help` on the host and follow the linked procedure to select a directory, check the key pair and rehearse recovery. Retain existing settings and keys on upgrade.

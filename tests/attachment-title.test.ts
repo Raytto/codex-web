@@ -157,4 +157,31 @@ test("targeted remote replay validates ownership and skips unrelated history and
   assert.equal(instance.db.getConversation(target.id)?.title, task);
   assert.equal(named, 1);
   assert.equal(instance.db.listConversationTitleAudits(target.id)[0].request_excerpt, task);
+
+  // Reconnecting must not fan out expired retries for unchanged historical snapshots.
+  instance.db.sqlite.prepare("UPDATE conversation_title_audits SET completed_at='2000-01-01' WHERE conversation_id=?").run(target.id);
+  instance.remoteWorkers.emit("thread_activity", { executorId: project.executor_id, projectId: project.id, thread: wanted });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(named, 1);
+
+  const retry = (failedAuditId: string) => agent.post(`/api/conversations/${target.id}/retry-title`)
+    .set("X-CSRF-Token", login.body.csrfToken).send({ failedAuditId });
+  await retry(crypto.randomUUID()).expect(409);
+  const failed = instance.db.getLatestConversationTitleAudit(target.id)!;
+  let release!: (value: string) => void;
+  instance.conversationTitles.generate = async (input) => {
+    assert.equal(input.requestText, task);
+    return new Promise<string>((resolve) => { release = resolve; });
+  };
+  const started = await retry(failed.id).expect(202);
+  await retry(failed.id).expect(409);
+  instance.db.updateConversation(target.id, { title: "人工标题", titleSource: "manual" });
+  release("不应覆盖");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(instance.db.getConversation(target.id)?.title, "人工标题");
+  const completed = instance.db.getConversationTitleAudit(started.body.auditId)!;
+  assert.equal(completed.status, "succeeded");
+  assert.equal(completed.applied, 0);
+  assert.equal(JSON.parse(completed.context_json).retryOf, failed.id);
+  assert.deepEqual(instance.db.getConversationTitleAudit(failed.id), failed);
 });

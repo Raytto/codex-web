@@ -24,6 +24,7 @@ export type ConversationMessageProps = {
   avatar?: React.ReactNode;
   avatarClassName?: string;
   name?: string;
+  nameDetail?: React.ReactNode;
   timeLabel?: string;
   timeTitle?: string;
   statusLabel?: React.ReactNode;
@@ -35,7 +36,7 @@ export type ConversationMessageProps = {
   renderUser?: (message: Message) => React.ReactNode;
 };
 
-export function ConversationMessage({ message, variant = "main", className: extraClassName, avatar, avatarClassName, name, timeLabel, timeTitle, statusLabel, beforeContent, afterContent, hideQuote, renderEmptyUser, renderAssistant, renderUser }: ConversationMessageProps) {
+export function ConversationMessage({ message, variant = "main", className: extraClassName, avatar, avatarClassName, name, nameDetail, timeLabel, timeTitle, statusLabel, beforeContent, afterContent, hideQuote, renderEmptyUser, renderAssistant, renderUser }: ConversationMessageProps) {
   const reader = variant === "reader";
   const className = `${reader ? "reader-ask-message " : ""}message ${message.role}`;
   const messageName = name ?? (message.role === "assistant" ? instance.productName : message.role === "user" ? "你" : "系统");
@@ -50,7 +51,7 @@ export function ConversationMessage({ message, variant = "main", className: extr
   return <article className={`${className} ${extraClassName ?? ""}`.trim()} data-message-id={message.id}>
     <div className={`message-avatar ${avatarClassName ?? ""}`.trim()}>{avatar ?? (message.role === "assistant" ? <BrandIcon size={15} /> : messageName.slice(0, 2))}</div>
     <div className="message-body">
-      <div className="message-meta"><span className="message-name">{messageName}</span>{statusLabel && <span className="live-label">{statusLabel}</span>}<time dateTime={message.created_at} title={timeTitle}>{time}</time></div>
+      <div className="message-meta"><span className="message-name">{messageName}{nameDetail}</span>{statusLabel && <span className="live-label">{statusLabel}</span>}<time dateTime={message.created_at} title={timeTitle}>{time}</time></div>
       {content}
     </div>
   </article>;

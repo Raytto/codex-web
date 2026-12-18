@@ -8,6 +8,7 @@ export const REMOTE_WORKER_TARGET_REF = `remote-worker-v${REMOTE_WORKER_TARGET_V
 
 export type RemoteWorkerReleaseManifest = {
   format: "codex-web-remote-worker-release-manifest-v1";
+  manualUpdateOnly?: boolean;
   version: string;
   ref: string;
   commit: string;
@@ -30,6 +31,7 @@ export function loadRemoteWorkerReleaseManifest(releaseRoot: string): RemoteWork
   if (!value || typeof value !== "object") throw new Error("Remote Worker release manifest is invalid");
   const manifest = value as Partial<RemoteWorkerReleaseManifest>;
   if (manifest.format !== "codex-web-remote-worker-release-manifest-v1"
+    || (manifest.manualUpdateOnly !== undefined && typeof manifest.manualUpdateOnly !== "boolean")
     || manifest.version !== REMOTE_WORKER_TARGET_VERSION
     || manifest.ref !== REMOTE_WORKER_TARGET_REF
     || manifest.platform !== "win32-x64"

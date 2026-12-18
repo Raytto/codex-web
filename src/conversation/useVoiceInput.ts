@@ -1,16 +1,25 @@
+import type {DraftReceipt} from "../draft-submit";
+import { asClip, clipProgress as countClips, clipsOf, orderedParts, rebaseDictation, recordResult, retryClip, VOICE_CLIP_LIMIT } from "./voice-dictation";
+import {moveVoiceCaret, mergeVoiceParts} from '../voice-edit-caret';
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
-import { api, type VoiceUploadOptions } from "../api";
+import { api, ApiError, type TranscriptionProvider, type VoiceRetryProgress, type VoiceUploadOptions } from "../api";
+import { useVoiceProgress } from "./useVoiceProgress";
 import type { ConversationVoiceState } from "./conversation-types";
-import { deleteVoiceDraft, getVoiceDraft, purgeExpiredVoiceDrafts, requestPersistentVoiceStorage, saveVoiceDraft, type VoiceDraftRecord } from "./voice-draft-store";
+import { createVoiceRecorder, scheduleVoiceLimit, stopVoiceRecorder, VOICE_INPUT_LIMIT_MS } from "./voice-limit";
+export { VOICE_INPUT_LIMIT_MS } from "./voice-limit";
+import { deleteVoiceDraft, getVoiceDraft, purgeExpiredVoiceDrafts, requestPersistentVoiceStorage, saveVoiceDraft, type PendingVoiceEdit, type VoiceDraftRecord } from "./voice-draft-store";
 
 export type UseVoiceInputOptions = {
   accountId?: string | null;
   persistDraft?: boolean;
   openingRecording?: { requestId: string; projectId: string | null; request?: ReturnType<typeof api.createConversation> };
   draftScope?: string;
+  progressVisible?: boolean;
   conversationId?: string | null;
   pendingPromptId?: string | null;
+  pendingEditRevision?: string;
+  pendingEdit?: () => PendingVoiceEdit;
   draftText: string;
   quoteExcerpt?: string;
   attachmentNames?: string[];
@@ -29,8 +38,14 @@ export type UseVoiceInputOptions = {
 
 export type VoiceInputContext = {
   clientRecordingId: string;
+  insertAt?: number;
+  transcriptParts?: ReturnType<typeof orderedParts>;
+  sendReceipt?: DraftReceipt;
+  retrying?:boolean;
+  retainReceipt?: (receipt:DraftReceipt)=>Promise<void>;
   conversationId: string | null;
   pendingPromptId?: string | null;
+  edit?: PendingVoiceEdit;
   draftText: string;
   quoteExcerpt: string;
   attachmentNames: string[];
@@ -39,6 +54,9 @@ export type VoiceInputContext = {
 export type VoiceInputController = {
   state: ConversationVoiceState;
   starting: boolean;
+  canStart: boolean;
+  hasPendingTranscription: boolean;
+  clipProgress: {completed:number;total:number} | null;
   uploading: boolean;
   uploadProgress: number | null;
   elapsed: number;
@@ -59,18 +77,38 @@ export type VoiceInputController = {
   clearError: () => void;
   clearNotice: () => void;
   clearTranscriptionIds: () => void;
-  retryPending: () => void;
+  retry: VoiceRetryProgress | null;
+  retryPending: (provider?: TranscriptionProvider) => void;
   discardPending: () => void;
 };
 
-type AudioContextWindow = Window & { webkitAudioContext?: typeof AudioContext };
-
-function appendTranscript(existing: string, transcript: string): string {
-  return existing ? `${existing}${/\s$/.test(existing) ? "" : "\n"}${transcript}` : transcript;
+function sameVoiceTarget(session: VoiceInputContext, current: UseVoiceInputOptions, openingId?: string) {
+  if ((session.pendingPromptId ?? null) !== (current.pendingPromptId ?? null)) return false;
+  if (session.pendingPromptId && (!session.edit || session.edit.expectedUpdatedAt !== current.pendingEditRevision)) return false;
+  return session.conversationId !== null && session.conversationId === current.conversationId
+    || (openingId ? openingId === current.openingRecording?.requestId
+      : session.conversationId === null && !current.openingRecording && !current.conversationId);
 }
 
+function currentVoiceEdit(previous: PendingVoiceEdit, before: string, current: UseVoiceInputOptions) {
+  const edit = current.pendingEdit?.();
+  if (!edit || edit.expectedUpdatedAt !== previous.expectedUpdatedAt) return undefined;
+  return {
+    ...edit,
+    insertAt: moveVoiceCaret(before, current.draftText, previous.insertAt),
+    transcriptionIds: [...new Set([...previous.transcriptionIds, ...edit.transcriptionIds])].slice(-20),
+  };
+}
+
+type AudioContextWindow = Window & { webkitAudioContext?: typeof AudioContext };
+
 function fileExtension(mimeType: string): string {
-  return mimeType.includes("ogg") ? "ogg" : mimeType.includes("mp4") ? "mp4" : "webm";
+  const type = mimeType.split(";")[0].trim().toLowerCase();
+  const extensions: Record<string,string> = {
+    "audio/mp4":"mp4", "audio/ogg":"ogg", "audio/mpeg":"mp3", "audio/wav":"wav",
+    "audio/x-wav":"wav", "audio/aac":"aac", "audio/flac":"flac",
+  };
+  return extensions[type] ?? "webm";
 }
 
 export function formatVoiceDuration(seconds: number): string {
@@ -80,6 +118,8 @@ export function formatVoiceDuration(seconds: number): string {
 export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputController {
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [progressId, setProgressId] = useState<string | null>(null);
+  const retry = useVoiceProgress(options.progressVisible === false ? null : progressId);
   const [state, setState] = useState<ConversationVoiceState>("idle");
   const [starting, setStarting] = useState(false);
   const acquiringRef = useRef(false);
@@ -115,6 +155,16 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
   const sessionCallbacksRef = useRef<Pick<UseVoiceInputOptions, "onTranscript" | "onSendAfterTranscription" | "onSendRecording" | "onUploadRecording" | "onQueueRecording"> | null>(null);
   const pendingDraftRef = useRef<VoiceDraftRecord | null>(null);
   const activeDraftRef = useRef<VoiceDraftRecord | null>(null);
+  // Only the microphone uses sessionRef. The dictation owns a separate
+  // editor snapshot and may outlive one or more subsequent recordings.
+  const directRef = useRef<{draft:VoiceDraftRecord; session:VoiceInputContext} | null>(null);
+  const [clipProgress, setClipProgress] = useState<{completed:number;total:number} | null>(null);
+  const captureRef = useRef<{done:Promise<void>; resolve:()=>void} | null>(null);
+  const closeCapture = useCallback(() => {
+    captureRef.current?.resolve();
+    captureRef.current = null;
+  }, []);
+  const writes = useRef(Promise.resolve());
   const submissionGenerationRef = useRef(0);
   const handingOffRef = useRef(false);
   const recordingStartedAtRef = useRef<number | null>(null);
@@ -142,7 +192,7 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
     setDraftStorageError("");
     void purgeExpiredVoiceDrafts()
       .catch(() => undefined)
-      .then(() => getVoiceDraft(accountId, scope, conversationId, options.openingRecording?.requestId))
+      .then(() => getVoiceDraft(accountId, scope, conversationId, options.openingRecording?.requestId, options.pendingPromptId ?? null))
       .then((draft) => {
         if (cancelled || activeDraftRef.current || recorderRef.current) return;
         pendingDraftRef.current = draft;
@@ -153,7 +203,7 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       })
       .finally(() => { if (!cancelled) setDraftRestoring(false); });
     return () => { cancelled = true; };
-  }, [options.accountId, options.conversationId, options.draftScope, options.persistDraft, options.openingRecording?.requestId]);
+  }, [options.accountId, options.conversationId, options.draftScope, options.persistDraft, options.openingRecording?.requestId, options.pendingPromptId]);
 
   const release = useCallback(() => {
     if (timerRef.current !== null) window.clearInterval(timerRef.current);
@@ -202,19 +252,64 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
 
   const saveDraftRecord = useCallback(async (draft: VoiceDraftRecord): Promise<VoiceDraftRecord> => {
     activeDraftRef.current = draft;
+    const generation = submissionGenerationRef.current;
     if (!optionsRef.current.persistDraft || !optionsRef.current.accountId) return draft;
     try {
-      await saveVoiceDraft(draft);
+      const save = writes.current.then(() => saveVoiceDraft(draft));
+      writes.current = save.catch(() => undefined);
+      await save;
+      if (generation !== submissionGenerationRef.current) return draft;
       void requestPersistentVoiceStorage();
       setDraftStorageError("");
     } catch (reason) {
       setDraftStorageError(reason instanceof Error ? reason.message : "本机无法持久保存语音草稿；请不要关闭页面。");
     }
-    if (optionsRef.current.persistDraft) {
+    if (optionsRef.current.persistDraft && generation === submissionGenerationRef.current) {
       pendingDraftRef.current = draft;
       setPendingDraft(draft);
     }
     return draft;
+  }, []);
+
+  // A stop and a later handoff are two distinct snapshots. Files and quotes
+  // may change between them. Only the original editor may update either one.
+  const snapshot = useCallback(() => {
+    const session = sessionRef.current;
+    const current = optionsRef.current;
+    if (!session || !sameVoiceTarget(session, current, openingRecordingRef.current?.requestId)) return null;
+    const edit = session.edit && currentVoiceEdit(session.edit, session.draftText, current);
+    if (session.edit && !edit) return null;
+    const insertAt = edit?.insertAt ?? moveVoiceCaret(session.draftText, current.draftText, session.insertAt ?? session.draftText.length);
+    const fresh = { ...session, edit, insertAt, draftText: current.draftText, quoteExcerpt: current.quoteExcerpt ?? "",
+      attachmentNames: (current.attachmentNames ?? []).slice(0, 12) };
+    sessionRef.current = fresh;
+    sessionCallbacksRef.current = {
+      onUploadRecording: current.onUploadRecording, onQueueRecording: current.onQueueRecording,
+      onTranscript: current.onTranscript, onSendAfterTranscription: current.onSendAfterTranscription,
+      onSendRecording: current.onSendRecording,
+    };
+    return fresh;
+  }, []);
+
+  useEffect(() => {
+    const active = directRef.current;
+    if (active && sameVoiceTarget(active.session, options, openingRecordingRef.current?.requestId))
+      rebaseDictation(active.draft, options.draftText);
+  }, [options.draftText, options.pendingPromptId, options.pendingEditRevision, options.conversationId]);
+
+  const refreshDraft = useCallback((draft: VoiceDraftRecord, session: VoiceInputContext) => {
+    const current = optionsRef.current;
+    if (!sameVoiceTarget(session, current, openingRecordingRef.current?.requestId)) return false;
+    rebaseDictation(draft, current.draftText);
+    if (draft.edit) {
+      const edit = currentVoiceEdit(draft.edit, draft.draftText, current);
+      if (!edit) return false;
+      draft.edit = session.edit = edit;
+    }
+    session.draftText = draft.draftText;
+    session.quoteExcerpt = draft.quoteExcerpt = current.quoteExcerpt ?? "";
+    session.attachmentNames = draft.attachmentNames = (current.attachmentNames ?? []).slice(0,12);
+    return true;
   }, []);
 
   const submitDraft = useCallback(async (draft: VoiceDraftRecord, session: VoiceInputContext) => {
@@ -222,8 +317,17 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
     const generation = ++submissionGenerationRef.current;
     const ownsSubmission = () => generation === submissionGenerationRef.current;
     const callbacks = sessionCallbacksRef.current ?? current;
+    const direct = !callbacks.onQueueRecording && !callbacks.onUploadRecording &&
+      !(draft.sendAfterTranscription && callbacks.onSendRecording && (!session.pendingPromptId || session.edit));
+    directRef.current = direct ? {draft, session} : null;
+    setClipProgress(direct ? countClips(draft) : null);
+    let clipIndex = 0;
+    setProgressId(null);
     setUploadProgress(null);
-    const upload: VoiceUploadOptions = { onUploadProgress: value => { if (ownsSubmission()) setUploadProgress(value); } };
+    const upload: VoiceUploadOptions = {
+      provider: draft.providerOverride,
+      onUploadProgress: value => { if (ownsSubmission()) setUploadProgress(value); },
+    };
     try {
       await saveDraftRecord(draft);
       if (!ownsSubmission()) return;
@@ -241,51 +345,87 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
         interruptedRef.current = false;
         throw new Error("录音已中断。已保留采集到的语音，可重试识别。");
       }
+      if (directRef.current?.session === session) directRef.current.draft = draft;
       if (callbacks.onQueueRecording) {
         await callbacks.onQueueRecording(draft);
       } else if (callbacks.onUploadRecording) {
         setUploading(true);
         await callbacks.onUploadRecording(draft.blob, draft.fileName, session, upload);
-      } else if (draft.sendAfterTranscription && callbacks.onSendRecording && !session.pendingPromptId) {
+      } else if (draft.sendAfterTranscription && callbacks.onSendRecording && (!session.pendingPromptId || session.edit)) {
         setUploading(true);
-        const sameTarget = transcriptionConversationIdRef.current === session.conversationId && !transcriptionPendingPromptIdRef.current;
-        await callbacks.onSendRecording(draft.blob, draft.fileName, session, sameTarget ? transcriptionIdsRef.current : [], upload);
+        const sameTarget = transcriptionConversationIdRef.current === session.conversationId && transcriptionPendingPromptIdRef.current === (session.pendingPromptId ?? null);
+        if (!session.pendingPromptId) {
+          session.sendReceipt=draft.sendReceipt;
+          session.retainReceipt=async receipt=>{
+            draft={...draft,conversationId:session.conversationId,sendReceipt:receipt};
+            await saveDraftRecord(draft);
+          };
+        }
+        const clips = clipsOf(draft);
+        if (clips.length > 1 || (!session.pendingPromptId && (clips[0].insertAt !== draft.draftText.length || draft.draftText.includes("\n")))) upload.clips = clips;
+        await callbacks.onSendRecording(draft.blob, draft.fileName, session, session.edit?.transcriptionIds ?? (sameTarget ? transcriptionIdsRef.current : []), upload);
         transcriptionIdsRef.current = []; setTranscriptionIds([]);
       } else {
-        setUploading(true);
-        const result = await api.transcribeAudio(draft.blob, draft.fileName, {
-          conversationId: session.conversationId ?? undefined,
-          draftText: session.draftText,
-          attachmentNames: session.attachmentNames,
-          clientRecordingId: draft.id,
-          ...upload,
-          onUploadComplete: () => { if (ownsSubmission()) setUploading(false); },
-        });
-        if (!ownsSubmission()) return;
-        // Recognition now belongs to the text editor. Do not offer handoff
-        // during the asynchronous IndexedDB cleanup below.
+        // No second recorder can replace the request owner. A just-stopped
+        // clip joins the same IndexedDB row before this loop can finish.
+        for (; clipIndex < 1 + (draft.following?.length ?? 0); clipIndex++) {
+          const clip = clipsOf(draft)[clipIndex];
+          if (clip.recognized) continue;
+          setUploading(true);
+          setUploadProgress(null);
+          const result = await api.transcribeAudio(clip.blob, clip.fileName, {
+            conversationId: session.conversationId ?? undefined,
+            draftText: draft.draftText,
+            attachmentNames: draft.attachmentNames,
+            clientRecordingId: clip.id,
+            recordingDurationMs: clip.durationMs,
+            ...upload,
+            provider: clip.providerOverride,
+            onUploadComplete: () => {
+              if (!ownsSubmission()) return;
+              setUploading(false);
+              if (draft.scope === "main-composer" && callbacks.onSendRecording) setProgressId(clip.id);
+            },
+          });
+          if (!ownsSubmission()) return;
+          setProgressId(null);
+          recordResult(draft, clipIndex, result);
+          setClipProgress(countClips(draft));
+          // If the user is already recording more, keep the editor and
+          // microphone untouched until the new recording joins or is cancelled.
+          while (captureRef.current && ownsSubmission()) await captureRef.current.done;
+          if (!ownsSubmission()) return;
+          if (interruptedRef.current && current.persistDraft)
+            throw new Error("录音已中断。已保留采集到的语音，可重试识别。");
+        }
+        directRef.current = null;
+        setClipProgress(null);
         activeDraftRef.current = null;
         const sameTarget = transcriptionConversationIdRef.current === session.conversationId
           && transcriptionPendingPromptIdRef.current === (session.pendingPromptId ?? null);
-        const nextIds = [...new Set([...(sameTarget ? transcriptionIdsRef.current : []), result.transcriptionId])].slice(-20);
+        const fresh = refreshDraft(draft, session);
+        const parts = orderedParts(draft);
+        const nextIds = [...new Set([...(sameTarget ? transcriptionIdsRef.current : []), ...parts.map(part => part.transcriptionId)])].slice(-20);
         transcriptionIdsRef.current = nextIds;
         setTranscriptionIds(nextIds);
         transcriptionConversationIdRef.current = session.conversationId;
         setTranscriptionConversationId(session.conversationId);
         transcriptionPendingPromptIdRef.current = session.pendingPromptId ?? null;
         setTranscriptionPendingPromptId(session.pendingPromptId ?? null);
-        const text = appendTranscript(session.draftText, result.text);
-        await callbacks.onTranscript?.(result.text, result.transcriptionId, session);
+        const target = {...session, transcriptParts:parts};
+        const text = mergeVoiceParts(target.draftText, parts);
+        const recipient = fresh ? optionsRef.current : callbacks;
+        await recipient.onTranscript?.(parts.map(part => part.text).join("\n"), parts[0].transcriptionId, target);
         if (!ownsSubmission()) return;
         if (draft.sendAfterTranscription) {
-          if (sessionCallbacksRef.current?.onSendAfterTranscription) sessionCallbacksRef.current.onSendAfterTranscription(text, nextIds, session);
-          else callbacks.onSendAfterTranscription?.(text, nextIds, session);
+          if (sessionCallbacksRef.current?.onSendAfterTranscription) sessionCallbacksRef.current.onSendAfterTranscription(text, nextIds, target);
+          else callbacks.onSendAfterTranscription?.(text, nextIds, target);
         }
       }
       if (!ownsSubmission()) return;
       handingOffRef.current = false;
       if (draft.accountId && !callbacks.onQueueRecording) {
-        try { await deleteVoiceDraft(draft.id); } catch (reason) { setDraftStorageError(reason instanceof Error ? reason.message : "语音草稿清理失败。"); }
+        try { await writes.current; await deleteVoiceDraft(draft.id); } catch (reason) { setDraftStorageError(reason instanceof Error ? reason.message : "语音草稿清理失败。"); }
       }
       activeDraftRef.current = null;
       pendingDraftRef.current = null;
@@ -299,14 +439,27 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       sessionRef.current = null;
       sessionCallbacksRef.current = null;
     } catch (reason) {
+      while (captureRef.current && ownsSubmission()) await captureRef.current.done;
       if (!ownsSubmission()) return;
+      directRef.current = null;
+      setClipProgress(null);
+      setProgressId(null);
       handingOffRef.current = false;
       setUploading(false);
       setUploadProgress(null);
       if (openingRecordingRef.current) openingRecordingRef.current.request = undefined;
       interruptedRef.current = false;
       const message = reason instanceof Error ? reason.message : "语音识别失败，请重试。";
-      const failed = { ...draft, conversationId: session.conversationId, status: "retryable" as const, retryCount: draft.retryCount + 1, lastError: message, updatedAt: new Date().toISOString() };
+      // A definitive version refusal happened before acceptance. The retry
+      // may use the now visible attachments after the user has reviewed them.
+      if (reason instanceof ApiError && reason.changedDraft!==undefined) draft={...draft,sendReceipt:undefined};
+      const transcription = reason instanceof ApiError ? reason.transcription : undefined;
+      const failed: VoiceDraftRecord = {
+        ...draft, failedClip: clipIndex, conversationId: session.conversationId, status: "retryable", retryCount: draft.retryCount + 1,
+        lastProvider: transcription?.provider ?? clipsOf(draft)[clipIndex]?.providerOverride ?? draft.lastProvider,
+        canSwitch: Boolean(transcription && transcription.canSwitch !== false && !draft.sendAfterTranscription),
+        lastError: message, updatedAt: new Date().toISOString(),
+      };
       activeDraftRef.current = failed;
       sessionRef.current = null;
       sessionCallbacksRef.current = null;
@@ -326,35 +479,54 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       sessionRef.current = null;
       sessionCallbacksRef.current = null;
     }
-  }, [changeState, saveDraftRecord]);
+  }, [changeState, saveDraftRecord, refreshDraft]);
 
-  const canSendPending = state === "transcribing" && !uploading && !handingOffRef.current
-    && Boolean(activeDraftRef.current && sessionRef.current && !sessionRef.current.pendingPromptId && sessionCallbacksRef.current?.onSendRecording);
-  const sendPending = useCallback(() => {
-    const draft = activeDraftRef.current;
-    const session = sessionRef.current;
-    if (!canSendPending || !draft || !session || handingOffRef.current) return;
+  const direct = directRef.current;
+  const canContinue = Boolean(direct && sameVoiceTarget(direct.session, options, openingRecordingRef.current?.requestId));
+  const canStart = !starting && !uploading && !handingOffRef.current && !draftRestoring
+    && ((state === "idle" && !pendingDraft) || (state === "transcribing" && canContinue && (clipProgress?.total ?? 0) < VOICE_CLIP_LIMIT));
+  const canSendPending = state === "transcribing" && !starting && !uploading && !handingOffRef.current
+    && canContinue && Boolean(options.onSendRecording);
+
+  const promote = useCallback(() => {
+    const active = directRef.current;
+    if (!active || handingOffRef.current || !optionsRef.current.onSendRecording) return false;
+    const {draft, session} = active;
+    if (!refreshDraft(draft, session)) return false;
     handingOffRef.current = true;
     setUploading(true);
-    // The new generation owns the composer immediately. A late draft response
-    // must not write into the next message or remove the queue-owned recording.
+    sessionCallbacksRef.current = optionsRef.current;
+    // Transfer all clips in one idempotent request, including already uploaded
+    // clips by their original IDs. Late direct responses cannot mutate a draft.
     void submitDraft({ ...draft, sendAfterTranscription: true, updatedAt: new Date().toISOString() }, session);
-  }, [canSendPending, submitDraft]);
+    return true;
+  }, [refreshDraft, submitDraft]);
+
+  const sendPending = useCallback(() => {
+    if (canSendPending && !captureRef.current) promote();
+  }, [canSendPending, promote]);
 
   const process = useCallback(async (mimeType: string) => {
     release();
     recorderRef.current = null;
-    if (discardRef.current) { chunksRef.current = []; sessionRef.current = null; sessionCallbacksRef.current = null; return; }
+    if (discardRef.current) {
+      chunksRef.current = [];
+      sessionRef.current = null;
+      if (!directRef.current) sessionCallbacksRef.current = null;
+      closeCapture();
+      return;
+    }
     const blob = new Blob(chunksRef.current, { type: mimeType });
     chunksRef.current = [];
     if (blob.size === 0) {
       setNotice("");
       setError(interruptedRef.current ? "录音已中断，尚未采集到可恢复的声音。请检查麦克风后重试。" : "没有录到声音，请重试。");
       setUploading(false);
-      changeState("idle");
+      changeState(directRef.current ? "transcribing" : "idle");
       setElapsed(0);
       sessionRef.current = null;
-      sessionCallbacksRef.current = null;
+      if (!directRef.current) sessionCallbacksRef.current = null;
+      closeCapture();
       return;
     }
     const current = optionsRef.current;
@@ -362,16 +534,19 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       clientRecordingId: crypto.randomUUID(),
       conversationId: current.conversationId ?? null,
       pendingPromptId: current.pendingPromptId ?? null,
+      edit: current.pendingEdit?.(),
       draftText: draftTextRef.current,
       quoteExcerpt: quoteExcerptRef.current,
       attachmentNames: attachmentNamesRef.current.slice(0, 12),
     };
     const draft: VoiceDraftRecord = {
       id: session.clientRecordingId,
+      insertAt: session.edit?.insertAt ?? session.insertAt ?? session.draftText.length,
       accountId: current.accountId ?? "",
       scope: current.draftScope ?? "main-composer",
       conversationId: session.conversationId,
       pendingPromptId: session.pendingPromptId ?? null,
+      edit: session.edit,
       projectId: openingRecordingRef.current?.projectId ?? null,
       openingRequestId: openingRecordingRef.current?.requestId,
       draftText: session.draftText,
@@ -390,18 +565,39 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
     };
     sendAfterRef.current = false;
     recordingStartedAtRef.current = null;
+    sessionRef.current = null;
+    const active = directRef.current;
+    if (active) {
+      // Store in stop order. A direct request may already have returned,
+      // but cannot commit or advance while this capture owns its barrier.
+      const batch = active.draft;
+      refreshDraft(batch, active.session);
+      (batch.following ??= []).push(asClip(draft));
+      batch.updatedAt = draft.updatedAt;
+      setClipProgress(countClips(batch));
+      if (!draft.sendAfterTranscription || !promote()) {
+        await saveDraftRecord(batch);
+        if (directRef.current === active) setUploading(false);
+      }
+      closeCapture();
+      return;
+    }
+    closeCapture();
     await submitDraft(draft, session);
-  }, [elapsed, release, submitDraft]);
+  }, [elapsed, release, submitDraft, promote, saveDraftRecord, closeCapture, refreshDraft]);
 
   const start = useCallback(async () => {
     const current = optionsRef.current;
-    if (current.disabled || recorderRef.current || state !== "idle" || pendingDraftRef.current || acquiringRef.current) return;
+    if (current.disabled || recorderRef.current || !canStart || captureRef.current || acquiringRef.current) return;
     setError("");
     setNotice("");
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
       setError(current.unsupportedMessage ?? "当前浏览器不支持录音。");
       return;
     }
+    let resolve!: () => void;
+    const done = new Promise<void>(finish => { resolve = finish; });
+    captureRef.current = { done, resolve };
     const acquisition = ++acquisitionRef.current;
     acquiringRef.current = true;
     setStarting(true);
@@ -426,7 +622,7 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       streamRef.current = stream;
       const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
       const mimeType = candidates.find((candidate) => MediaRecorder.isTypeSupported(candidate)) ?? "";
-      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      const recorder = createVoiceRecorder(stream, mimeType);
       streamRef.current = stream;
       recorderRef.current = recorder;
       chunksRef.current = [];
@@ -437,8 +633,10 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       sendAfterRef.current = false;
       sessionRef.current = {
         clientRecordingId: crypto.randomUUID(),
+        insertAt: current.draftText.length,
         conversationId: current.conversationId ?? null,
         pendingPromptId: current.pendingPromptId ?? null,
+        edit: current.pendingEdit?.(),
         draftText: current.draftText,
         quoteExcerpt: current.quoteExcerpt ?? "",
         attachmentNames: (current.attachmentNames ?? []).slice(0, 12),
@@ -453,6 +651,8 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       recorder.ondataavailable = (event) => { if (event.data.size > 0) chunksRef.current.push(event.data); };
       const interrupt = () => {
         if (discardRef.current || plannedStopRef.current || interruptedRef.current || recorderRef.current !== recorder) return;
+        snapshot();
+        setUploading(true);
         interruptedRef.current = true;
         sendAfterRef.current = false;
         setError("录音已中断，请停止讲话。正在保存已采集的语音。");
@@ -486,21 +686,23 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       }
       const startedAt = Date.now();
       timerRef.current = window.setInterval(() => setElapsed(Math.floor((Date.now() - startedAt) / 1000)), 250);
-      if (current.maxDurationMs && current.maxDurationMs > 0) {
-        limitTimerRef.current = window.setTimeout(() => {
-          if (recorder.state !== "recording") return;
+      // The reader's shared composer has no explicit duration override.
+      const limit = current.maxDurationMs ?? VOICE_INPUT_LIMIT_MS;
+      if (limit > 0) {
+        limitTimerRef.current = scheduleVoiceLimit(recorder, limit, (notice) => {
+          snapshot();
+          setUploading(true);
           plannedStopRef.current = true;
           sendAfterRef.current = false;
-          setNotice(current.maxDurationMs === 10 * 60 * 1000 ? "已达到 10 分钟录音上限，正在识别…" : "已达到录音上限，正在识别…");
-          if (recorder.state === "recording") recorder.requestData();
-          recorder.stop();
+          setNotice(notice);
           changeState("transcribing");
-        }, current.maxDurationMs);
+        });
       }
     } catch (reason) {
       if (acquisition !== acquisitionRef.current) return;
       release();
-      changeState("idle");
+      closeCapture();
+      changeState(directRef.current ? "transcribing" : "idle");
       const denied = reason instanceof DOMException && ["NotAllowedError", "PermissionDeniedError"].includes(reason.name);
       setError(denied ? "请允许浏览器使用麦克风，然后再试一次。" : "无法开始录音，请检查麦克风。");
     } finally {
@@ -509,7 +711,7 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
         setStarting(false);
       }
     }
-  }, [changeState, drawWaveform, process, release, state]);
+  }, [changeState, canStart, closeCapture, drawWaveform, process, release, snapshot]);
 
   // The recording state controls whether the canvas exists. Start drawing only
   // after React has committed that state so the shared panel can actually bind
@@ -526,34 +728,31 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
 
   const finish = useCallback((sendAfterTranscription = false) => {
     if (state !== "recording" || recorderRef.current?.state !== "recording") return;
-    // Freeze text/quote/attachments as they are at Send, not when recording began.
-    const current = optionsRef.current;
-    if (sessionRef.current && (sessionRef.current.conversationId === (current.conversationId ?? null) || (openingRecordingRef.current && !sessionRef.current.conversationId))
-      && (sessionRef.current.pendingPromptId ?? null) === (current.pendingPromptId ?? null)) {
-      sessionRef.current = { ...sessionRef.current, draftText: current.draftText, quoteExcerpt: current.quoteExcerpt ?? "", attachmentNames: (current.attachmentNames ?? []).slice(0, 12) };
-      sessionCallbacksRef.current = { onUploadRecording: current.onUploadRecording, onQueueRecording: current.onQueueRecording, onTranscript: current.onTranscript, onSendAfterTranscription: current.onSendAfterTranscription, onSendRecording: current.onSendRecording };
+    const fresh = snapshot();
+    if (!fresh && sendAfterTranscription) {
+      setError("编辑内容已变化，录音会保留在原草稿中，请核对后再发送。");
+      sendAfterTranscription = false;
     }
     plannedStopRef.current = true;
     sendAfterRef.current = sendAfterTranscription;
     setUploading(true);
-    recorderRef.current.requestData();
-    recorderRef.current.stop();
+    stopVoiceRecorder(recorderRef.current);
     changeState("transcribing");
-  }, [changeState, state]);
+  }, [changeState, snapshot, state]);
 
   const cancel = useCallback(() => {
-    if (acquiringRef.current) { acquisitionRef.current += 1; acquiringRef.current = false; setStarting(false); }
+    if (acquiringRef.current) { acquisitionRef.current += 1; acquiringRef.current = false; setStarting(false); closeCapture(); }
     if (state !== "recording") return;
     discardRef.current = true;
     sendAfterRef.current = false;
     if (recorderRef.current?.state === "recording") recorderRef.current.stop();
     release();
     sessionRef.current = null;
-    sessionCallbacksRef.current = null;
-    changeState("idle");
+    if (!directRef.current) sessionCallbacksRef.current = null;
+    changeState(directRef.current ? "transcribing" : "idle");
     setElapsed(0);
     setNotice("");
-  }, [changeState, release, state]);
+  }, [changeState, closeCapture, release, state]);
 
   const clearTranscriptionIds = useCallback(() => {
     transcriptionIdsRef.current = [];
@@ -564,44 +763,76 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
     setTranscriptionPendingPromptId(null);
   }, []);
 
-  const retryPending = useCallback(() => {
+  const retryPending = useCallback((provider?: TranscriptionProvider) => {
     const draft = pendingDraftRef.current;
-    if (!draft || state !== "idle") return;
-    const retrying = { ...draft, status: "ready" as const, lastError: "", updatedAt: new Date().toISOString() };
+    if (!draft || state !== "idle" || sessionRef.current || optionsRef.current.disabled) return;
+    if (provider && (!draft.canSwitch || !draft.lastProvider || provider === draft.lastProvider)) return;
+    const retrying = { ...retryClip(draft,provider), status: "ready" as const,
+      canSwitch: false, lastError: "", updatedAt: new Date().toISOString() };
+    // A failed upload is still editable. Retry with the current text only
+    // while the same immutable server revision remains open.
+    const current=optionsRef.current;
+    if (draft.edit && draft.pendingPromptId && draft.pendingPromptId===current.pendingPromptId
+        && draft.conversationId===current.conversationId) {
+      const edit = currentVoiceEdit(draft.edit, draft.draftText, current);
+      if (edit) {
+        rebaseDictation(retrying, current.draftText);
+        retrying.edit = edit;
+        retrying.attachmentNames = (current.attachmentNames ?? []).slice(0, 12);
+        retrying.draftText=current.draftText;
+        retrying.quoteExcerpt=current.quoteExcerpt??"";
+      }
+    }
     pendingDraftRef.current = retrying;
     activeDraftRef.current = retrying;
     setPendingDraft(retrying);
     setError("");
     setNotice("");
+    setUploading(true);
     changeState("transcribing");
     const session: VoiceInputContext = {
       clientRecordingId: retrying.id,
+      retrying:true,
       conversationId: retrying.conversationId,
       pendingPromptId: retrying.pendingPromptId ?? null,
+      edit: retrying.edit,
       draftText: retrying.draftText,
       quoteExcerpt: retrying.quoteExcerpt,
       attachmentNames: retrying.attachmentNames,
     };
-    if (retrying.accountId) void saveVoiceDraft(retrying).catch((reason) => setDraftStorageError(reason instanceof Error ? reason.message : "本机无法更新语音草稿。"));
+    // A manual retry may itself be sent or confirmed before recognition ends.
+    // Capture the same editor and receipt, just as for the first attempt.
+    sessionRef.current = session;
+    sessionCallbacksRef.current = current;
     void submitDraft(retrying, session);
   }, [changeState, state, submitDraft]);
 
   const discardPending = useCallback(() => {
     const draft = pendingDraftRef.current;
-    if (!draft) return;
+    if (handingOffRef.current) return;
+    if (state==="transcribing" || directRef.current) {
+      submissionGenerationRef.current++;
+      directRef.current = null;
+      setClipProgress(null);
+      setProgressId(null);
+      sessionRef.current=null;sessionCallbacksRef.current=null;
+      setUploading(false);setUploadProgress(null);changeState("idle");
+    }
     pendingDraftRef.current = null;
     activeDraftRef.current = null;
     setPendingDraft(null);
     setError("");
     setNotice("");
-    if (draft.accountId) void deleteVoiceDraft(draft.id).catch(() => undefined);
-  }, []);
+    if (draft?.accountId) void writes.current.then(() => deleteVoiceDraft(draft.id)).catch(() => undefined);
+  }, [changeState,state]);
 
   useEffect(() => () => {
     acquisitionRef.current += 1;
     acquiringRef.current = false;
     sendAfterRef.current = false;
     const recorder = recorderRef.current;
+    if (!recorder) closeCapture();
+    if (!optionsRef.current.persistDraft) submissionGenerationRef.current++;
     if (recorder?.state === "recording") {
       if (optionsRef.current.persistDraft && !discardRef.current) {
         interruptedRef.current = true;
@@ -610,9 +841,12 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
       recorder.stop();
     }
     release();
-  }, [release]);
+  }, [closeCapture, release]);
 
   return {
+    canStart,
+    hasPendingTranscription: Boolean(direct) || state === "transcribing",
+    clipProgress,
     state,
     uploading,
     uploadProgress,
@@ -635,6 +869,7 @@ export function useVoiceInput(options: UseVoiceInputOptions): VoiceInputControll
     clearError: () => setError(""),
     clearNotice: () => setNotice(""),
     clearTranscriptionIds,
+    retry,
     retryPending,
     discardPending,
   };

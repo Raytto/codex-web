@@ -120,8 +120,24 @@ original model selection remain linked. This does not start a second ASR call.
 
 ## Stable voice slots and ordered guidance
 
-A direct recording occupies one durable user-message slot while recognition runs. The transcript updates that same slot; attached images, links and message identity stay stable. A queued recording stays in the queue until Insert or Guidance is chosen. The action reserves its message slot at click time.
+A direct recording occupies one durable user-message slot while recognition runs. The transcript updates that same slot; attached images, links and message identity stay stable. A queued recording waits for dispatch. Guidance to a specific target reserves its slot at click time. During a scheduled wait, follow-ups remain queued until the task wakes.
 
 Guidance binds to the original queued/running job until it can accept input. Text and voice actions share click order; a faster later recognition cannot overtake its predecessor. Finishing or replacing the target never silently redirects input to another job. Failed content stays available for explicit editing/retry. Refresh resumes durable state without billing a second recognition. Callbacks remain scoped to their originating conversation.
 
 Draft image chips offer a separate preview dialog, keyboard Escape and touch controls. Closing it does not remove the attachment. Controlled browser checks are `node tests/browser/voice-queue.mjs` and `node tests/browser/voice-promote.mjs` after build with Playwright. See [migration and verification](UPGRADE_20261208.md) for provider/device boundaries.
+
+## Draft recovery and voice edits
+
+A recording can be edited while queued. An edit that finishes late cannot redirect speech to another running job. Reopening a browser tab can recover unsent text when session storage is available. If the server changed independently, review both drafts before keeping or discarding a conflict. An update waits for protected local work before reloading.
+
+语音排队期间可修改内容。修改完成前原任务若已结束，系统会保留输入，避免误投。浏览器允许会话存储时，同一标签页可恢复未发送的草稿。与服务端版本冲突时先核对两份内容。关闭回复中的某个选项只会隐藏它，不会代替你回答。
+
+## Editing and retrying one recording
+
+同一会话的追问、待发消息和语音引导归入同一个任务。想独立排队请新建会话。回复可显示实际使用的模型与推理深度。排队内容可追加多段录音，临时转写错误最多自动重试五次。若界面提供单条切换，可只为这段录音改用另一服务。
+
+一次编辑最多包含 12 段录音，按插入位置保留文字和音频顺序。自动重试通常间隔 10 秒，服务端指定的等待可能更长。手动切换会把该段音频发给所选服务，不附带会话、草稿、个人词库和图片，不改变账号偏好。内容拒绝不触发自动切换。参见[服务配置](VOICE_TRANSCRIPTION_PROVIDERS.md)。
+
+Follow-ups, pending messages and voice guidance stay with the same task. Open a new conversation for independent work. Replies can show the model and reasoning effort actually used. Edit a queued message with multiple recordings. Transient recognition failures get up to five automatic retries. Where offered, switch providers for just one recording.
+
+An edit accepts up to 12 clips. Recognition may finish out of order. Check the retained text and insertion points before sending. Retries normally wait ten seconds and respect longer provider delays. Switching sends that clip without conversation context, drafts, personal vocabulary or pictures and leaves the account preference unchanged. There is no automatic cross-provider replay.

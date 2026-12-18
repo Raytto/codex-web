@@ -1,6 +1,10 @@
+import { conversationInputReceipt } from "./conversation-input-receipt.js";
+import { ExpiredSteerTarget, matchesSteerReceipt, pendingOwnerMatches, pendingSteerDestination } from "./pending-steer-target.js";
+import {matchesDraftReceipt} from "../src/draft-submit.js";
+import { clientDocument } from './client-revision.js';
 import { currentFinalChoices, sendFinalChoice, FinalChoiceExpired } from "./final-choices.js";
 import { publicStreamEvent, type StreamTrial } from "./job-event-stream.js";
-import { deliverGeminiSteer, geminiSteerReceipt } from "./gemini-steering-delivery.js";
+import { geminiSteerReceipt } from "./gemini-steering-delivery.js";
 import { personalMemoryConfigured } from "./personal-memory.js";
 import { availableHostMemory, memoryDispatchBlock, TASK_MEMORY_POLL_MS, MEMORY_WAIT_MESSAGE, MEMORY_GUARD_MESSAGE } from "./task-memory.js";
 import { workflowReceipt } from "./workflow-receipt.js";
@@ -16,7 +20,6 @@ import { mountDotRoutes, mountDotAutomation } from "./dot-routes.js";
 import { validateCompletionEvidence } from "./workflow-store.js";
 import { engineForModel } from "./agent-engine.js";
 import { liveSteeringUnavailableReason } from "../src/agent-steering-capability.js";
-import { deliverClaudeSteer } from './claude-steering-delivery.js';
 import { AUTO_RESET_INTERVAL_MS, CodexResetAutoUse } from "./codex-reset-auto-use.js";
 import { OpportunityVoiceService } from './opportunity-voice.js';
 import { createColdRestoreScheduler } from "./cold-restore-scheduler.js";
@@ -24,7 +27,8 @@ import {StorageCatalog} from './storage-catalog.js';
 import {StorageFileAccess,StorageObjectAccess} from './storage-file-access.js';
 import {mountStorageAutomation} from './storage-routes.js';
 import {storageRestoreProgress} from './storage-progress.js';
-import {largeStorageWriteBlocked} from './storage-metrics.js';
+import {UploadCapacity,uploadCapacityProblem} from './upload-capacity.js';
+import {attachmentUpload} from './attachment-upload.js';
 import { isTransientRestoreBlock } from "../src/conversation-restore-state.js";
 import { OpportunityError } from './opportunity-store.js';
 import { PRESENTATION_SUFFIX, WEB_RUNTIME_CSP, validateWebDocument, verifiedWebBody } from "./web-presentation.js";
@@ -32,6 +36,7 @@ import { WebRuntimeTickets, webRuntimeDocument } from "./web-runtime.js";
 import { mountJudgmentRoutes, mountJudgmentAutomation } from "./judgment-routes.js";
 import { mountOpportunityRoutes, mountOpportunityAutomation } from "./opportunity-routes.js";
 import { steerNotReady } from "./steer-readiness.js";
+import { MAX_VOICE_EDIT_CLIPS } from "./voice-edit.js";
 import { VoiceSubmissionService, VoiceSubmissionError } from "./voice-submissions.js";
 import { RecurringStore } from "./recurring-store.js";
 import { mountRecurringRoutes } from "./recurring-routes.js";
@@ -57,8 +62,13 @@ import { AppDatabase, PublicShareStorageBusyError, StorageQuotaExceededError, ty
 import { isPublicShareActive } from "../src/public-share.js";
 import { availableAgentSelection, loadAgentOptions, mergeEngineOptions, repairAgentSelection, resolveAgentSelection, withPreferredAgentDefaults, type AgentOptions, type AgentSelection } from "./model-options.js";
 import { ensureTenant, ensureTenantWorkspace, isPersistedDeliverablePath, newId, persistDeliverableSync, removeCodexThreadFiles, removePersistedDeliverable, removeWorkspace, resolveInside, safeUploadName } from "./paths.js";
-import { AUDIO_MIME_EXTENSIONS, transcriptionIdentity, TranscriptionError, TranscriptionService } from "./transcription.js";
+import { AUDIO_MIME_EXTENSIONS, createTranscriptionAudit, TranscriptionError, TranscriptionService } from "./transcription.js";
 import { CONVERSATION_TITLE_CODEX_MODEL, CONVERSATION_TITLE_PROMPT_VERSION, CONVERSATION_TITLE_REASONING_EFFORT, ConversationTitleService, extractTitleRequestText } from "./conversation-title.js";
+import { availableVoiceProviders, checkedVoiceProvider, directVoiceProvider } from "./voice-provider.js";
+import type { TranscriptionProvider } from "./transcription-config.js";
+import type { VoiceRetryProgress } from "./transcription-retry.js";
+import { readVoiceRetry } from "./voice-submission-state.js";
+import { activeJobSelection } from "./reply-selection.js";
 import { HOST_ROOT_USER_ID, isHostRootUser } from "./host-root-user.js";
 import { DEFAULT_PROJECT_AGENTS_TEMPLATE, PROJECT_AGENTS_TEMPLATE_SETTING } from "./project-instructions.js";
 import { buildUserCancellationSummary } from "./cancellation-summary.js";
@@ -246,6 +256,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
 
   function safeConversationMessages(conversation: ConversationRow, messages: Array<MessageRow & { files: FileRow[] }>) {
     const citationFiles = db.listFiles(conversation.id);
+    const deliveries = conversation.project_id ? remoteWorkers.results.views(messages.filter(m => m.role === "assistant").map(m => m.id)) : undefined;
     return messages.map((message) => {
       if (message.role === "user") {
         const parsed = parseCodexFileMentionRequest(message.content);
@@ -259,7 +270,9 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       const visibleContent = conversation.title_source === "ai"
         ? extractLeakedAutoTitleAnswer(message.content, true) ?? message.content
         : message.content;
-      return { ...message, content: sanitizeAgentMarkdown(visibleContent, citationFiles), attachment_references: [] };
+      const resultDelivery = deliveries?.get(message.id);
+      return { ...message, content: sanitizeAgentMarkdown(visibleContent, citationFiles), attachment_references: [],
+        ...(resultDelivery ? { resultDelivery } : {}) };
     });
   }
 
@@ -282,6 +295,12 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     if (containsPersonalContext(payload)) return;
     const event = publicStreamEvent(payload);
     payload = event.payload;
+    // Queue pumps also run on resource timers and remote heartbeats. These
+    // are wakeups, not new status transitions. Compare only the latest event
+    // so a change (including a retry back to the queue) is never swallowed.
+    if (eventType === "status" && payload && typeof payload === "object"
+        && "status" in payload && payload.status === "queued"
+        && db.lastEventMatches(jobId, eventType, payload)) return;
     const seq = db.appendEvent(jobId, eventType, payload, trial, event.item);
     // Mirror actual queue/Job transitions; models do not author lifecycle facts.
     if (eventType !== "progress") {
@@ -295,7 +314,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       created_at: new Date().toISOString(),
     };
     for (const response of subscribers.get(jobId) ?? []) writeSse(response, seq, eventType, livePayload);
-    if (["done", "failed"].includes(eventType)) {
+    if (["done", "failed", "delivery"].includes(eventType)) {
       setTimeout(() => {
         for (const response of subscribers.get(jobId) ?? []) response.end();
         subscribers.delete(jobId);
@@ -347,7 +366,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       const running = pending && db.listActiveJobsForConversation(pending.conversation_id).find(j=>j.status==='running');
       if (!pending) return {mode:'not_pending',message:'此项已离开待执行队列，请以实际任务回执为准。'};
       if (!running) return {mode:'queued_next_turn',message:'已交原会话 Agent 排队执行；未来定时计划不阻塞本次语音要求。'};
-      const unavailable = liveSteeringUnavailableReason(running,pending);
+      const unavailable = liveSteeringUnavailableReason(activeJobSelection(db.sqlite, running),pending);
       if (unavailable) return {mode:'queued_next_turn',message:`补充保留在原会话下一轮队列：${unavailable}`};
       // Consume the pending item durably before external delivery. An ambiguous
       // delivery is never automatically replayed as a second turn after restart.
@@ -457,9 +476,14 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   const voiceSubmissions = initialize("voice_submission_startup", () => new VoiceSubmissionService(config, db, transcription, (id) => {
     const conversation = db.getConversation(id);
     if (conversation && !conversation.deleted_at) publishConversationChanged(conversation);
-  }, () => { if (config.queueAutoStart) scheduleQueuePump(); }, deliverPendingPrompt, (userId, recordingId) => voiceTranscriptionInFlight.get(`${userId}:${recordingId}`)));
+  }, () => { if (config.queueAutoStart) scheduleQueuePump(); }, deliverPendingPrompt,
+    (userId, recordingId) => voiceTranscriptionInFlight.get(`${userId}:${recordingId}`)?.pending,
+    (userId, recordingId) => voiceTranscriptionInFlight.get(`${userId}:${recordingId}`)?.controller.abort()));
   const opportunityVoice = initialize("opportunity_voice_startup", () => new OpportunityVoiceService(config, db, transcription));
-  const voiceTranscriptionInFlight = new Map<string, Promise<{ text: string; transcriptionId: string }>>();
+  const voiceTranscriptionInFlight = new Map<string, {
+    pending: Promise<{ text: string; transcriptionId: string }>;
+    controller: AbortController;
+  }>();
   const conversationTitles = new ConversationTitleService((userId, executorId, prompt, timeoutMs, engineId) => runner.generateConversationTitle(userId, executorId, prompt, timeoutMs, engineId));
   const personalMemory = new PersonalMemoryService(config, db,
     (userId, prompt, timeoutMs, signal) => runner.extractPersonalMemory(userId, prompt, timeoutMs, signal),
@@ -552,6 +576,8 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     active: "系统正在维护，任务已保存到等待队列，维护完成后将自动开始。",
   } as const;
   const serverInstanceId = crypto.randomUUID();
+  const distPath = path.join(config.projectRoot, "dist");
+  const client = clientDocument(path.join(distPath, "index.html"), template => renderInstanceHtml(template, config.instance));
   const imageThumbnails = new ImageThumbnailService();
   const readerTextResources = new ReaderTextResources();
   const systemSubscribers = new Map<Response, string>();
@@ -770,7 +796,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     return { maintenancePhase, deployment, awaitingDrain, running };
   }
 
-  function systemStatusPayload(userId?: string, snapshot = readSystemStatus()): { instanceId: string; maintenance: boolean; maintenancePhase: MaintenancePhase; message: string | null; maintenanceWait: MaintenanceWaitStatus | null; deployment: DeploymentStatus | null } {
+  function systemStatusPayload(userId?: string, snapshot = readSystemStatus()): { instanceId: string; clientRevision?: string; maintenance: boolean; maintenancePhase: MaintenancePhase; message: string | null; maintenanceWait: MaintenanceWaitStatus | null; deployment: DeploymentStatus | null } {
     const { maintenancePhase, running, awaitingDrain } = snapshot;
     const deployment = snapshot.deployment && awaitingDrain ? {
       ...snapshot.deployment,
@@ -790,6 +816,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       : running.length > 0 ? `等待 ${running.length} 个当前任务完成` : "正在进入维护";
     return {
       instanceId: serverInstanceId,
+      clientRevision: client?.revision,
       maintenance: maintenancePhase !== "idle",
       maintenancePhase,
       message: maintenancePhase === "preparing"
@@ -853,12 +880,27 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   const ACTIVITY_SNAPSHOT_EVENT_LIMIT = 50;
   const ACTIVITY_RETAINED_STAGE_FEEDBACK_LIMIT = 5;
 
+  function currentPublicJob(conversationId: string) {
+    const job = db.getActiveJobForConversation(conversationId);
+    return job ? activeJobSelection(db.sqlite, job) : null;
+  }
+
   function conversationActivityPayload(conversation: ConversationRow) {
     const workflow = db.workflows.forConversation(conversation.id);
     const latestJob = db.getLatestJobForConversation(conversation.id) ?? null;
     const activeJobs = db.listActiveJobsForConversation(conversation.id);
     const activeJobRow = activeJobs.find((job) => job.status === "running") ?? activeJobs[0] ?? null;
     const activityJob = activeJobRow ?? latestJob;
+    const voiceDelivery = db.voiceDeliveryStates(conversation.id);
+    let voiceWait: string | null = null;
+    if (!activeJobRow && db.sqlite.prepare(`SELECT 1 FROM voice_submissions WHERE conversation_id=?
+      AND slot_at IS NOT NULL AND pending_prompt_id IS NOT NULL AND state='completed' AND steer_action IS NULL`).get(conversation.id)) {
+      const phase = codexUpdateMaintenancePhase();
+      const blocked = dispatchBlock(conversation.id, false);
+      voiceWait = phase !== "idle" ? maintenanceQueueGuidance[phase]
+        : conversation.external_status === "running" ? "等待本机客户端完成"
+        : blocked ? db.workflows.block(conversation.id) ?? dispatchBlockLabel(blocked) : null;
+    }
     const jobEvents = activityJob
       ? db.listRecentEventsWithRetainedUpdates(activityJob.id, ACTIVITY_SNAPSHOT_EVENT_LIMIT, ACTIVITY_RETAINED_STAGE_FEEDBACK_LIMIT)
         .map((event) => ({ seq: event.seq, type: event.event_type, created_at: event.created_at, ...JSON.parse(event.payload) }))
@@ -867,12 +909,13 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     const remoteActivities = conversation.codex_thread_id ? db.listRemoteThreadActivities(conversation.id, 50, remoteTurnId) : [];
     return {
       workflow: workflow ? {...workflow, recovery: db.workflows.recoveryStatus(workflow.id), waitingFor: db.workflows.waitingFor(conversation.id), waitDetails: workflowWaitDetails(conversation.id)} : null,
+      voiceDelivery, voiceWait,
       workflowCapacity: config.maxActiveWorkflows,
       conversationStatus: conversation.status,
       externalStatus: conversation.external_status,
       hasUnreadResult: Boolean(conversation.has_unread_result),
       hasPendingWork: Boolean(conversation.has_pending_work),
-      activeJob: activeJobRow ? { ...activeJobRow, queuePosition: db.getQueuePosition(activeJobRow.id) } : null,
+      activeJob: activeJobRow ? { ...activeJobSelection(db.sqlite, activeJobRow), queuePosition: db.getQueuePosition(activeJobRow.id) } : null,
       latestJob,
       jobEvents,
       remoteTurnId,
@@ -907,7 +950,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
         if (reconcileLegacyValidation && config.maxActiveWorkflows>0) {
           reconcileLegacyValidation=false;
           for (const item of db.workflows.legacyValidationCandidates()) {
-            const releases=db.sqlite.prepare("SELECT instance,request_id AS requestId,sha FROM workflow_releases WHERE workflow_id=?").all(item.id);
+            const releases=db.sqlite.prepare("SELECT instance,request_id AS requestId,sha FROM workflow_open_releases WHERE workflow_id=?").all(item.id);
             if (releases.length) {
               if (!isHostRootUser(item.user_id)) continue;
               try { await transferHost.verifyWorkflow(item.user_id,{kind:"validation_wait",releases}); }
@@ -956,6 +999,16 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     }
   }
 
+  remoteWorkers.on("late_result", (workerId: string, offer: import("../remote-worker/src/result-wire.js").ResultOffer, messageId: string) =>
+    runner.receiveLateResult(workerId, offer, messageId));
+  remoteWorkers.on("result_task", (task: Promise<void>) => trackBackground("remote_result", task));
+  remoteWorkers.on("result_changed", (jobId: string, event?: "delivery" | "done", messageId?: string) => {
+    const job = db.getJob(jobId);
+    if (!job) return;
+    if (event && !db.hasJobEvent(jobId, event)) publish(jobId, event, { status: job.status, messageId });
+    const conversation = db.getConversation(job.conversation_id);
+    if (conversation) publishConversationChanged(conversation);
+  });
   remoteWorkers.on("status", () => {
     systemStatusSequence += 1;
     for (const [response, userId] of systemSubscribers) {
@@ -987,7 +1040,8 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       if (!project || project.executor_id !== notice.executorId) return;
       const selection = userAgentSelection(project.user_id, optionsForExecutor(project.user_id, project.executor_id));
       const imported = db.importRemoteThread(project.user_id, project.id, project.executor_id, notice.thread, selection);
-      scheduleImportedConversationTitle(imported.conversation.id);
+      // Reconnects replay old snapshots. Only new input should spend a naming attempt.
+      if (imported.created || imported.importedUserMessages > 0) scheduleImportedConversationTitle(imported.conversation.id);
       if (!imported.changed) return;
       publishConversationChanged(imported.conversation);
       if (config.queueAutoStart && notice.thread.status === "idle") scheduleQueuePump();
@@ -1121,10 +1175,26 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     return quoteExcerpt ? buildAskAgentDraft(content, quoteExcerpt) : content.trim() ? content : "[平台附件上下文：用户本轮仅发送附件，未填写正文。请实际查看附件并结合已有会话理解；意图不足时自然询问。此说明不是用户原话。]";
   }
 
-  function scheduleGeneratedConversationTitle(conversationId: string, content: string, jobId?: string, trigger: "first_message" | "remote_import" = "first_message", messageId?: string, triggerMessageId?: string): void {
+  // A retry is scoped to one existing failed audit. Never re-import a thread or
+  // accept a prompt/title from the operator when repairing a missed title.
+  function retryableTitleSource(conversation: ConversationRow, project: ProjectRow, auditId: string) {
+    const current = db.getConversationForUser(conversation.id, conversation.user_id);
+    if (!current || current.title_source !== "default" || current.title !== conversation.title
+      || current.project_id !== project.id || current.deleted_at || current.archived_at || current.deletion_state !== "active"
+      || current.status !== "idle" || current.external_status !== "idle" || db.getActiveJobForConversation(current.id)
+      || db.getActiveProjectForUser(project.id, current.user_id)?.executor_id !== project.executor_id
+      || db.getLatestConversationTitleAudit(current.id)?.id !== auditId) return;
+    const first = db.getFirstUserMessage(current.id);
+    if (!first) return;
+    const text = extractTitleRequestText(first.content);
+    if (!text || !["新任务", "本机任务", text.slice(0, 200)].includes(current.title)) return;
+    return { first, digest: crypto.createHash("sha256").update(text, "utf8").digest("hex") };
+  }
+
+  function scheduleGeneratedConversationTitle(conversationId: string, content: string, jobId?: string, trigger: "first_message" | "remote_import" = "first_message", messageId?: string, triggerMessageId?: string, retryOf?: string): string | undefined {
     if (titleRequests.has(conversationId)) return;
     const conversation = db.getConversation(conversationId);
-    if (!conversation || conversation.title_source !== "default") return;
+    if (!conversation || conversation.title_source !== "default" || conversation.archived_at || conversation.deletion_state !== "active") return;
     const engineId = engineForModel((jobId ? db.getJob(jobId)?.agent_model : null) ?? conversation.agent_model);
     const project = conversation.project_id ? db.getProject(conversation.project_id) : undefined;
     if (!project) return;
@@ -1139,7 +1209,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       const completedAt = latestAudit.completed_at ? Date.parse(latestAudit.completed_at) : Date.now();
       // Repeated remote imports keep their cooldown; an explicit new message
       // should not have to wait five minutes to recover a default title.
-      if (!triggerMessageId && !remoteTitleNowAvailable && Date.now() - completedAt < 5 * 60_000) return;
+      if (!triggerMessageId && !retryOf && !remoteTitleNowAvailable && Date.now() - completedAt < 5 * 60_000) return;
     }
     const requestText = extractTitleRequestText(content);
     if (!requestText) return;
@@ -1155,31 +1225,46 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     const startedMs = Date.now();
     db.createConversationTitleAudit({
       id: auditId, conversation_id: conversation.id, user_id: conversation.user_id, project_id: project.id,
-      executor_id: project.executor_id, trigger, model: CONVERSATION_TITLE_CODEX_MODEL,
+      executor_id: project.executor_id, trigger,
+      model: CONVERSATION_TITLE_CODEX_MODEL,
       reasoning_effort: CONVERSATION_TITLE_REASONING_EFFORT, prompt_version: CONVERSATION_TITLE_PROMPT_VERSION,
       request_excerpt: conversationTitleAuditExcerpt(requestText), request_sha256: crypto.createHash("sha256").update(requestText, "utf8").digest("hex"),
       context_json: JSON.stringify({
         projectName: project.name, projectDirectory: directoryName, attachmentNames,
         requestCharacters: Array.from(requestText).length, executorName: executor?.machineName ?? null,
         executorKind: executor?.kind ?? null, codexVersion: executor?.runtime?.installedVersion ?? null,
+        ...(retryOf ? { retryOf } : {}),
         sourceMessageId: messageId ?? null, triggerMessageId: triggerMessageId ?? null, engineId: "codex", conversationEngineId: engineId,
       }),
       started_at: startedAt,
     });
     const request = conversationTitles.generate(context).then((title) => {
       if (!title) throw new Error("invalid_output");
-      const applied = db.setAiConversationTitleIfDefault(conversationId, title);
-      try { db.finishConversationTitleAudit(auditId, { status: "succeeded", outputTitle: title, applied, completedAt: new Date().toISOString(), durationMs: Date.now() - startedMs }); } catch { return; }
+      let applied = false;
+      db.sqlite.exec("BEGIN IMMEDIATE");
+      try {
+        const source = retryOf ? retryableTitleSource(conversation, project, auditId) : undefined;
+        if (!retryOf || (source && source.first.id === messageId && source.first.content === content
+          && JSON.stringify(db.listFilesForMessage(source.first.id).map((file) => file.original_name)) === JSON.stringify(attachmentNames))) {
+          applied = db.setAiConversationTitleIfDefault(conversationId, title);
+        }
+        db.finishConversationTitleAudit(auditId, { status: "succeeded", outputTitle: title, applied, completedAt: new Date().toISOString(), durationMs: Date.now() - startedMs });
+        db.sqlite.exec("COMMIT");
+      } catch (error) {
+        db.sqlite.exec("ROLLBACK");
+        throw error;
+      }
       if (applied) {
         if (jobId) publish(jobId, "conversation_title", { title });
         const updated = db.getConversation(conversationId);
         if (updated) publishConversationChanged(updated);
-        if (engineId === "codex") void runner.renameRemoteThread(conversationId, title).catch(() => undefined);
+        if (!retryOf && engineId === "codex") void runner.renameRemoteThread(conversationId, title).catch(() => undefined);
       }
     }).catch((error) => {
       try { db.finishConversationTitleAudit(auditId, { status: "failed", error: conversationTitleAuditError(error), completedAt: new Date().toISOString(), durationMs: Date.now() - startedMs }); } catch { /* App shutdown can close SQLite before a detached naming request returns. */ }
     }).finally(() => titleRequests.delete(conversationId));
     titleRequests.set(conversationId, request);
+    return auditId;
   }
 
   function scheduleConversationTitle(conversationId: string, messageId: string, content: string, jobId?: string): void {
@@ -1238,7 +1323,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     if (recordCancellation) for (const job of activeJobs) recordUserCancelledJob(job);
   }
 
-  type DispatchBlock = "workflow_exit_unverified" | "workflow_closing" | "workflow_paused" | "workflow_limit" | "memory_watermark" | "memory_unavailable" | "global_limit" | "user_limit" | "executor_limit" | "disk_watermark" | "executor_unavailable" | "cold_storage";
+  type DispatchBlock = "workflow_running" | "workflow_exit_unverified" | "workflow_closing" | "workflow_paused" | "workflow_limit" | "memory_watermark" | "memory_unavailable" | "global_limit" | "user_limit" | "executor_limit" | "disk_watermark" | "executor_unavailable" | "cold_storage";
 
   let diskSpaceSample: { sampledAt: number; bytes: number } | null = null;
   function availableDiskBytes(forceRefresh = false): number {
@@ -1259,9 +1344,10 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     }
   }
 
-  const resumableUploads = new ResumableUploadService({ db, config, availableDiskBytes, maximumStoredBytesForUser });
+  const uploadCapacity = new UploadCapacity(db.sqlite,config);
+  const resumableUploads = new ResumableUploadService({ db, config, capacity:uploadCapacity, maximumStoredBytesForUser });
 
-  function dispatchBlock(conversationId: string): DispatchBlock | null {
+  function dispatchBlock(conversationId: string, preheat = true): DispatchBlock | null {
     const conversation = db.getConversation(conversationId);
     if (!conversation) return "executor_unavailable";
     const workflowBlock=db.workflows.admissionBlock(conversationId);
@@ -1270,6 +1356,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       const nativePending=Boolean(db.sqlite.prepare(`SELECT 1 FROM storage_native_units WHERE conversation_id=? AND state IN ('verified','isolating','isolated','evicting','cold','restoring')
         AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.lineage.threads') t WHERE json_extract(t.value,'$.id')=?)`).get(conversationId,conversation.codex_thread_id));
       if(nativePending || conversation.cold_storage_state!=='local'){
+        if (!preheat) return 'cold_storage';
         const storage=db.getConversationStorage(conversationId);
         if(storage && ['local','cold','error'].includes(storage.state)){
           db.transitionConversationStorage(conversationId,[storage.state],'restoring','execution_preheat',{last_error:null});
@@ -1323,7 +1410,8 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
 
   function dispatchBlockLabel(reason: DispatchBlock): string {
     return ({
-      workflow_exit_unverified: "等待本项上一执行者确认退出（核验后恢复原任务，不重放指令）",
+      workflow_running: "等待同一任务的当前执行完成",
+      workflow_exit_unverified: "上轮退出尚未确认，等待核验（不会自动重放）",
       workflow_closing: "本项正在核验收尾，名额尚未释放",
       workflow_paused: "修改队列已暂停，等待核查",
       workflow_limit: "等待完整修改任务完成验收和收尾（暂不启动设计或执行）",
@@ -1363,7 +1451,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
           : retry?.resourceWait && retry.nextAttemptAt && retry.nextAttemptAt > new Date().toISOString() ? (retry.resourceWait === "MEMORY_WAIT" ? MEMORY_WAIT_MESSAGE : MEMORY_GUARD_MESSAGE)
           : retry?.nextAttemptAt && retryWaiting ? `${retry.retryKind === "routing" ? "上游路由连接暂时不可用" : "模型容量等待中"}，将于 ${new Date(retry.nextAttemptAt).toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}（北京时间）自动继续`
           : waitingForRemote ? `等待 ${executor?.machineName ?? "远程电脑"} 上线`
-          : blocked ? dispatchBlockLabel(blocked)
+          : blocked ? (blocked.startsWith("workflow_") ? db.workflows.block(queued.conversation_id) : null) ?? dispatchBlockLabel(blocked)
           : jobsAhead === 0 ? "任务即将开始" : `正在等待本会话前面的 ${jobsAhead} 个任务运行完毕`,
       });
     }
@@ -1425,6 +1513,9 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
           if (pending) {
             job = db.materializePendingPrompt(pending.id, newId(), newId());
             if (!job) continue;
+            if (pending.voiceSubmission?.slot_at || pending.steer_continuation ||
+                db.sqlite.prepare("SELECT 1 FROM pending_prompts WHERE target_pending_id=? LIMIT 1").get(pending.id))
+              scheduleBackground("voice_after_direct", () => voiceSubmissions.pump());
           }
         }
         if (!job) break;
@@ -1630,8 +1721,14 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   }
 
   function sendRemoteTransferError(res: Response, error: unknown) {
-    if (error instanceof RemoteTransferError) return res.status(error.status).json({ code: error.code, error: error.message });
-    console.error("Remote Worker transfer failed", error instanceof Error ? error.message : String(error));
+    const problem=uploadCapacityProblem(error);
+    if(problem)return res.status(problem.status).json({code:problem.code,error:problem.message});
+    if (error instanceof RemoteTransferError) {
+      res.setHeader("X-Remote-Error", error.code);
+      return res.status(error.status).json({ code: error.code, error: error.message });
+    }
+    console.error(JSON.stringify({ event: "remote_upload_rejected", requestId: res.locals.requestId,
+      code: String((error as NodeJS.ErrnoException)?.code ?? "TRANSFER_FAILED").replace(/[^A-Z0-9_]/g, "").slice(0, 60) }));
     return res.status(500).json({ code: "REMOTE_TRANSFER_FAILED", error: "远程文件传输失败。" });
   }
 
@@ -1654,15 +1751,16 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     let reservation: ReturnType<RemoteWorkerGateway["beginArtifactUpload"]>;
     try {
       const expectedSize = parseRemoteContentLength(req.headers["content-length"]);
-      reservation = remoteWorkers.beginArtifactUpload(
-        jobId,
-        token,
-        decodedRemoteFileName(req.get("x-file-name"), "output.bin"),
-        String(req.get("content-type") ?? "application/octet-stream"),
-        expectedSize,
-      );
+      const slot = req.get("x-delivery-slot");
+      const name = decodedRemoteFileName(req.get("x-file-name"), "output.bin");
+      const mime = String(req.get("content-type") ?? "application/octet-stream");
+      const entry = slot === undefined
+        ? remoteWorkers.beginArtifactUpload(jobId, token, name, mime, expectedSize)
+        : remoteWorkers.results.begin(jobId, token, slot, name, mime, expectedSize);
+      if (entry && !("temporaryPath" in entry)) { req.resume(); return res.status(200).json({ artifact: entry }); }
+      reservation = entry;
       if (!reservation) return res.status(409).json({ code: "REMOTE_TRANSFER_STALE", error: "任务已结束，无法继续上传。" });
-      const received = await streamRemoteUpload(req, reservation.temporaryPath, expectedSize);
+      const received = await streamRemoteUpload(req, reservation.temporaryPath, expectedSize, uploadCapacity);
       const artifact = await remoteWorkers.completeArtifactUpload(reservation, received.size, received.sha256);
       if (!artifact) {
         await remoteWorkers.abortUpload(reservation);
@@ -1692,7 +1790,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
         expectedSize,
       );
       if (!reservation) return res.status(409).json({ code: "REMOTE_TRANSFER_STALE", error: "文件请求已结束，无法继续上传。" });
-      const received = await streamRemoteUpload(req, reservation.temporaryPath, expectedSize);
+      const received = await streamRemoteUpload(req, reservation.temporaryPath, expectedSize, uploadCapacity);
       const artifact = await remoteWorkers.completeFetchedArtifactUpload(reservation, received.size, received.sha256);
       if (!artifact) {
         await remoteWorkers.abortUpload(reservation);
@@ -1907,7 +2005,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       if(action==="phase" || action==="block")workflow=db.workflows.phase(job.id,String(req.body?.phase||""),action==="block");
       else if(action==="suspend") {
         if (req.body?.exclusiveWorkFinished!==true) throw new Error("先确认所有独占写入均已结束");
-        const releases=db.sqlite.prepare("SELECT instance,request_id AS requestId,sha FROM workflow_releases WHERE workflow_id=?").all(workflow.id);
+        const releases=db.sqlite.prepare("SELECT instance,request_id AS requestId,sha FROM workflow_open_releases WHERE workflow_id=?").all(workflow.id);
         if (releases.length) {
           const user=db.getConversation(job.conversation_id)!.user_id;
           if (!isHostRootUser(user)) throw new Error("需要宿主核对发布状态");
@@ -3108,6 +3206,23 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     return project ? res.json({ project: projectView(project) }) : res.status(404).json({ error: "项目不存在。" });
   });
 
+  api.post("/conversations/:id/retry-title", (req, res) => {
+    const session = res.locals.session as SessionRow;
+    if (!isHostRootUser(session.user_id)) return res.sendStatus(403);
+    const conversation = db.getConversationForUser(String(req.params.id), session.user_id);
+    const project = conversation?.project_id && db.getActiveProjectForUser(conversation.project_id, session.user_id);
+    if (!conversation || !project || !workerIdFromExecutor(project.executor_id)) return res.sendStatus(404);
+    const audit = db.getLatestConversationTitleAudit(conversation.id);
+    if (!audit || audit.status !== "failed" || audit.applied || audit.id !== req.body?.failedAuditId
+      || audit.user_id !== session.user_id || audit.project_id !== project.id || audit.executor_id !== project.executor_id
+      || db.listConversationTitleAudits(conversation.id).some((a) => a.applied || a.status === "running")) return res.sendStatus(409);
+    const source = retryableTitleSource(conversation, project, audit.id);
+    if (!source || source.digest !== audit.request_sha256) return res.sendStatus(409);
+    const auditId = scheduleGeneratedConversationTitle(conversation.id, source.first.content, undefined, "remote_import", source.first.id, undefined, audit.id);
+    if (!auditId) return res.sendStatus(409);
+    return res.status(202).json({ auditId });
+  });
+
   api.post("/projects/:id/sync", async (req, res) => {
     const session = res.locals.session as SessionRow;
     if (!isHostRootUser(session.user_id)) return res.status(403).json({ error: "当前账号不能同步远程项目。" });
@@ -3144,7 +3259,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
           scanned += 1;
           if (target && thread.id !== target.codex_thread_id) continue;
           const result = db.importRemoteThread(session.user_id, project.id, project.executor_id, thread, selection);
-          scheduleImportedConversationTitle(result.conversation.id);
+          if (target || result.created || result.importedUserMessages > 0) scheduleImportedConversationTitle(result.conversation.id);
           if (result.created) syncedThreads.push({ id: thread.id, createdAt: thread.createdAt, updatedAt: thread.updatedAt });
           if (target) syncedThread = { id: thread.id, name: thread.name, nameSource: thread.nameSource };
           if (result.created) created += 1;
@@ -3236,12 +3351,20 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       catch { geminiCatalogs.delete(requestedExecutor); }
       if(requestedExecutor===HOST_EXECUTOR_ID){try { const result=await runner.claudeAccounts(session.user_id,{action:'catalog'},requestedExecutor);claudeCatalogs.set(requestedExecutor,result.catalog??null); }catch{claudeCatalogs.delete(requestedExecutor);}}
     }
+    // Catalog RPCs can outlive a selection PUT. conversationAgentSelection
+    // repairs obsolete models in storage, so never give it a pre-RPC row.
+    const currentConversation = requestedConversation
+      ? db.getConversationForUser(requestedConversation.id, session.user_id) : undefined;
+    if (requestedConversation && !currentConversation) return res.status(404).json({ error: "会话不存在。" });
+    if (currentConversation?.project_id !== requestedConversation?.project_id) {
+      return res.status(409).json({ error: "会话已移动，请重新加载模型列表。" });
+    }
     const options = optionsForExecutor(session.user_id, requestedExecutor);
     res.setHeader("Cache-Control", "no-store");
     return res.json({
       ...options,
-      selection: requestedConversation
-        ? conversationAgentSelection(requestedConversation, options)
+      selection: currentConversation
+        ? conversationAgentSelection(currentConversation, options)
         : newConversationAgentSelection(session.user_id, options),
     });
   });
@@ -3299,7 +3422,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
 
   api.get("/user-settings/transcription-provider", (_req, res) => {
     const user = (res.locals.session as SessionRow).user_id;
-    return res.json({ provider: db.getTranscriptionProvider(user, config.transcriptionProvider) });
+    return res.json({ provider: db.getTranscriptionProvider(user, config.transcriptionProvider), available: availableVoiceProviders(config) });
   });
 
   api.put("/user-settings/transcription-provider", (req, res) => {
@@ -3820,36 +3943,29 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     }
   });
 
-  const upload = multer({
-    storage: multer.diskStorage({
-      destination(req, _file, callback) {
-        try {
-          if (availableDiskBytes(true) < config.minimumFreeDiskBytes) throw new Error("磁盘可用空间低于上传安全水位");
-          const session = (req as AuthenticatedRequest).appSession;
-          const conversationId = String(req.params.id);
-          const conversation = session ? db.getConversationForUser(conversationId, session.user_id) : undefined;
-          if (!session || deletingConversations.has(conversationId) || !conversation || conversation.archived_at) throw new Error("会话不存在或已归档");
-          callback(null, path.join(ensureTenantWorkspace(config.tenantRoot, session.user_id, String(req.params.id)), "uploads"));
-        } catch (error) { callback(error as Error, ""); }
-      },
-      filename(_req, file, callback) { callback(null, safeUploadName(file.originalname).diskName); },
-    }),
-    // A normal reader send carries message, quote, voice IDs, model and
-    // reasoning fields; the main composer may add useComposerDraft as well.
-    // Keep this limit above that shared payload so model selection never turns
-    // a valid multipart request into a misleading 413 upload error.
-    limits: { files: 12, fields: 8, fileSize: config.maxUploadFileBytes },
-  });
+  function uploadDirectory(req: Request) {
+    const session = (req as AuthenticatedRequest).appSession;
+    const conversationId = String(req.params.id);
+    const conversation = session ? db.getConversationForUser(conversationId, session.user_id) : undefined;
+    if (!session || deletingConversations.has(conversationId) || !conversation || conversation.archived_at) throw new Error("会话不存在或已归档");
+    return path.join(ensureTenantWorkspace(config.tenantRoot, session.user_id, conversationId), "uploads");
+  }
+  const upload = attachmentUpload(uploadCapacity,uploadDirectory,config.maxUploadFileBytes);
+  const voiceEditUpload = attachmentUpload(uploadCapacity,uploadDirectory,config.maxUploadFileBytes,true);
 
   function uploadCapacityError(userId: string, uploads: Express.Multer.File[]): { status: number; code: string; error: string } | null {
     if (uploads.length === 0) return null;
     const incoming = uploads.reduce((total, file) => total + file.size, 0);
-    if(config.storageLifecycleEnabled && largeStorageWriteBlocked(db.sqlite,[config.dataRoot,config.tenantRoot],incoming))return {status:507,code:'STORAGE_HIGH_WATERMARK',error:'存储正在整理，暂缓新增大文件；文字和小文件仍可使用，请稍后重试。'};
-    if (!isHostRootUser(userId) && db.sumStoredFileBytesForUser(userId) + incoming > config.maxStoredBytesPerUser) {
+    if (!isHostRootUser(userId) && db.sumStoredFileBytesForUser(userId) + db.sumActiveResumableBytesForUser(userId) + incoming > config.maxStoredBytesPerUser) {
       return { status: 413, code: "USER_STORAGE_LIMIT", error: "该账号的文件存储已达到安全上限，请先删除不再需要的文件。" };
     }
-    if (availableDiskBytes(true) < config.minimumFreeDiskBytes) {
-      return { status: 507, code: "DISK_WATERMARK", error: "服务器磁盘可用空间低于安全水位；上传已撤销，现有数据不受影响。" };
+    // These bytes are already reflected in statfs. Only other reservations
+    // and the physical floor remain to be checked at registration.
+    try{uploadCapacity.check(0,incoming>8*1024**2);}
+    catch(e){
+      const problem=uploadCapacityProblem(e);
+      if(!problem){removeUnregisteredUploads(uploads);throw e;}
+      return {status:problem.status,code:problem.code,error:problem.message};
     }
     return null;
   }
@@ -3874,10 +3990,17 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     if (!db.validateVoiceTranscriptions(voiceIds, session.user_id, conversation.id)) {
       return res.status(400).json({ error: "语音转写记录无效、已发送或不属于此会话。" });
     }
+    // A timed-out request can arrive after the next one. Keep the existing
+    // unversioned contract for older clients, and check ownership above.
+    if (req.body.expectedUpdatedAt !== undefined) {
+      const current = db.getComposerDraft(conversation.id) ?? null;
+      if ((current?.updated_at ?? null) !== req.body.expectedUpdatedAt)
+        return res.status(412).json({conflict:true,composerDraft:current});
+    }
     return res.json({ composerDraft: db.saveComposerDraft(conversation.id, content, quoteExcerpt, voiceIds) ?? null });
   });
 
-  api.post("/conversations/:id/draft/files", upload.array("files", 12), (req, res) => {
+  api.post("/conversations/:id/draft/files", upload, (req, res) => {
     const session = res.locals.session as SessionRow;
     const uploaded = (req.files as Express.Multer.File[] | undefined) ?? [];
     const conversation = db.getConversationForUser(String(req.params.id), session.user_id);
@@ -3943,7 +4066,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     next();
   };
 
-  const voiceUpload = multer({
+  const makeVoiceUpload = (files:number) => multer({
     storage: multer.diskStorage({
       destination(_req, _file, callback) {
         if (availableDiskBytes(true) < config.minimumFreeDiskBytes) return callback(new Error("磁盘可用空间低于上传安全水位"), "");
@@ -3954,12 +4077,55 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
         callback(null, `${crypto.randomUUID()}${AUDIO_MIME_EXTENSIONS[mime] ?? ""}`);
       },
     }),
-    limits: { files: 1, fileSize: 30 * 1024 * 1024, fields: 6, fieldSize: 400 * 1024 },
+    limits: { files, fileSize: 30 * 1024 * 1024, fields: 8, fieldSize: 400 * 1024 },
     fileFilter(_req, file, callback) {
       const mime = file.mimetype.toLowerCase().split(";", 1)[0];
       callback(null, Boolean(AUDIO_MIME_EXTENSIONS[mime]));
     },
   });
+
+  const voiceUpload = makeVoiceUpload(1);
+  const voiceMessageUpload = makeVoiceUpload(MAX_VOICE_EDIT_CLIPS).array("audio",MAX_VOICE_EDIT_CLIPS);
+
+  function voiceBatch<T extends Express.Multer.File>(body: Record<string,unknown>, uploaded: T[], edit: boolean) {
+    type Clip = { clientRecordingId: string; insertAt: number; provider?: unknown };
+    const raw = typeof body.message === "string" ? body.message : "";
+    // Textarea offsets refer to LF text. A FormData browser expands LF to
+    // CRLF on the wire. Restore the original code units before validating
+    // carets, hashing a receipt, or moving earlier unresolved clips.
+    const content = edit || body.clips !== undefined || body.insertAt !== undefined
+      ? raw.replace(/\r\n?/g, "\n") : raw.trim().slice(0,100_000);
+    let specs: Clip[];
+    if (body.clips !== undefined) {
+      try { specs=JSON.parse(String(body.clips)); }
+      catch { throw new VoiceSubmissionError("录音列表无效。",400); }
+    } else {
+      specs=[{clientRecordingId:String(body.clientRecordingId ?? ""), provider:body.provider,
+        insertAt:!edit && body.insertAt === undefined ? content.length : Number(body.insertAt)}];
+    }
+    if (!Array.isArray(specs) || !specs.length || specs.length > MAX_VOICE_EDIT_CLIPS ||
+        (edit ? uploaded.length < specs.length : uploaded.length !== specs.length))
+      throw new VoiceSubmissionError("请核对录音数量。",400);
+    const audio = uploaded.slice(0,specs.length);
+    const clips = specs.map((item, i) => {
+      const file = audio[i];
+      const mimeType = file.mimetype.toLowerCase().split(";",1)[0];
+      const extension = AUDIO_MIME_EXTENSIONS[mimeType];
+      if (!file.size || !extension || path.extname(file.filename) !== extension
+          || typeof item?.clientRecordingId !== "string" || !Number.isSafeInteger(item.insertAt)
+          || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(item.clientRecordingId))
+        throw new VoiceSubmissionError("录音格式、标识或位置无效，请重试。",400);
+      if (file.size > 30 * 1024 * 1024) throw new VoiceSubmissionError("单段录音超过 30 MiB。",413);
+      return { recordingId:item.clientRecordingId, insertAt:item.insertAt, filePath:file.path,
+        mimeType, provider:checkedVoiceProvider(config,item.provider) };
+    });
+    // Original uploads coexist with the persisted recordings until commit.
+    // Check the whole batch before copying. The common error handler retains
+    // the precise upload capacity code for clients that can retry.
+    uploadCapacity.check(audio.reduce((total,f)=>total+f.size,0),true);
+    return { audio, attachments:uploaded.slice(specs.length),
+      submission:{ ...clips[0], additionalClips:clips.slice(1), content } };
+  }
 
   const transcriptionLimiter = rateLimit({
     windowMs: 60 * 1000,
@@ -3970,28 +4136,33 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     message: { error: "语音识别请求过于频繁，请稍后再试。" },
   });
 
-  api.post("/conversations/:id/voice-messages", transcriptionLimiter, voiceRequestTiming, voiceUpload.single("audio"), (req, res) => {
-    const file = req.file;
+  api.post("/conversations/:id/voice-messages", transcriptionLimiter, voiceRequestTiming, voiceMessageUpload, (req, res) => {
+    const uploaded = (req.files ?? []) as Express.Multer.File[];
+    req.file = uploaded[0];
     res.locals.voiceTiming?.("upload_received");
-    if (!file) return res.status(400).json({ error: "没有收到可识别的录音。" });
+    if (!uploaded.length) return res.status(400).json({ error: "没有收到可识别的录音。" });
     try {
       const session = res.locals.session as SessionRow;
       const conversation = db.getConversationForUser(String(req.params.id), session.user_id);
       if (!conversation) return res.status(404).json({ error: "会话不存在。" });
       if (conversation.archived_at || (!config.storageLifecycleEnabled && conversation.cold_storage_state !== "local") || deletingConversations.has(conversation.id)) return res.status(409).json({ error: "请恢复会话后再发送。" });
-      const recordingId = String(req.body?.clientRecordingId ?? "");
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(recordingId)) return res.status(400).json({ error: "录音 ID 无效。" });
-      const pendingPrompt = voiceSubmissions.accept({ conversation, recordingId, filePath: file.path, mimeType: file.mimetype.split(";", 1)[0]!,
-        content: typeof req.body?.message === "string" ? req.body.message.trim().slice(0, 100_000) : "",
+      const {submission}=voiceBatch(req.body,uploaded,false);
+      let replay = false;
+      const pendingPrompt = voiceSubmissions.accept({ conversation, ...submission,
+        draftReceipt:req.body?.draftReceipt, onReplay:()=>{replay=true;},
         quote: submittedQuoteExcerpt(req.body?.quoteExcerpt), selection: conversationAgentSelection(conversation),
         voiceIds: submittedVoiceTranscriptionIds(req.body?.voiceTranscriptionIds), maximumBytes: maximumStoredBytesForUser(session.user_id) });
       db.touchConversationActivity(conversation.id);
-      res.status(202).json({ accepted: true, pendingPrompt });
+      res.status(202).json({ accepted: true, pendingPrompt, ...(replay ? {replay:true,composerDraft:db.getComposerDraft(conversation.id)??null} : {}) });
       scheduleBackground("voice_submission", () => voiceSubmissions.pump());
     } catch (error) {
-      if (error instanceof VoiceSubmissionError) return res.status(error.status).json({ error: error.message });
+      if (error instanceof VoiceSubmissionError || error instanceof TranscriptionError) {
+        if (error.status === 412) return res.status(412).json({error:error.message,code:"DRAFT_CHANGED",
+          composerDraft:db.getComposerDraft(String(req.params.id))??null});
+        return res.status(error.status).json({error:error.message});
+      }
       throw error;
-    } finally { fs.rmSync(file.path, { force: true }); }
+    } finally { removeUnregisteredUploads(uploaded); }
   });
 
   api.post("/conversations/:id/pending-prompts/:promptId/retry-voice", (req, res) => {
@@ -4000,7 +4171,20 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     const pending = db.getPendingPromptForUser(String(req.params.promptId), session.user_id);
     if (!conversation || !pending || pending.conversation_id !== conversation.id) return res.status(404).json({ error: "语音消息不存在。" });
     if (conversation.archived_at || (!config.storageLifecycleEnabled && conversation.cold_storage_state !== "local")) return res.status(409).json({ error: "请恢复会话后再重试。" });
-    if (!voiceSubmissions.retry(session.user_id, pending.id)) return res.status(409).json({ error: "语音状态已变化，请刷新后重试。" });
+    const { submissionId, retryVersion } = req.body ?? {};
+    if ((submissionId !== undefined && typeof submissionId !== "string") ||
+        (retryVersion !== undefined && !(Number.isSafeInteger(retryVersion) && retryVersion >= 0)))
+      return res.status(400).json({ error: "语音重试标识无效。" });
+    let provider: TranscriptionProvider | undefined;
+    try { provider = checkedVoiceProvider(config, req.body?.provider); }
+    catch (error) {
+      if (error instanceof TranscriptionError) return res.status(error.status).json({ error: error.message });
+      throw error;
+    }
+    if (provider && (!submissionId || retryVersion === undefined))
+      return res.status(409).json({ error: "请先核对要切换的录音。" });
+    if (!voiceSubmissions.retry(session.user_id, pending.id, provider, submissionId, retryVersion))
+      return res.status(409).json({ error: "语音状态已变化，请核对当前转写结果。" });
     res.status(202).json({ accepted: true });
     scheduleBackground("voice_submission_retry", () => voiceSubmissions.pump());
   });
@@ -4034,17 +4218,35 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     }
   });
 
+  // Progress belongs to the authenticated uploader. Return neither the
+  // transcript nor the recording, context, upstream payload or another user.
+  api.get("/transcriptions/:recordingId/progress", (req, res) => {
+    const id = String(req.params.recordingId);
+    res.setHeader("Cache-Control", "private, no-store");
+    const user = (res.locals.session as SessionRow).user_id;
+    const receipt = /^[a-f0-9-]{36}$/i.test(id) ? db.getVoiceTranscriptionReceipt(user, id) : undefined;
+    if (!receipt || receipt.purpose !== "composer") return res.json({ state: "unknown" });
+    return res.json({ state: receipt.state, provider: receipt.provider,
+      retry: receipt.state === "processing" ? readVoiceRetry(receipt.retry_json) ?? null : null });
+  });
+
   api.post("/transcriptions", transcriptionLimiter, voiceRequestTiming, voiceUpload.single("audio"), async (req, res) => {
     const file = req.file;
     res.locals.voiceTiming?.("upload_received");
     if (!file) return res.status(400).json({ error: "没有收到可识别的录音，请重新录制。" });
     let persistedAudio: PersistedVoiceRecording | undefined;
+    let activeProvider: TranscriptionProvider | undefined;
+    let allowSwitch = false;
     try {
       const session = res.locals.session as SessionRow;
       const clientRecordingId = typeof req.body?.clientRecordingId === "string" ? req.body.clientRecordingId.trim() : "";
       if (clientRecordingId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientRecordingId)) {
         return res.status(400).json({ error: "语音录音 ID 无效，请重新录音。" });
       }
+      const requestId = req.body?.requestId;
+      if (requestId !== undefined && (typeof requestId !== "string" || !clientRecordingId ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)))
+        return res.status(400).json({ error: "语音请求 ID 无效。" });
       const audioBytes = fs.statSync(file.path).size;
       const audioSha256 = sha256File(file.path);
       const conversationId = typeof req.body?.conversationId === "string" ? req.body.conversationId.trim() : "";
@@ -4053,18 +4255,59 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       const projectId = typeof req.body?.projectId === "string" ? req.body.projectId.trim() : "";
       const project = projectId ? db.getActiveProjectForUser(projectId, session.user_id) : undefined;
       if (projectId && !project) return res.status(404).json({ error: "项目不存在。" });
+      const purpose = req.body?.purpose === "search" ? "search" : "composer";
+      const lexiconProjectId = conversation?.project_id ?? project?.id ?? null;
+      const receipt = clientRecordingId ? db.getVoiceTranscriptionReceipt(session.user_id, clientRecordingId) : undefined;
+      if (clientRecordingId) {
+        const existing = db.getVoiceTranscriptionByClientRecordingId(session.user_id, clientRecordingId);
+        if ((existing?.conversation_id && existing.conversation_id !== conversationId)
+            || (existing?.project_id && existing.project_id !== lexiconProjectId)
+            || (receipt?.conversation_id && receipt.conversation_id !== conversationId)
+            || (receipt?.project_id && receipt.project_id !== lexiconProjectId)
+            || (receipt?.purpose && receipt.purpose !== purpose))
+          return res.status(409).json({ error: "同一录音 ID 已用于其他会话、项目或用途。" });
+        if (existing) {
+          if (existing.audio_bytes !== audioBytes || existing.audio_sha256 !== audioSha256) return res.status(409).json({ error: "同一录音 ID 对应了不同音频内容。" });
+          return res.json({ text: existing.raw_text, transcriptionId: existing.id });
+        }
+        if (receipt && (receipt.audio_bytes !== audioBytes || receipt.audio_sha256 !== audioSha256)) return res.status(409).json({ error: "同一录音 ID 对应了不同音频内容。" });
+        const queuedVoice = voiceSubmissions.get(session.user_id, clientRecordingId);
+        if (queuedVoice) {
+          if (conversationId && queuedVoice.conversation_id !== conversationId)
+            return res.status(409).json({ error: "同一录音 ID 已用于其他会话。" });
+          const queuedAudio = JSON.parse(queuedVoice.audio_json) as PersistedVoiceRecording;
+          if (queuedAudio.bytes !== audioBytes || queuedAudio.sha256 !== audioSha256) return res.status(409).json({ error: "同一录音 ID 对应了不同音频内容。" });
+          // Send can reach the server just before the original upload handler.
+          // Let the durable queue own that race instead of starting a second ASR.
+          // Return immediately. Unrelated recordings may still be retrying.
+          scheduleBackground("voice_handoff_recovery", () => voiceSubmissions.pump());
+          return res.status(409).json({ error: "录音已交给待发送队列，请在队列中查看或重试。" });
+        }
+        if (receipt?.state === "processing") {
+          if (req.body?.provider !== undefined && req.body.provider !== receipt.provider)
+            return res.status(409).json({ error: "这段录音正在转写，请先等待转写结果。" });
+          activeProvider = receipt.provider ?? undefined;
+          allowSwitch = !!receipt.can_switch;
+          const pending = voiceTranscriptionInFlight.get(`${session.user_id}:${clientRecordingId}`);
+          if (pending) return res.json(await pending.pending);
+          return res.status(409).json({ error: "这段语音正在识别，请稍后重试。" });
+        }
+      }
+      const { provider, isolatedSwitch } = directVoiceProvider(config,
+        db.getTranscriptionProvider(session.user_id, config.transcriptionProvider), req.body?.provider, receipt, purpose);
+      activeProvider = provider;
+      allowSwitch = !!clientRecordingId && purpose === "composer" && receipt?.can_switch !== 0;
       let attachmentNames: string[] = [];
       try {
         const parsed = JSON.parse(typeof req.body?.attachmentNames === "string" ? req.body.attachmentNames : "[]");
         if (Array.isArray(parsed)) attachmentNames = parsed.filter((value): value is string => typeof value === "string").slice(0, 12);
       } catch {}
-      const recentMessages = conversation
+      const recentMessages = !isolatedSwitch && conversation
         ? db.listMessages(conversation.id).slice(-10).map((message) => ({ role: message.role, content: message.content }))
         : [];
-      const lexiconProjectId = conversation?.project_id ?? project?.id ?? null;
-      const lexiconSelection = db.selectVoiceLexiconTerms(session.user_id, lexiconProjectId, config.voiceLexiconMaxTerms);
-      const selectedLexicon = formatVoiceLexiconTerms(lexiconSelection.terms);
-      const attachments = conversation ? (() => {
+      const lexiconSelection = isolatedSwitch ? undefined : db.selectVoiceLexiconTerms(session.user_id, lexiconProjectId, config.voiceLexiconMaxTerms);
+      const selectedLexicon = lexiconSelection ? formatVoiceLexiconTerms(lexiconSelection.terms) : { lines: [], ids: [] };
+      const attachments = !isolatedSwitch && conversation ? (() => {
         const workspace = ensureTenantWorkspace(config.tenantRoot, session.user_id, conversation.id);
         const available = db.listFiles(conversation.id).filter((candidate) => candidate.kind === "upload").reverse();
         const used = new Set<string>();
@@ -4079,21 +4322,27 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
           } catch { return []; }
         });
       })() : [];
-      const runTranscription = async (): Promise<{ text: string; transcriptionId: string }> => {
+      const controller = new AbortController();
+      const runTranscription = async (claim?: { attempts: number; retry_json: string | null }): Promise<{ text: string; transcriptionId: string }> => {
         try {
-          let usageSeconds: number | undefined;
-          const provider = db.getTranscriptionProvider(session.user_id, config.transcriptionProvider);
-          const text = await transcription.transcribe(file.filename, {
-            purpose: req.body?.purpose === "search" ? "search" : "composer",
+          const retryFrom = readVoiceRetry(claim?.retry_json);
+          if (claim?.retry_json && !retryFrom) throw new TranscriptionError("重试进度异常，请手动重试。", 409);
+          const onRetry = purpose === "composer" ? (progress: VoiceRetryProgress) => {
+            if (claim) voiceSubmissions.draftRetry(session.user_id, clientRecordingId, provider, progress, isolatedSwitch, claim.attempts);
+          } : undefined;
+          const audit = createTranscriptionAudit(config, provider, session.user_id, purpose, selectedLexicon);
+          const text = await transcription.transcribe(file.filename, isolatedSwitch ? { purpose } : {
+            purpose,
             draftText: typeof req.body?.draftText === "string" ? req.body.draftText : "",
             attachmentNames,
             attachments,
             recentMessages,
             projectTitle: lexiconProjectId ? db.getActiveProjectForUser(lexiconProjectId, session.user_id)?.name : undefined,
-            keywordSelection: lexiconSelection.diagnostics,
+            keywordSelection: lexiconSelection?.diagnostics,
             excludedTerms: db.suppressedVoiceLexiconTerms(session.user_id, lexiconProjectId),
             personalizedTerms: ["Codex Web", ...selectedLexicon.lines],
-          }, { provider, onUsage: seconds => { usageSeconds = seconds; } });
+          }, { ...audit.options, isolatedSwitch, onRetry, retryFrom, signal: controller.signal });
+          controller.signal.throwIfAborted();
           const transcriptionId = newId();
           persistedAudio = persistVoiceRecording({
             dataRoot: config.dataRoot,
@@ -4102,50 +4351,41 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
             transcriptionId,
             mimeType: file.mimetype.toLowerCase().split(";", 1)[0] ?? "application/octet-stream",
           });
-          db.createVoiceTranscription({
-            id: transcriptionId, userId: session.user_id, clientRecordingId: clientRecordingId || null,
-            conversationId: conversation?.id ?? null, projectId: conversation?.project_id ?? null, rawText: text,
-            ...transcriptionIdentity(config, provider), usageSeconds, selectedTermIds: selectedLexicon.ids, audio: persistedAudio,
-          });
-          if (clientRecordingId) db.updateVoiceTranscriptionReceipt({ userId: session.user_id, clientRecordingId, state: "succeeded", transcriptionId });
+          db.sqlite.exec("BEGIN IMMEDIATE");
+          try {
+            db.createVoiceTranscription({
+              id: transcriptionId, userId: session.user_id, clientRecordingId: clientRecordingId || null,
+              conversationId: conversation?.id ?? null, projectId: conversation?.project_id ?? null, rawText: text,
+              ...audit.record(), audio: persistedAudio,
+            });
+            if (clientRecordingId) db.updateVoiceTranscriptionReceipt({ userId: session.user_id, clientRecordingId, state: "succeeded", transcriptionId, expectedAttempt: claim?.attempts });
+            db.sqlite.exec("COMMIT");
+            persistedAudio = undefined;
+          } catch (error) { db.sqlite.exec("ROLLBACK"); throw error; }
           return { text, transcriptionId };
         } catch (error) {
-          if (clientRecordingId) db.updateVoiceTranscriptionReceipt({ userId: session.user_id, clientRecordingId, state: "failed", error: error instanceof Error ? error.message : "语音识别失败" });
+          if (clientRecordingId) db.updateVoiceTranscriptionReceipt({ userId: session.user_id, clientRecordingId, state: "failed", expectedAttempt: claim?.attempts,
+            canSwitch: !(error instanceof TranscriptionError) || error.canSwitch, error: error instanceof Error ? error.message : "语音识别失败" });
           throw error;
         }
       };
       if (!clientRecordingId) return res.json(await runTranscription());
-      const existing = db.getVoiceTranscriptionByClientRecordingId(session.user_id, clientRecordingId);
-      if (existing) {
-        if (existing.audio_bytes !== audioBytes || existing.audio_sha256 !== audioSha256) return res.status(409).json({ error: "同一录音 ID 对应了不同音频内容。" });
-        return res.json({ text: existing.raw_text, transcriptionId: existing.id });
+      const claimed = db.claimVoiceTranscriptionReceipt({ userId: session.user_id, clientRecordingId, audioSha256, audioBytes,
+        provider, isolatedSwitch, conversationId: conversation?.id ?? null, projectId: lexiconProjectId, purpose, requestId });
+      if (claimed.state === "failed") {
+        // A browser can replay an identical POST on a stale keep-alive
+        // connection before the first byte of the response reaches it.
+        return res.status(503).json({ error: claimed.last_error || "上次转写未成功，请手动重试。",
+          provider: claimed.provider, canSwitch: !!claimed.can_switch });
       }
-      const receipt = db.getVoiceTranscriptionReceipt(session.user_id, clientRecordingId);
-      if (receipt && (receipt.audio_bytes !== audioBytes || receipt.audio_sha256 !== audioSha256)) return res.status(409).json({ error: "同一录音 ID 对应了不同音频内容。" });
-      const queuedVoice = voiceSubmissions.get(session.user_id, clientRecordingId);
-      if (queuedVoice) {
-        const queuedAudio = JSON.parse(queuedVoice.audio_json) as PersistedVoiceRecording;
-        if (queuedAudio.bytes !== audioBytes || queuedAudio.sha256 !== audioSha256) return res.status(409).json({ error: "同一录音 ID 对应了不同音频内容。" });
-        // Send can reach the server just before the original upload handler.
-        // Let the durable queue own that race instead of starting a second ASR.
-        await voiceSubmissions.pump();
+      if (claimed.state === "succeeded") {
         const completed = db.getVoiceTranscriptionByClientRecordingId(session.user_id, clientRecordingId);
         if (completed) return res.json({ text: completed.raw_text, transcriptionId: completed.id });
-        return res.status(409).json({ error: "录音已交给待发送队列，请在队列中查看或重试。" });
-      }
-      if (receipt?.state === "processing") {
-        const pending = voiceTranscriptionInFlight.get(`${session.user_id}:${clientRecordingId}`);
-        if (pending) return res.json(await pending);
-        return res.status(409).json({ error: "这段语音正在识别，请稍后重试。" });
-      }
-      const claimed = db.claimVoiceTranscriptionReceipt({ userId: session.user_id, clientRecordingId, audioSha256, audioBytes });
-      if (claimed.state === "succeeded" && claimed.transcription_id) {
-        const completed = db.getVoiceTranscriptionByClientRecordingId(session.user_id, clientRecordingId);
-        if (completed) return res.json({ text: completed.raw_text, transcriptionId: completed.id });
+        return res.status(409).json({ error: "已收到这段录音的转写回执，请核对原会话。" });
       }
       const key = `${session.user_id}:${clientRecordingId}`;
-      const pending = runTranscription();
-      voiceTranscriptionInFlight.set(key, pending);
+      const pending = runTranscription(claimed);
+      voiceTranscriptionInFlight.set(key, { pending, controller });
       try { return res.json(await pending); }
       finally { voiceTranscriptionInFlight.delete(key); }
     } catch (error) {
@@ -4153,13 +4393,14 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
         try { removePersistedVoiceRecording(config.dataRoot, persistedAudio.relativePath); } catch {}
       }
       const status = error instanceof TranscriptionError ? error.status : error instanceof Error && error.message.includes("同一录音 ID") ? 409 : 502;
-      return res.status(status).json({ error: error instanceof Error ? error.message : "语音识别失败，请重试。" });
+      return res.status(status).json({ error: error instanceof Error ? error.message : "语音识别失败，请重试。",
+        provider: activeProvider, canSwitch: allowSwitch && (!(error instanceof TranscriptionError) || error.canSwitch) });
     } finally {
       try { fs.rmSync(file.path, { force: true }); } catch {}
     }
   });
 
-  api.post("/conversations/:id/messages", upload.array("files", 12), async (req, res) => {
+  api.post("/conversations/:id/messages", upload, async (req, res) => {
     const session = res.locals.session as SessionRow;
     const uploaded = (req.files as Express.Multer.File[] | undefined) ?? [];
     const conversation = db.getConversationForUser(String(req.params.id), session.user_id);
@@ -4173,11 +4414,23 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     const prompt = typeof req.body?.message === "string" ? req.body.message.trim().slice(0, 100_000) : "";
     const quoteExcerpt = submittedQuoteExcerpt(req.body?.quoteExcerpt);
     const useComposerDraft = req.body?.useComposerDraft === "true";
+    const receipt = conversationInputReceipt(db, session.user_id, conversation.id, req.body?.requestId, {
+      content: prompt, quote: quoteExcerpt, useComposerDraft, draftReceipt: req.body?.draftReceipt,
+      voiceIds: submittedVoiceTranscriptionIds(req.body?.voiceTranscriptionIds), model: req.body?.model,
+      effort: req.body?.reasoningEffort, files: uploaded,
+    });
+    if (receipt.error || receipt.replay) {
+      removeUnregisteredUploads(uploaded);
+      if (receipt.error) return res.status(409).json({ error: receipt.error });
+      const prior = receipt.replay!;
+      return res.status(202).json({ replay: true, queued: true, job: prior.job, message: prior.message,
+        pendingPrompt: prior.pending ? publicVoicePending(db, prior.pending) : undefined, ...maintenanceQueueMetadata() });
+    }
     const voiceTranscriptionIds = [...new Set([
       ...(useComposerDraft ? db.getComposerDraftVoiceTranscriptionIds(conversation.id) : []),
       ...submittedVoiceTranscriptionIds(req.body?.voiceTranscriptionIds),
     ])].slice(-20);
-    if (voiceTranscriptionIds.length > 0 && !db.validateVoiceTranscriptions(voiceTranscriptionIds, session.user_id)) {
+    if (voiceTranscriptionIds.length > 0 && !db.canSubmitVoiceTranscriptions(voiceTranscriptionIds, session.user_id, conversation)) {
       removeUnregisteredUploads(uploaded);
       return res.status(400).json({ error: "语音转写记录无效或已经发送。" });
     }
@@ -4186,6 +4439,12 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       return res.status(400).json({ error: "服务器草稿附件无需重复上传。" });
     }
     const composerDraft = useComposerDraft ? db.getComposerDraft(conversation.id) : undefined;
+    if (useComposerDraft && req.body?.draftReceipt !== undefined && (!composerDraft
+        || !matchesDraftReceipt(req.body.draftReceipt,composerDraft)
+        || composerDraft.content.trim() !== prompt || (composerDraft.quote_excerpt??"") !== (quoteExcerpt??""))) {
+      return res.status(412).json({code:"DRAFT_CHANGED",composerDraft:composerDraft??null,
+        error:"草稿或附件已变化，本次没有发送。请核对草稿和待发送队列。"});
+    }
     const attachmentCount = uploaded.length + (composerDraft?.files.length ?? 0);
     if (!prompt && !quoteExcerpt && attachmentCount === 0) return res.status(400).json({ error: "请输入内容、添加引用或上传文件。" });
     let selection: AgentSelection;
@@ -4203,13 +4462,18 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       removeUnregisteredUploads(uploaded);
       return res.status(400).json({ error: error instanceof Error ? error.message : "模型选项无效。" });
     }
+    const accepted = (sourceId: string, pending: boolean) => {
+      attachVoiceTranscriptions(voiceTranscriptionIds, session, conversation.id,
+        pending ? { pendingPromptId: sourceId } : { messageId: sourceId });
+      receipt.record?.(sourceId);
+    };
     const editingPrompt = db.listPendingPrompts(conversation.id, "editing")[0];
 
     if (useComposerDraft && editingPrompt) return res.status(409).json({ error: "请先完成或取消正在编辑的待发送任务。" });
 
 
     if (editingPrompt) {
-      if (editingPrompt.content.trim() || editingPrompt.quote_excerpt) {
+      if (editingPrompt.voice_editor || editingPrompt.content.trim() || editingPrompt.quote_excerpt) {
         removeUnregisteredUploads(uploaded);
         return res.status(409).json({ error: "请先完成或取消正在编辑的待发送任务。" });
       }
@@ -4222,36 +4486,47 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       try {
         updated = db.updatePendingPromptWithFiles({
           id: editingPrompt.id, expectedUpdatedAt: editingPrompt.updated_at, content: prompt, quoteExcerpt,
-          selection, nextStatus: "queued", newFiles: rows,
+          selection, nextStatus: "queued", newFiles: rows, accepted: () => accepted(editingPrompt.id, true),
           userId: session.user_id, maximumStoredBytes: maximumStoredBytesForUser(session.user_id),
         });
       } catch (error) { removeUnregisteredUploads(uploaded); throw error; }
       if (!updated) { removeUnregisteredUploads(uploaded); return res.status(409).json({ error: "等待指令的文件状态已经变化，请刷新后重试。" }); }
-      attachVoiceTranscriptions(voiceTranscriptionIds, session, conversation.id, { pendingPromptId: updated.id });
       if (config.queueAutoStart) await pumpQueue();
       return res.status(202).json({ pendingPrompt: db.getPendingPrompt(updated.id) ?? null, queued: true, ...maintenanceQueueMetadata() });
     }
 
     if (conversation.external_status === "running"
+      || db.sqlite.prepare("SELECT 1 FROM jobs WHERE conversation_id=? AND status='delivering'").get(conversation.id)
       || db.listActiveJobsForConversation(conversation.id).length > 0
       || db.listPendingPrompts(conversation.id).length > 0
       || db.getActiveWakePlan(conversation.id)) {
+      const pendingId = newId();
       if (useComposerDraft) {
-        const pendingPrompt = db.materializeComposerDraftAsPending(newId(), conversation.id, prompt, selection, quoteExcerpt);
-        attachVoiceTranscriptions(voiceTranscriptionIds, session, conversation.id, { pendingPromptId: pendingPrompt.id });
+        const pendingPrompt = db.materializeComposerDraftAsPending(pendingId, conversation.id, prompt, selection, quoteExcerpt,
+          "queued", () => accepted(pendingId, true));
+        if (config.queueAutoStart) scheduleQueuePump();
         return res.status(202).json({ pendingPrompt, queued: true, externalRunning: conversation.external_status === "running", guidance: conversation.external_status === "running" ? "任务正在本机客户端中执行；再次刷新项目确认空闲后，新指令会自动开始。" : undefined, ...maintenanceQueueMetadata() });
       }
-      const pendingPrompt = db.createPendingPrompt(newId(), conversation.id, prompt, selection, quoteExcerpt);
-      registerPendingUploads(session.user_id, conversation.id, pendingPrompt.id, uploaded);
-      attachVoiceTranscriptions(voiceTranscriptionIds, session, conversation.id, { pendingPromptId: pendingPrompt.id });
-      return res.status(202).json({ pendingPrompt: db.getPendingPrompt(pendingPrompt.id), queued: true, externalRunning: conversation.external_status === "running", guidance: conversation.external_status === "running" ? "任务正在本机客户端中执行；再次刷新项目确认空闲后，新指令会自动开始。" : undefined, ...maintenanceQueueMetadata() });
+      try {
+        db.sqlite.exec("BEGIN IMMEDIATE");
+        db.createPendingPrompt(pendingId, conversation.id, prompt, selection, quoteExcerpt);
+        registerPendingUploads(session.user_id, conversation.id, pendingId, uploaded);
+        accepted(pendingId, true);
+        db.sqlite.exec("COMMIT");
+      } catch (error) {
+        if (db.sqlite.isTransaction) db.sqlite.exec("ROLLBACK");
+        removeUnregisteredUploads(uploaded);
+        throw error;
+      }
+      if (config.queueAutoStart) scheduleQueuePump();
+      return res.status(202).json({ pendingPrompt: db.getPendingPrompt(pendingId), queued: true, externalRunning: conversation.external_status === "running", guidance: conversation.external_status === "running" ? "任务正在本机客户端中执行；再次刷新项目确认空闲后，新指令会自动开始。" : undefined, ...maintenanceQueueMetadata() });
     }
 
     const messageId = newId();
     const createdAt = new Date().toISOString();
     if (useComposerDraft) {
-      const job = db.materializeComposerDraftAsJob(messageId, newId(), conversation.id, prompt, selection, quoteExcerpt);
-      attachVoiceTranscriptions(voiceTranscriptionIds, session, conversation.id, { messageId });
+      const job = db.materializeComposerDraftAsJob(messageId, newId(), conversation.id, prompt, selection, quoteExcerpt,
+        () => accepted(messageId, false));
       scheduleConversationTitle(conversation.id, messageId, prompt, job.id);
       const queuePosition = db.getQueuePosition(job.id) ?? 1;
       publishQueuePositions();
@@ -4267,9 +4542,9 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
         size: file.size, kind: "upload" as const, created_at: createdAt,
     }));
     let job: JobRow;
-    try { job = db.createJobWithMessageAndFiles(newId(), userMessage, fileRows, selection, session.user_id, maximumStoredBytesForUser(session.user_id)); }
+    try { job = db.createJobWithMessageAndFiles(newId(), userMessage, fileRows, selection, session.user_id,
+      maximumStoredBytesForUser(session.user_id), undefined, () => accepted(messageId, false)); }
     catch (error) { removeUnregisteredUploads(uploaded); throw error; }
-    attachVoiceTranscriptions(voiceTranscriptionIds, session, conversation.id, { messageId });
     scheduleConversationTitle(conversation.id, messageId, prompt, job.id);
     const queuePosition = db.getQueuePosition(job.id) ?? 1;
     publishQueuePositions();
@@ -4288,15 +4563,54 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "调整顺序失败。" }); }
   });
 
-  const claudeSteersInFlight = new Set<string>();
-  const geminiSteersInFlight = new Set<string>();
+  const legacySteersInFlight = new Set<string>();
   api.use('/conversations/:id/pending-prompts/:promptId', (req, res, next) => {
     const session = res.locals.session as SessionRow;
     const id = String(req.params.promptId);
-    if ((claudeSteersInFlight.has(id) || geminiSteersInFlight.has(id)) && db.getPendingPromptForUser(id, session.user_id)) {
+    if (legacySteersInFlight.has(id) && db.getPendingPromptForUser(id, session.user_id)) {
       return res.status(409).json({ error: '正在发送引导，请等待发送结果后再编辑或重发。' });
     }
     next();
+  });
+
+  api.post("/conversations/:id/pending-prompts/:promptId/voice-edit", transcriptionLimiter, voiceEditUpload, (req, res) => {
+    const session = res.locals.session as SessionRow;
+    const uploaded = (req.files ?? []) as (Express.Multer.File & {sha256:string})[];
+    let cleanup: Express.Multer.File[] = uploaded;
+    try {
+      const conversation = db.getConversationForUser(String(req.params.id),session.user_id);
+      const pendingId = String(req.params.promptId);
+      if (!conversation || deletingConversations.has(conversation.id) || conversation.archived_at ||
+          (!config.storageLifecycleEnabled && conversation.cold_storage_state !== "local"))
+        return res.status(409).json({error:"请恢复会话后再编辑。"});
+      if (isVoicePending(db,pendingId)) return res.status(409).json({error:"请通过新消息或语音补充要求。"});
+      const {submission,audio,attachments}=voiceBatch(req.body,uploaded,true);
+      let removeFileIds: string[];
+      try {
+        removeFileIds=JSON.parse(req.body.removedFileIds ?? "[]");
+        if (!Array.isArray(removeFileIds) || removeFileIds.length>12 || removeFileIds.some(id=>typeof id!=="string")) throw Error();
+      } catch { return res.status(400).json({error:"待移除附件列表无效。"}); }
+      const result = voiceSubmissions.acceptEdit({
+        conversation,pendingId,...submission,expectedUpdatedAt:String(req.body.expectedUpdatedAt ?? ""),
+        quote:submittedQuoteExcerpt(req.body.quoteExcerpt), voiceIds:submittedVoiceTranscriptionIds(req.body.voiceTranscriptionIds),
+        maximumBytes:maximumStoredBytesForUser(session.user_id),files:pendingUploadRows(conversation.id,pendingId,attachments),
+        fileHashes:attachments.map(file=>file.sha256),removeFileIds,
+      });
+      if (!result.replay) {
+        cleanup=audio;
+        const workspace=ensureTenantWorkspace(config.tenantRoot,session.user_id,conversation.id);
+        for (const file of result.removed) {
+          try { fs.rmSync(resolveInside(workspace,file.relative_path),{force:true}); } catch {}
+          db.deleteCompletedResumableUploadForFile(file.id);
+        }
+        db.touchConversationActivity(conversation.id);
+      }
+      res.status(202).json({accepted:true,pendingPrompt:result.pendingPrompt,...(result.replay?{replay:true}:{})});
+      scheduleBackground("pending_voice_edit", () => voiceSubmissions.pump());
+    } catch(error) {
+      if(error instanceof VoiceSubmissionError || error instanceof TranscriptionError)return res.status(error.status).json({error:error.message});
+      throw error;
+    } finally { removeUnregisteredUploads(cleanup); }
   });
 
   api.post("/conversations/:id/pending-prompts/:promptId/edit", (req, res) => {
@@ -4310,7 +4624,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     if (db.listPendingPrompts(conversation.id, "editing").length > 0) return res.status(409).json({ error: "请先完成或取消正在编辑的待发送任务。" });
     if(isVoicePending(db,prompt.id))return res.status(409).json({error:"请通过新消息或语音补充要求。"});
     const editingPrompt = db.beginEditingPendingPrompt(prompt.id);
-    if (editingPrompt && (prompt.steer_state || prompt.voiceSubmission?.steer_state)) scheduleBackground("voice_after_edit", () => voiceSubmissions.pump());
+    if (editingPrompt && (prompt.steer_state || prompt.voiceSubmission?.slot_at)) scheduleBackground("voice_after_edit", () => voiceSubmissions.pump());
     return editingPrompt ? res.json({ editingPrompt }) : res.status(409).json({ error: "待发送队列已经变化，请刷新后重试。" });
   });
 
@@ -4322,15 +4636,18 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     db.touchConversationActivity(conversation.id);
     const prompt = db.getPendingPromptForUser(String(req.params.promptId), session.user_id);
     if (!prompt || prompt.conversation_id !== conversation.id) return res.status(404).json({ error: "待发送任务不存在。" });
-    if (!prompt.content.trim() && !prompt.quote_excerpt && !prompt.files.length) return res.status(409).json({ error: "请输入内容、添加引用或上传文件。" });
+    if (req.body?.expectedUpdatedAt !== undefined && req.body.expectedUpdatedAt !== prompt.updated_at) {
+      return res.status(409).json({ error: "任务已在其他页面更新，请核对最新内容后再操作。" });
+    }
+    if (!prompt.voice_editor && !prompt.content.trim() && !prompt.quote_excerpt && !prompt.files.length) return res.status(409).json({ error: "请输入内容、添加引用或上传文件。" });
     const restored = db.restorePendingPrompt(prompt.id);
     if (!restored) return res.status(409).json({ error: "该任务当前不在编辑状态。" });
     if (config.queueAutoStart) await pumpQueue();
     const pending = db.getPendingPrompt(prompt.id);
-    return res.json({ pendingPrompt: pending ? publicVoicePending(db, pending) : null, activeJob: db.getActiveJobForConversation(conversation.id) ?? null, queued: true, ...maintenanceQueueMetadata() });
+    return res.json({ pendingPrompt: pending ? publicVoicePending(db, pending) : null, activeJob: currentPublicJob(conversation.id), queued: true, ...maintenanceQueueMetadata() });
   });
 
-  api.put("/conversations/:id/pending-prompts/:promptId", upload.array("files", 12), async (req, res) => {
+  api.put("/conversations/:id/pending-prompts/:promptId", upload, async (req, res) => {
     const session = res.locals.session as SessionRow;
     const uploaded = (req.files as Express.Multer.File[] | undefined) ?? [];
     const conversation = db.getConversationForUser(String(req.params.id), session.user_id);
@@ -4343,10 +4660,15 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     if(isVoicePending(db,pending.id)){removeUnregisteredUploads(uploaded);return res.status(409).json({error:"请通过新消息或语音补充要求。"});}
     const capacityRejection = rejectUploadsOutsideCapacity(res, session.user_id, uploaded);
     if (capacityRejection) return capacityRejection;
-    const prompt = typeof req.body?.message === "string" ? req.body.message.trim().slice(0, 100_000) : "";
+    const text = typeof req.body?.message === "string" ? req.body.message.replace(/\r\n?/g, "\n") : "";
+    if (pending.voice_editor && text.length > 100_000) {
+      removeUnregisteredUploads(uploaded);
+      return res.status(400).json({ error: "请精简已编辑的文字后再试。" });
+    }
+    const prompt = pending.voice_editor ? text : text.trim().slice(0, 100_000);
     const quoteExcerpt = submittedQuoteExcerpt(req.body?.quoteExcerpt);
     const voiceTranscriptionIds = submittedVoiceTranscriptionIds(req.body?.voiceTranscriptionIds);
-    if (voiceTranscriptionIds.length > 0 && !db.validateVoiceTranscriptions(voiceTranscriptionIds, session.user_id)) {
+    if (voiceTranscriptionIds.length > 0 && !db.canSubmitVoiceTranscriptions(voiceTranscriptionIds, session.user_id, conversation)) {
       removeUnregisteredUploads(uploaded);
       return res.status(400).json({ error: "语音转写记录无效或已经发送。" });
     }
@@ -4361,7 +4683,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       removeUnregisteredUploads(uploaded);
       return res.status(400).json({ error: "单条任务最多包含 12 个附件。" });
     }
-    if (!prompt && !quoteExcerpt && retainedCount === 0 && uploaded.length === 0) {
+    if (!pending.voice_editor && !prompt && !quoteExcerpt && retainedCount === 0 && uploaded.length === 0) {
       removeUnregisteredUploads(uploaded);
       return res.status(400).json({ error: "请至少保留一个文件，或者输入具体操作。" });
     }
@@ -4370,20 +4692,20 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     let updated: PendingPromptWithFiles | undefined;
     try {
       updated = db.updatePendingPromptWithFiles({
-        id: pending.id, expectedUpdatedAt: pending.updated_at, content: prompt || quoteExcerpt ? prompt : "", quoteExcerpt,
+        id: pending.id, expectedUpdatedAt: typeof req.body.expectedUpdatedAt === "string" ? req.body.expectedUpdatedAt : pending.updated_at, content: prompt || quoteExcerpt ? prompt : "", quoteExcerpt,
         selection, nextStatus: "queued", newFiles: rows,
+        accepted: () => attachVoiceTranscriptions(voiceTranscriptionIds, session, conversation.id, { pendingPromptId: pending.id }),
         removeFileIds: removed.map((file) => file.id),
         userId: session.user_id, maximumStoredBytes: maximumStoredBytesForUser(session.user_id),
       });
     } catch (error) { removeUnregisteredUploads(uploaded); throw error; }
     if (!updated) { removeUnregisteredUploads(uploaded); return res.status(409).json({ error: "待发送队列已经变化，请刷新后重试。" }); }
-    attachVoiceTranscriptions(voiceTranscriptionIds, session, conversation.id, { pendingPromptId: updated.id });
     const workspace = ensureTenantWorkspace(config.tenantRoot, session.user_id, conversation.id);
     for (const file of removed) {
       try { fs.rmSync(resolveInside(workspace, file.relative_path), { force: true }); } catch {}
     }
     if (config.queueAutoStart) await pumpQueue();
-    return res.json({ pendingPrompt: db.getPendingPrompt(pending.id) ?? null, activeJob: db.getActiveJobForConversation(conversation.id) ?? null, queued: true, ...maintenanceQueueMetadata() });
+    return res.json({ pendingPrompt: db.getPendingPrompt(pending.id) ?? null, activeJob: currentPublicJob(conversation.id), queued: true, ...maintenanceQueueMetadata() });
   });
 
   api.delete("/conversations/:id/pending-prompts/:promptId", async (req, res) => {
@@ -4394,55 +4716,28 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     db.touchConversationActivity(conversation.id);
     const pending = db.getPendingPromptForUser(String(req.params.promptId), session.user_id);
     if (!pending || pending.conversation_id !== conversation.id) return res.status(404).json({ error: "待发送任务不存在。" });
+    if (req.body?.expectedUpdatedAt !== undefined && req.body.expectedUpdatedAt !== pending.updated_at) {
+      return res.status(409).json({ error: "任务已在其他页面更新，请核对最新内容后再操作。" });
+    }
     if (pending.steer_state === "sending" || pending.voiceSubmission?.steer_state === "sending") return res.status(409).json({ error: "正在自动发送，请等待结果后再操作。" });
     removePendingPromptFiles(pending, session.user_id);
     db.deletePendingPrompt(pending.id);
-    if ((pending.steer_state || pending.voiceSubmission?.steer_state)) scheduleBackground("voice_after_delete", () => voiceSubmissions.pump());
+    if (pending.steer_state || pending.voiceSubmission?.slot_at) scheduleBackground("voice_after_delete", () => voiceSubmissions.pump());
     if (config.queueAutoStart) await pumpQueue();
     return res.status(204).end();
   });
 
   async function deliverPendingPrompt(pending: PendingPromptWithFiles) {
+    if (pending.files.some(file => file.conversation_id !== pending.conversation_id || file.pending_prompt_id !== pending.id || file.message_id))
+      throw new Error("附件归属已经变化，请核对待发送内容。");
     const voice = pending.voiceSubmission;
-    const bound = Boolean(pending.steer_state || voice?.steer_action === "steer");
     const targetId = pending.target_job_id ?? voice?.target_job_id;
-    const running = bound ? (targetId ? db.getJob(targetId) : undefined)
-      : db.listActiveJobsForConversation(pending.conversation_id).find(job => job.status === "running");
-    if (bound) {
-      if (!running || running.conversation_id !== pending.conversation_id || !["queued","running"].includes(running.status))
-        throw new Error("原任务已结束或无法确认，内容已保留。可编辑后重新发送。");
-      if (running.status === "queued") throw new Error(steerNotReady);
-    }
-    if (!running || voice?.steer_action === "insert") {
-      const job = db.materializePendingPrompt(pending.id, newId(), newId());
-      if (!job) throw new Error("待发送队列已经变化，请刷新后重试。");
-      publishQueuePositions();
-      if (config.queueAutoStart) await pumpQueue();
-      return { ok: true, mode: "insert", job: db.getJob(job.id) ?? job };
-    }
-    const unavailable = liveSteeringUnavailableReason(running, pending);
+    const running = targetId ? db.getJob(targetId) : undefined;
+    if (!running || running.conversation_id !== pending.conversation_id || !["queued","running"].includes(running.status)
+        || !db.workflows.ownsJob(pending.conversation_id, running.id)) throw new ExpiredSteerTarget();
+    if (running.status === "queued") throw new Error(steerNotReady);
+    const unavailable = liveSteeringUnavailableReason(activeJobSelection(db.sqlite, running), pending);
     if (unavailable) throw new Error(unavailable);
-    // Recognition already completed: claim it exactly like a text input.
-    // Deferred voice delivery owns its separate durable sending state.
-    if (engineForModel(running.agent_model) === 'antigravity' && !bound && !pending.voiceSubmission?.steer_state) {
-      geminiSteersInFlight.add(pending.id);
-      try { return await deliverGeminiSteer(db, pending, running.id,
-        () => runner.steer(running.id, agentPrompt(pending.content, pending.quote_excerpt), pending.files)); }
-      finally { geminiSteersInFlight.delete(pending.id); publishConversationChanged(db.getConversation(pending.conversation_id)!); publishQueuePositions(); }
-    }
-    if (engineForModel(running.agent_model) === 'claude' && !bound && !pending.voiceSubmission) {
-      if (claudeSteersInFlight.has(pending.id)) throw new Error('正在发送 Claude 引导，请等待发送结果。');
-      claudeSteersInFlight.add(pending.id);
-      try {
-        const { turnId, message } = await deliverClaudeSteer(db, pending, running.id,
-          () => runner.steer(running.id, agentPrompt(pending.content, pending.quote_excerpt), pending.files));
-        return { ok: true, mode: 'steer', turnId, message };
-      } finally {
-        claudeSteersInFlight.delete(pending.id);
-        publishConversationChanged(db.getConversation(pending.conversation_id)!);
-        publishQueuePositions();
-      }
-    }
     const turnId = await runner.steer(running.id, agentPrompt(pending.content, pending.quote_excerpt), pending.files);
     const message = db.materializeSteeredPrompt(pending.id, newId(), {jobId:running.id,turnId});
     if (!message) throw new Error("引导已送达，但本地记录队列发生变化，请刷新确认。");
@@ -4487,56 +4782,140 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     const session = res.locals.session as SessionRow;
     const conversation = db.getConversationForUser(String(req.params.id), session.user_id);
     if (!conversation) return res.status(404).json({ error: "会话不存在。" });
+    if (deletingConversations.has(conversation.id) || conversation.archived_at)
+      return res.status(409).json({ error: "当前会话不可发送。" });
     if ((!config.storageLifecycleEnabled && conversation.cold_storage_state !== "local")) return res.status(409).json({ code: "COLD_STORAGE_RESTORE_REQUIRED", state: conversation.cold_storage_state, error: "历史正在恢复，请恢复完成后再引导任务。" });
     db.touchConversationActivity(conversation.id);
+    const pendingId = String(req.params.promptId);
+    // Explicit null meant standalone insertion on older clients. It is
+    // incompatible even if a different client has already sent a guide.
+    const incompatibleReceipt = (messageId: string) => req.body?.targetJobId === null
+      || (req.body?.action && req.body.action !== "steer")
+      || ((req.body?.targetJobId || req.body?.targetPendingId) && !matchesSteerReceipt(db, messageId, conversation.id, req.body));
+    const originalOnly = () => res.status(409).json({ error: "这条内容已按原操作送达，请核对记录。未再次发送。" });
     try {
-      const receipt = geminiSteerReceipt(db, String(req.params.promptId), conversation.id);
-      if (receipt) return res.json(receipt);
+      // Historical Gemini receipts used a separate, generated message ID.
+      const receipt = geminiSteerReceipt(db, pendingId, conversation.id);
+      if (receipt) return incompatibleReceipt(receipt.message.id) ? originalOnly() : res.json(receipt);
     } catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "Gemini 引导状态未确认。" }); }
-    const pending = db.getPendingPromptForUser(String(req.params.promptId), session.user_id);
+    const pending = db.getPendingPromptForUser(pendingId, session.user_id);
     if (!pending) {
-      const message = db.getMessage(String(req.params.promptId));
-      if (message?.conversation_id === conversation.id && (message.voice_delivery === "steer" || message.voice_delivery === "insert")) {
-        return res.json({ ok: true, mode: message.voice_delivery, message: { id: message.id } });
+      const message = db.getMessage(pendingId);
+      if (message?.conversation_id === conversation.id && (message.voice_delivery === "steer" ||
+          matchesSteerReceipt(db, message.id, conversation.id, {}))) {
+        if (incompatibleReceipt(message.id)) return originalOnly();
+        const delivery = db.sqlite.prepare("SELECT turn_id FROM remote_steered_inputs WHERE message_id=?").get(message.id);
+        return res.json({ ok: true, mode: "steer", turnId: delivery?.turn_id,
+          message: delivery && !message.is_internal ? message : { id: message.id } });
       }
     }
     if (!pending || pending.conversation_id !== conversation.id) return res.status(404).json({ error: "待发送任务不存在。" });
-    const targetId = req.body?.targetJobId;
+    if (!pendingOwnerMatches(db,conversation.id,pending.id))
+      return res.status(409).json({ error: "该消息的历史任务归属已变化，记录已保留，请核对原会话。" });
+    if (isVoicePending(db,pending.id) || db.sqlite.prepare(`SELECT 1 FROM wake_plans WHERE pending_prompt_id=?
+        UNION ALL SELECT 1 FROM recurring_runs WHERE pending_prompt_id=? LIMIT 1`).get(pending.id,pending.id))
+      return res.status(409).json({ error: "该消息已有专用投递安排，请通过本会话补充要求。" });
+    const { action, targetJobId: targetId, targetPendingId, targetSlotAt, expectedSteerVersion } = req.body ?? {};
+    const idField = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 128;
+    if ((expectedSteerVersion !== undefined && (!Number.isSafeInteger(expectedSteerVersion) || expectedSteerVersion < 0))
+        || (action !== undefined && action !== "insert" && action !== "steer")
+        || (targetId != null && !idField(targetId)) || (targetPendingId !== undefined && !idField(targetPendingId))
+        || (targetSlotAt !== undefined && (!targetPendingId || !idField(targetSlotAt)))
+        || (targetId && targetPendingId))
+      return res.status(400).json({ error: "引导目标无效，请刷新后重新选择。" });
+    const alreadyAccepted = pending.steer_state === "requested" || pending.steer_state === "sending" || db.pendingVoiceActionBusy(pending.id);
+    if (alreadyAccepted) {
+      const previous = pending.voiceSubmission?.steer_action ?? "steer";
+      const originalId = pending.target_job_id ?? pending.voiceSubmission?.target_job_id;
+      if (targetId === null || (action && (action !== "steer" || action !== previous)) || (targetId && targetId !== originalId) ||
+          (targetPendingId && targetPendingId !== pending.target_pending_id) ||
+          (targetSlotAt && targetSlotAt !== pending.target_slot_at))
+        return res.status(409).json({ error: "这条内容已预约其他操作，请先核对原目标。" });
+      scheduleBackground("voice_deferred_steer", () => voiceSubmissions.pump());
+      return res.status(202).json({ ok: true, mode: "deferred", pendingPrompt: publicVoicePending(db,pending) });
+    }
+    // Recognition and queue reordering can change updated_at. Only a fresh
+    // action, retry or user edit invalidates this optimistic delivery version.
+    const failed = pending.steer_state === "failed" || pending.voiceSubmission?.steer_state === "failed";
+    const priorTarget = pending.target_job_id ?? pending.voiceSubmission?.target_job_id;
+    const changedRetry = failed && !pending.steer_expired && (pending.target_pending_id
+      ? pending.target_pending_id !== targetPendingId || pending.target_slot_at !== targetSlotAt
+      : !priorTarget || priorTarget !== targetId);
+    if ((expectedSteerVersion !== undefined && expectedSteerVersion !== pending.steer_version)
+        || (failed && expectedSteerVersion === undefined) || changedRetry)
+      return res.status(409).json({ error: "这条消息已有操作记录，未重复发送。请核对结果后再决定是否重试。" });
+    if (pending.voice_editor || (pending.status === "editing" && !pending.steer_state &&
+        (!pending.voiceSubmission || pending.voiceSubmission.state === "completed")))
+      return res.status(409).json({ error: "请先完成编辑。" });
     const active = db.listActiveJobsForConversation(conversation.id);
     const running = active.find(job => job.status === "running");
-    const specified = typeof targetId === "string" ? db.getJobForUser(targetId, session.user_id) : undefined;
-    const target = typeof targetId === "string" ? (specified?.conversation_id === conversation.id ? specified : undefined) : running;
-    const alreadyAccepted = pending.steer_state === "requested" || pending.steer_state === "sending" || db.pendingVoiceActionBusy(pending.id);
-    if (!alreadyAccepted && targetId !== undefined && targetId !== (target?.id ?? null)) {
-      return res.status(409).json({ error: "原任务已变化，请核对后重新选择引导或插入。" });
+    const legacy = action === undefined && targetId === undefined && !targetPendingId;
+    const specified = targetId ? db.getJobForUser(targetId, session.user_id) : undefined;
+    const auto = !targetPendingId && targetId === undefined && (legacy || action === "steer");
+    let target = auto ? running ?? active[0] : specified?.conversation_id === conversation.id ? specified : undefined;
+    let destination = targetPendingId && targetPendingId !== pending.id
+      ? pendingSteerDestination(db, session.user_id, conversation.id, targetPendingId, targetSlotAt) : undefined;
+    if (auto && !target) {
+      const prior = db.listPendingPrompts(conversation.id).filter(candidate => candidate.position < pending.position);
+      prior.sort((a,b) => {
+        const first = a.voiceSubmission?.slot_at, second = b.voiceSubmission?.slot_at;
+        if (first && second && first !== second) return first < second ? -1 : 1;
+        return Number(!!second) - Number(!!first) || a.position - b.position;
+      });
+      for (const candidate of prior) {
+        destination = pendingSteerDestination(db, session.user_id, conversation.id, candidate.id);
+        if (destination) break;
+      }
+      // Only the current client explicitly asking to continue may select a
+      // previous round in an idle conversation. Historical null/empty posts
+      // must not accidentally interrupt a timer or start another operation.
+      if (!destination && !legacy && !db.getActiveWakePlan(conversation.id)) target = db.getLatestJobForConversation(conversation.id);
     }
-    if (pending.voiceSubmission || (targetId && target) || alreadyAccepted) {
-      if (pending.status === "editing" && !pending.steer_state && (!pending.voiceSubmission || pending.voiceSubmission.state === "completed"))
-        return res.status(409).json({ error: "请先完成编辑。" });
-      const unavailable = !alreadyAccepted && target && liveSteeringUnavailableReason(target, pending);
-      if (unavailable) return res.status(409).json({ code: "LIVE_STEERING_UNAVAILABLE", error: unavailable });
-      try {
-        const pendingPrompt = alreadyAccepted ? pending : voiceSubmissions.requestSteer(session.user_id, pending.id, target ? "steer" : "insert", target?.id ?? null);
-        // Existing clients expect the delivery receipt when they submit already
-        // recognized speech. A predecessor still takes priority for these clients.
-        if (targetId === undefined && pending.voiceSubmission?.state === "completed" && !pending.voiceSubmission.steer_state) {
-          try {
-            const delivered = await voiceSubmissions.dispatchRequested(pending.voiceSubmission.id);
-            if (delivered) return res.json(delivered);
-          } finally { scheduleBackground("voice_deferred_steer", () => voiceSubmissions.pump()); }
-        } else {
+    if (destination) target = destination.job;
+    const previousGuide = pending.steer_state === "failed" || !!pending.voiceSubmission?.steer_action;
+    const selection = target?.status === "running" ? activeJobSelection(db.sqlite, target) : destination?.selection ?? target;
+    const unavailable = selection && liveSteeringUnavailableReason(selection, pending);
+    const reverse = destination && !pending.steer_expired && (
+      (pending.voiceSubmission?.slot_at && pending.voiceSubmission.slot_at <= destination.anchor.slotAt)
+      || ("position" in destination.selection && destination.selection.position >= pending.position));
+    const invalid = action === "insert" || targetId === null || reverse || !selection
+      || (target && !db.workflows.ownsJob(conversation.id, target.id));
+    if (invalid || unavailable) {
+      // A rejection must also prevent ordinary dispatch from consuming this
+      // input while its owner reviews it. No fallback destination is guessed.
+      if (!previousGuide) {
+        try { voiceSubmissions.requestSteer(session.user_id, pending.id, "steer", null, undefined, true); }
+        catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "请先核对待发送内容。" }); }
+      }
+      return res.status(409).json({ code: unavailable ? "LIVE_STEERING_UNAVAILABLE" : "STEER_TARGET_CHANGED",
+        error: unavailable ? "当前执行的模型不匹配，内容已保留，请核对后继续。"
+          : "尚无法确认原会话的引导目标，消息和附件已保留，请核对后继续。" });
+    }
+    // Legacy pages expect synchronous receipts and a temporary editor
+    // lock. Use the same durable queue as every other guide. An ordinary
+    // editing row would disappear from the workflow's completion check.
+    const legacyLock = legacy && !pending.voiceSubmission && running
+      && ["antigravity","claude"].includes(engineForModel(running.agent_model));
+    try {
+      const pendingPrompt = voiceSubmissions.requestSteer(session.user_id, pending.id, "steer",
+        target?.id ?? null, destination?.anchor);
+      if (legacy && running && (!pending.voiceSubmission || pending.voiceSubmission.state === "completed")) {
+        if (legacyLock) legacySteersInFlight.add(pending.id);
+        try {
+          const delivered = await voiceSubmissions.dispatchRequested(pending.voiceSubmission?.id ?? pending.id);
+          if (delivered) return res.json(delivered);
+        } catch (error) {
+          if (legacyLock) return res.status(409).json({ error: "引导送达未确认，内容和附件已保留为草稿，不会自动重发。请先核对当前任务。" });
+          throw error;
+        } finally {
+          if (legacyLock) legacySteersInFlight.delete(pending.id);
           scheduleBackground("voice_deferred_steer", () => voiceSubmissions.pump());
         }
-        res.status(202).json({ ok: true, mode: "deferred", pendingPrompt: publicVoicePending(db,pendingPrompt) });
-        return;
-      } catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "预约引导失败。" }); }
-    }
-    if (pending.steer_state === "failed") return res.status(409).json({ error: "请先编辑已保留的内容，再重新发送。" });
-    if (pending.status !== "queued") return res.status(409).json({ error: "请先完成编辑。" });
-    const unavailable = running && liveSteeringUnavailableReason(running, pending);
-    if (unavailable) return res.status(409).json({ code: "LIVE_STEERING_UNAVAILABLE", error: unavailable });
-    try { return res.json(await deliverPendingPrompt(pending)); }
-    catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "引导失败。" }); }
+      } else {
+        scheduleBackground("voice_deferred_steer", () => voiceSubmissions.pump());
+      }
+      return res.status(202).json({ ok: true, mode: "deferred", pendingPrompt: publicVoicePending(db,pendingPrompt) });
+    } catch (error) { return res.status(409).json({ error: error instanceof Error ? error.message : "预约引导失败。" }); }
   });
 
   api.get('/jobs/:id/history',async(req,res)=>{
@@ -4572,7 +4951,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     };
     replayFrom(after);
     const replayComplete = () => res.write(`data: ${JSON.stringify({ type: "replay_complete", lastEventId: lastSent })}\n\n`);
-    const terminalStatuses = ["completed", "failed", "cancelled", "interrupted"];
+    const terminalStatuses = ["completed", "failed", "cancelled", "interrupted", "delivering"];
     if (terminalStatuses.includes(db.getJob(job.id)?.status ?? "interrupted")) {
       replayFrom(lastSent);
       replayComplete();
@@ -4599,6 +4978,17 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
       set.delete(res);
       if (set.size === 0) subscribers.delete(job.id);
     });
+  });
+
+  api.post("/jobs/:id/result/:action", (req, res) => {
+    const job = db.getJobForUser(String(req.params.id), (res.locals.session as SessionRow).user_id);
+    if (!job) return res.status(404).json({ error: "任务不存在。" });
+    if (req.params.action !== "retry" && req.params.action !== "stop") return res.sendStatus(404);
+    if (job.status === "completed") return res.json({ ok: true, status: job.status });
+    const accepted = req.params.action === "retry" ? remoteWorkers.results.retry(job.id, req.body?.generation)
+      : remoteWorkers.results.stop(job.id, "cancelled", req.body?.generation);
+    if (!accepted) return res.status(409).json({ error: "当前交付状态已变化，请检查原任务的回传提示。" });
+    return res.json({ ok: true, status: db.getJob(job.id)?.status });
   });
 
   api.post("/jobs/:id/cancel", async (req, res) => {
@@ -4635,6 +5025,8 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     }
     const project = db.getProjectForUser(conversation.project_id, session.user_id);
     if (!project || !workerIdFromExecutor(project.executor_id)) return res.status(400).json({ error: "该任务不属于远程机器项目。" });
+    const delivery = remoteWorkers.results.view(message.id);
+    if (delivery && !["expired", "cancelled"].includes(delivery.state)) return res.status(409).json({ error: "该条回复正在回传，请使用原任务的回传操作。" });
     const sourcePath = normalizeRemoteSourcePath(req.body?.path);
     if (!sourcePath) return res.status(400).json({ error: "远程文件路径无效。" });
     if (sourcePath.endsWith(PRESENTATION_SUFFIX)) return res.status(400).json({ error: "展示声明是协议文件，请获取对应 HTML 成品。" });
@@ -4904,10 +5296,9 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   });
 
   router.use("/api", api);
-  const distPath = path.join(config.projectRoot, "dist");
   const sendIndex: express.RequestHandler = (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
-    res.type("html").send(renderInstanceHtml(fs.readFileSync(path.join(distPath, "index.html"), "utf8"), config.instance));
+    res.type("html").send(client?.html ?? renderInstanceHtml(fs.readFileSync(path.join(distPath, "index.html"), "utf8"), config.instance));
   };
   if (fs.existsSync(distPath)) {
     router.get(["/", "/index.html"], sendIndex);
@@ -4933,6 +5324,8 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
   app.use((error: unknown, req: Request, res: Response, _next: NextFunction) => {
     if(isSqliteBusy(error)){res.setHeader('Retry-After','2');return res.status(503).json({code:'DATABASE_BUSY',retryable:true,error:'数据库暂时繁忙，请稍后重试。'});}
     const requestId = String(res.locals.requestId ?? crypto.randomUUID());
+    const capacityProblem=uploadCapacityProblem(error);
+    if(capacityProblem)return res.status(capacityProblem.status).json({code:capacityProblem.code,requestId,error:capacityProblem.message});
     if (error instanceof multer.MulterError) {
       const partial = [
         ...(((req.files as Express.Multer.File[] | undefined) ?? [])),
@@ -5000,7 +5393,7 @@ export function createApp(overrides: Partial<AppConfig> = {}, initializedDatabas
     scheduleBackground("opportunity_voice_recovery", () => opportunityVoice.pump());
     scheduleQueuePump();
     personalMemory.start();
-    voiceLexicon.start();
+    if (VOICE_LEXICON_CODEX_MODEL) voiceLexicon.start();
   }
   if (config.queueAutoStart) resumableUploads.start();
   return {

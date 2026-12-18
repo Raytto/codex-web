@@ -8,7 +8,7 @@ import type {FileManifest} from './storage-file-lifecycle.js';
 
 function binding(catalog:StorageCatalog,v:StorageVersion):string {
   const item=catalog.item(v.user_id,v.item_id);
-  return JSON.stringify({policy:'cloud-readback-24h-v1',user:item.user_id,item:item.id,version:v.id,manifest:v.manifest_sha256,
+  return JSON.stringify({policy:catalog.immediate?'committed-v1':'cloud-readback-24h-v1',user:item.user_id,item:item.id,version:v.id,manifest:v.manifest_sha256,
     current:item.current_version,revision:item.revision,lastUsed:item.last_used_at,observation:item.usage_not_before,restored:v.restored_at,deadline:catalog.finalDeadline(item,v)});
 }
 function replicas(catalog:StorageCatalog,v:StorageVersion):Array<{id:string;path:string;fingerprint:string|null}> {
@@ -40,7 +40,7 @@ export async function verifyFinalVersion(host:StorageHost,userId:string,versionI
   try{
     beforeRelease();host.guardObject(item,host.source(item));captured=proofBinding(catalog,catalog.version(userId,versionId));await verifyVersionPresent(host,userId,versionId);
     try{assertFinalProof(catalog,userId,versionId);return;}catch(e){if((e as Error).message!=='storage_final_readback_required')throw e;}
-    await host.chunks.verifyFile(userId,chunks,{sha256:v.sha256,bytes:v.logical_bytes});
+    if(!catalog.immediate)await host.chunks.verifyFile(userId,chunks,{sha256:v.sha256,bytes:v.logical_bytes});
     beforeRelease();
     if(proofBinding(catalog,catalog.version(userId,versionId))!==captured)throw new Error('storage_final_usage_or_version_changed');
     catalog.transaction(()=>{
@@ -48,7 +48,7 @@ export async function verifyFinalVersion(host:StorageHost,userId:string,versionI
       catalog.db.prepare(`INSERT INTO storage_final_proofs VALUES(?,?,?,?,?) ON CONFLICT(version_id) DO UPDATE SET
         user_id=excluded.user_id,binding=excluded.binding,verified_at=excluded.verified_at,manifest_sha256=excluded.manifest_sha256`)
         .run(versionId,userId,captured,catalog.now(),v.manifest_sha256!);
-      catalog.audit(userId,item.id,versionId,'final_cloud_readback_verified',0,{policy:'cloud-readback-24h-v1',deadline:catalog.finalDeadline(item,v),logicalBytes:v.logical_bytes,chunks:chunks.length,temporaryFilesRemoved:true});
+      catalog.audit(userId,item.id,versionId,catalog.immediate?'final_commit_confirmed':'final_cloud_readback_verified',0,{policy:catalog.immediate?'committed-v1':'cloud-readback-24h-v1',deadline:catalog.finalDeadline(item,v),logicalBytes:v.logical_bytes,chunks:chunks.length,temporaryFilesRemoved:true});
     });
   }catch(e){
     catalog.db.prepare('DELETE FROM storage_final_proofs WHERE version_id=?').run(versionId);

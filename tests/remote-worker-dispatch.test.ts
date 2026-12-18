@@ -91,3 +91,17 @@ test("Remote thread deletion treats only the exact already-absent result as idem
   });
   await assert.rejects(() => runner.deleteCodexThread(HOST_ROOT_USER_ID, "conversation", threadId), /offline/);
 });
+
+test("a disconnected Worker before a steer starts is retryable without creating a send or registering attachments", async () => {
+  const gateway = Object.create(RemoteWorkerGateway.prototype) as RemoteWorkerGateway;
+  const jobId = crypto.randomUUID(), workerId = crypto.randomUUID(), inputFiles = new Map(), pendingSteers = new Map();
+  Reflect.set(gateway,"pendingJobs",new Map([[jobId,{workerId,inputFiles}]]));
+  Reflect.set(gateway,"pendingSteers",pendingSteers);
+  Reflect.set(gateway,"connections",new Map([[workerId,{socket:{readyState:WebSocket.CLOSED}}]]));
+  await assert.rejects(gateway.steer(jobId,"one"), /执行端尚未就绪/);
+  assert.equal(inputFiles.size,0);
+  assert.equal(pendingSteers.size,0);
+  Reflect.set(gateway,"connections",new Map([[workerId,{socket:{readyState:WebSocket.OPEN},migrationOnly:true}]]));
+  assert.throws(()=>gateway.steer(jobId,"one"), /迁移独立凭据/);
+  assert.equal(pendingSteers.size,0);
+});

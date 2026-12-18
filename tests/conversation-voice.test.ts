@@ -13,7 +13,7 @@ import {DotStore} from '../server/dot-store.js';
 import {ConversationVoiceScope,isExplicitVoiceCancellation,isPreparedVoiceRecall,isConversationOnlyVoiceRequest,type VoiceHooks} from '../server/conversation-voice.js';
 import {migrateConversationVoice} from '../server/conversation-voice-schema.js';
 import {VoiceTranscripts} from '../server/voice-transcripts.js';
-import {DotLiveGateway} from '../server/dot-live.js';
+import {DotLiveGateway,DotCall} from '../server/dot-live.js';
 import {formatConversationVoiceContext} from '../server/voice-startup-context.js';
 const id=()=>crypto.randomUUID(),selection={model:'gpt-6-astra',reasoningEffort:'xhigh'};
 function fixture(t:test.TestContext){
@@ -445,6 +445,12 @@ test('ticket keeps one owner-scoped dialogue across browser reconnects without m
  const first=gateway.ticket(session,false,f.c.id,VOICE_PROTOCOL_VERSION,dialogue),second=gateway.ticket(session,false,f.c.id,VOICE_PROTOCOL_VERSION,dialogue),other=gateway.ticket(session,false,f.c.id,VOICE_PROTOCOL_VERSION,id());
  assert.equal((gateway as any).tickets.get(first.ticket).dialogueId,(gateway as any).tickets.get(second.ticket).dialogueId);
  assert.notEqual((gateway as any).tickets.get(first.ticket).dialogueId,(gateway as any).tickets.get(other.ticket).dialogueId);
+ const current=(gateway as any).tickets.get(first.ticket);
+ const active=new DotCall(gateway,session,{on:()=>{}} as any,f.c.id,current.dialogueId);
+ (gateway as any).calls.set(session.user_id,active);
+ assert.doesNotThrow(()=>gateway.ticket(session,false,f.c.id,VOICE_PROTOCOL_VERSION,dialogue));
+ assert.throws(()=>gateway.ticket(session,false,f.c.id,VOICE_PROTOCOL_VERSION,id()),/另一端/);
+ assert.throws(()=>gateway.ticket({...session,token_hash:id()},false,f.c.id,VOICE_PROTOCOL_VERSION,dialogue),/另一端/);
  assert.throws(()=>gateway.ticket(session,false,f.c.id,VOICE_PROTOCOL_VERSION,'invalid'),/标识无效/);void gateway.close();
 });
 

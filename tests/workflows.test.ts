@@ -77,27 +77,30 @@ test('durable new-conversation wake belongs to original owner, not a second FIFO
  const next=db.materializePendingPrompt(triggered.pendingPrompt!.id,id(),id())!;db.updateJob(next.id,'running');finish(db,next.id);db.updateJob(b.j.id,'running');
  assert.equal(db.recordWakeEvent(plan.id,'event1','deadline',null,id()).status,'duplicate');
 });
-for (const capacity of [1,-1]) test(`queued inputs do not downgrade completed work (capacity ${capacity})`,t=>{
+for (const capacity of [1,-1]) test(`accepted inputs block closing and follow the same owner across restart (capacity ${capacity})`,t=>{
  const {db,root,job}=fixture(t,capacity);const a=job();db.updateJob(a.j.id,'running');const old=db.workflows.assertJob(a.j.id);
- const p=db.createPendingPrompt(id(),a.c.id,'next task',selection);
+ const p=db.createPendingPrompt(id(),a.c.id,'first supplement',selection);
  assert.throws(()=>db.workflows.requestClose(a.j.id,old.revision,evidence),/状态已变化/);
- db.workflows.requestClose(a.j.id,db.workflows.assertJob(a.j.id).revision,evidence);
- const late=db.createPendingPrompt(id(),a.c.id,'late next task',selection);
- const queued=job(a.c.id);
- assert.equal(db.workflows.get(old.id)!.state,'closing');
- assert.ok(db.workflows.get(old.id)!.evidence);
- assert.throws(()=>db.updateJob(queued.j.id,'running'),/WORKFLOW_CLOSED/);
+ assert.throws(()=>finish(db,a.j.id),/待发/);
+ const late=db.createPendingPrompt(id(),a.c.id,'second supplement',selection);
+ assert.equal(db.workflows.forEntity('pending',p.id)?.id,old.id);
+ assert.equal(db.workflows.forEntity('pending',late.id)?.id,old.id);
  db.finishJob(a.j.id,a.c.id,'completed');db.workflows.settled(a.j.id);db.workflows.settled(a.j.id);
- assert.equal(db.workflows.get(old.id)!.state,'completed');
- const successor=db.workflows.forConversation(a.c.id)!;
- assert.notEqual(successor.id,old.id);assert.equal(successor.state,'queued');
- assert.equal(db.workflows.forEntity('pending',p.id)!.id,successor.id);
- assert.equal(db.workflows.forEntity('pending',late.id)!.id,successor.id);
- assert.equal(db.workflows.forEntity('job',queued.j.id)!.id,successor.id);
+ assert.equal(db.workflows.get(old.id)!.state,'active');
  const reopened=new AppDatabase(root,undefined,false);
- try {assert.equal(reopened.workflows.get(old.id)!.state,'completed');reopened.updateJob(queued.j.id,'running');}
- finally {reopened.close();}
- assert.equal(db.getPendingPrompt(p.id)!.content,'next task');
+ try {
+   assert.deepEqual(reopened.listPendingPrompts(a.c.id).map(x=>x.content),['first supplement','second supplement']);
+   const first=reopened.materializePendingPrompt(p.id,id(),id())!;
+   reopened.updateJob(first.id,'running');assert.equal(reopened.workflows.assertJob(first.id).id,old.id);
+   assert.throws(()=>finish(reopened,first.id),/待发/);
+   reopened.finishJob(first.id,a.c.id,'completed');reopened.workflows.settled(first.id);
+   const second=reopened.materializePendingPrompt(late.id,id(),id())!;
+   reopened.updateJob(second.id,'running');assert.equal(reopened.workflows.assertJob(second.id).id,old.id);
+   finish(reopened,second.id);
+ }finally{reopened.close();}
+ assert.equal(db.workflows.get(old.id)?.state,'completed');
+ assert.equal(db.workflows.forConversation(a.c.id)?.id,old.id);
+ assert.equal(db.sqlite.prepare('SELECT count(*) n FROM workflows').get()?.n,1);
 });
 test('guidance actually delivered to the current execution invalidates completion',t=>{
  const {db,job}=fixture(t);const a=job();db.updateJob(a.j.id,'running');
@@ -107,6 +110,209 @@ test('guidance actually delivered to the current execution invalidates completio
  assert.equal(db.workflows.assertJob(a.j.id).state,'active');
  assert.equal(db.workflows.assertJob(a.j.id).evidence,null);
  finish(db,a.j.id);
+});
+test('conversation ownership reopens at the FIFO tail while preserving proof, release history and epoch fencing',t=>{
+ const {db,job}=fixture(t),a=job(),b=job();db.updateJob(a.j.id,'running');
+ const receipt={instance:'fixture-app',requestId:123,sha:'a'.repeat(40)};
+ db.workflows.trackRelease(a.j.id,receipt.instance,receipt.requestId,receipt.sha);
+ const w=db.workflows.assertJob(a.j.id);
+ const proof={...evidence,kind:'deployment',releases:[receipt]};
+ db.workflows.requestClose(a.j.id,w.revision,proof);
+ db.finishJob(a.j.id,a.c.id,'completed');
+ assert.equal(db.workflows.canContinueAfter(a.c.id,a.j.id),false);
+ db.workflows.settled(a.j.id);
+ assert.equal(db.workflows.recoveryStatus(w.id).capacityRetained,false);
+ assert.equal(db.workflows.canContinueAfter(a.c.id,a.j.id),true);
+ assert.equal(db.workflows.canContinueAfter(b.c.id,a.j.id),false);
+ const next=job(a.c.id);
+ const waiting=db.workflows.forEntity('job',next.j.id)!;
+ assert.equal(waiting.id,w.id);assert.equal(waiting.state,'queued');
+ assert.equal(waiting.evidence,null);assert.equal(waiting.epoch,w.epoch);
+ assert.equal(db.workflows.ownsJob(a.c.id,a.j.id),true);
+ assert.equal(db.workflows.ownsJob(a.c.id,next.j.id),true);
+ assert.equal(db.workflows.canContinueAfter(a.c.id,next.j.id),false);
+ assert.throws(()=>db.updateJob(next.j.id,'running'),/WORKFLOW_LIMIT/);
+ db.updateJob(b.j.id,'running');finish(db,b.j.id);db.updateJob(next.j.id,'running');
+ db.workflows.settled(a.j.id);
+ assert.equal(db.workflows.assertJob(next.j.id).epoch,w.epoch+1);
+ assert.throws(()=>db.workflows.assertJob(a.j.id),/失效/);
+ assert.deepEqual(JSON.parse(String(db.sqlite.prepare('SELECT evidence FROM workflow_prior_results WHERE workflow_id=?').get(w.id)?.evidence)),proof);
+ assert.equal(db.sqlite.prepare('SELECT COUNT(*) n FROM workflow_releases WHERE workflow_id=?').get(w.id)?.n,1);
+ assert.equal(db.sqlite.prepare('SELECT COUNT(*) n FROM workflow_open_releases WHERE workflow_id=?').get(w.id)?.n,0);
+ assert.match(db.workflows.instructions(next.j.id),/仍沿用原任务/);
+ assert.doesNotMatch(db.workflows.instructions(next.j.id),/自动独立登记|普通排队项独立/);
+ finish(db,next.j.id);
+ const third=job(a.c.id);db.updateJob(third.j.id,'running');
+ assert.equal(db.workflows.assertJob(third.j.id).id,w.id);
+ db.workflows.trackRelease(third.j.id,receipt.instance,receipt.requestId,receipt.sha);
+ assert.throws(()=>finish(db,third.j.id),/缺少/);
+ assert.equal(db.sqlite.prepare('SELECT COUNT(*) n FROM workflow_prior_results WHERE workflow_id=?').get(w.id)?.n,2);
+});
+for (const remote of [false,true]) test(`accepted supplement during closing revokes success atomically including finalization replay (remote=${remote})`,t=>{
+ const {db,job}=fixture(t),a=job();db.updateJob(a.j.id,'running');
+ const w=db.workflows.assertJob(a.j.id);db.workflows.requestClose(a.j.id,w.revision,evidence);
+ const message={id:id(),conversation_id:a.c.id,role:'assistant' as const,created_at:new Date().toISOString(),
+   content:'[成功](#pp-status-success) First result\n\nBody preserved.'};
+ const payload={message,files:[]};
+ if(remote){
+   db.updateJob(a.j.id,'delivering');
+   db.addMessage({...message,content:'[处理中](#pp-status-pending) Waiting for delivery'});
+   db.sqlite.prepare("UPDATE conversations SET latest_reply_message_id=?,latest_reply_status='pending' WHERE id=?").run(message.id,a.c.id);
+   db.sqlite.prepare("INSERT INTO remote_result_deliveries(job_id,worker_id,user_id,project_id,delivery_id,message_id,state,total,received,expires_at) VALUES(?,?,?,?,?,?,'verifying',1,1,?)")
+     .run(a.j.id,id(),a.c.user_id,id(),id(),message.id,Date.now()+60000);
+   db.workflows.settled(a.j.id);
+   assert.equal(db.workflows.canContinueAfter(a.c.id,a.j.id),false);
+ }
+ db.stageJobFinalization(a.j.id,payload);db.markJobFilesReady(a.j.id,payload);
+ const p=db.createPendingPrompt(id(),a.c.id,'late supplement',selection);
+ assert.equal(db.workflows.get(w.id)?.state,'active');
+ assert.equal(db.workflows.get(w.id)?.evidence,null);
+ assert.throws(()=>finish(db,a.j.id),remote?/失效/:/待发/);
+ db.finalizeJob(a.j.id,a.c.id,payload,1024);db.finalizeJob(a.j.id,a.c.id,payload,1024);
+ assert.equal(db.sqlite.prepare('SELECT COUNT(*) n FROM remote_result_receipts WHERE job_id=?').get(a.j.id)?.n,Number(remote));
+ const stored=db.getMessage(message.id)!.content;
+ assert.match(stored,/^\[处理中\]\(#pp-status-pending\)/);assert.doesNotMatch(stored,/pp-status-success/);
+ assert.match(stored,/First result\n\nBody preserved\.$/);
+ assert.equal(JSON.parse(db.getJob(a.j.id)!.finalization_payload!).message.content,stored);
+ assert.equal(db.getConversation(a.c.id)?.latest_reply_status,'pending');
+ db.publishJobFinalization(a.j.id);db.workflows.settled(a.j.id);
+ assert.equal(db.workflows.get(w.id)?.state,'active');
+ const next=db.materializePendingPrompt(p.id,id(),id())!;
+ db.updateJob(next.id,'running');assert.equal(db.workflows.assertJob(next.id).id,w.id);finish(db,next.id);
+ assert.equal(db.workflows.get(w.id)?.state,'completed');
+});
+test('first recording is accepted before recognition but an unsent editor alone is not a task',t=>{
+ const {db,job}=fixture(t),c=db.createConversation(id(),'recording');
+ const p=db.materializeComposerDraftAsPending(id(),c.id,'text',selection,null,'editing');
+ assert.equal(db.workflows.forConversation(c.id),undefined);
+ const now=new Date().toISOString(),voice=id();
+ db.sqlite.prepare("INSERT INTO voice_submissions(id,user_id,conversation_id,pending_prompt_id,client_recording_id,payload_hash,audio_json,state,created_at,updated_at,slot_at) VALUES(?,?,?,?,?,'hash','{}','queued',?,?,?)")
+   .run(voice,c.user_id,c.id,p.id,id(),now,now,now);
+ const w=db.workflows.forConversation(c.id)!;
+ assert.equal(db.workflows.forEntity('pending',p.id)?.id,w.id);
+ assert.equal(db.workflows.hasAcceptedInput(w.id),true);
+ db.sqlite.prepare("UPDATE voice_submissions SET state='processing' WHERE id=?").run(voice);
+ db.workflows.reconcileUnstarted();assert.equal(db.workflows.get(w.id)?.state,'queued');
+ const follow=db.createPendingPrompt(id(),c.id,'next',selection);
+ assert.equal(db.workflows.forEntity('pending',follow.id)?.id,w.id);
+ db.sqlite.prepare("UPDATE voice_submissions SET state='failed' WHERE id=?").run(voice);
+ assert.deepEqual(db.listDispatchablePendingPrompts(),[]);
+ const other=job();db.updateJob(other.j.id,'running');finish(db,other.j.id);
+ assert.equal(db.workflows.forConversation(c.id)?.id,w.id);
+ assert.equal(db.workflows.hasAcceptedInput(w.id),true);
+ db.sqlite.prepare("UPDATE voice_submissions SET state='completed' WHERE id=?").run(voice);
+ db.sqlite.prepare("UPDATE pending_prompts SET status='queued' WHERE id=?").run(p.id);
+ assert.equal(db.listDispatchablePendingPrompts()[0]?.id,p.id);
+ const j=db.materializePendingPrompt(p.id,id(),id())!;
+ db.updateJob(j.id,'running');assert.equal(db.workflows.assertJob(j.id).id,w.id);
+ assert.throws(()=>finish(db,j.id),/待发/);
+ db.finishJob(j.id,c.id,'completed');db.workflows.settled(j.id);
+ const next=db.materializePendingPrompt(follow.id,id(),id())!;
+ db.updateJob(next.id,'running');
+ db.materializeComposerDraftAsPending(id(),c.id,'unsent',selection,null,'editing');
+ assert.equal(db.workflows.hasAcceptedInput(w.id),false);finish(db,next.id);
+ assert.equal(db.workflows.get(w.id)?.state,'completed');
+});
+test('an expired guide remains recoverable without blocking later sends or occupying idle capacity',t=>{
+ const {db,job}=fixture(t),c=db.createConversation(id(),'held editor');
+ const p=db.createPendingPrompt(id(),c.id,'earlier',selection);
+ db.sqlite.prepare("UPDATE pending_prompts SET status='editing',steer_state='failed' WHERE id=?").run(p.id);
+ const later=db.createPendingPrompt(id(),c.id,'later',selection);
+ assert.deepEqual(db.listDispatchablePendingPrompts(),[]);
+ const other=job();db.updateJob(other.j.id,'running');finish(db,other.j.id);
+ db.sqlite.prepare('UPDATE pending_prompts SET steer_expired=1 WHERE id=?').run(p.id);
+ assert.deepEqual(db.listDispatchablePendingPrompts().map(row=>row.id),[later.id]);
+ assert.equal(db.workflows.admissionBlock(c.id),null);
+ const j=db.materializePendingPrompt(later.id,id(),id())!;
+ db.updateJob(j.id,'running');assert.throws(()=>finish(db,j.id),/待发/);
+ assert.equal(db.getPendingPrompt(p.id)?.content,'earlier');
+ const query=db.sqlite.prepare("EXPLAIN QUERY PLAN SELECT 1 FROM workflow_admission_queue WHERE id=?").all(db.workflows.assertJob(j.id).id);
+ const plan=query.map(row=>row.detail).join('\n');
+ assert.match(plan,/SEARCH pending USING INDEX pending_prompts_queue_idx/);
+ assert.doesNotMatch(plan,/SCAN (?:pending|blocked|voice|active|wake|held|jobs|voice_submissions|pending_prompts)\b/);
+});
+test('upgrade preserves historical job ownership and prior validation while rejecting a stale pending destination',t=>{
+ const {db,job,root}=fixture(t),a=job();db.updateJob(a.j.id,'running');
+ const old=db.workflows.assertJob(a.j.id);finish(db,a.j.id);
+ const prior=db.workflows.get(old.id)!;
+ const historical=id();
+ db.sqlite.prepare("INSERT INTO workflows(id,user_id,title,state,created_at,updated_at) VALUES(?,?,?,'completed',?,?)")
+   .run(historical,a.c.user_id,'history',prior.created_at,prior.updated_at);
+ const current=job(),p=db.createPendingPrompt(id(),current.c.id,'legacy',selection);
+ db.sqlite.prepare("UPDATE workflow_entities SET workflow_id=? WHERE entity_id=? AND kind='pending'").run(historical,p.id);
+ db.cancelQueuedJob(current.j.id);
+ db.sqlite.exec(`
+   DROP TRIGGER workflow_attach_job;
+   DROP TRIGGER workflow_attach_pending;
+   DROP TRIGGER workflow_attach_pending_ready;
+   DROP TRIGGER workflow_attach_wake;
+   DROP TRIGGER workflow_attach_voice;
+   DROP TRIGGER workflow_followup;
+   DROP TRIGGER workflow_retrack_release;
+   DROP VIEW workflow_admission_queue;
+   CREATE VIEW workflow_admission_queue AS SELECT w.* FROM workflows w
+     WHERE NOT EXISTS(SELECT 1 FROM workflow_validation_waits v WHERE v.workflow_id=w.id AND v.ready=0 AND w.state='queued');
+   DROP VIEW workflow_dispatchable_prompts;
+   DROP VIEW workflow_accepted_prompts;
+   DROP VIEW workflow_open_releases;
+   DROP TABLE workflow_prior_releases;
+   DROP TABLE workflow_prior_results;
+   DROP INDEX workflow_conversations_owner;
+   DROP INDEX workflow_runs_owner;
+   DELETE FROM schema_migrations WHERE version=2026121903;
+   CREATE TRIGGER workflow_attach_job AFTER INSERT ON jobs
+     BEGIN SELECT RAISE(ABORT,'legacy_trigger_was_not_replaced'); END;
+ `);
+ const next=new AppDatabase(root,undefined,false);
+ try {
+   assert.deepEqual(next.workflows.get(old.id),prior);
+   assert.equal(next.workflows.forEntity('job',a.j.id)?.id,old.id);
+   assert.equal(next.workflows.forEntity('pending',p.id)?.id,historical);
+   assert.equal(next.workflows.get(historical)?.state,'completed');
+   assert.equal(next.getPendingPrompt(p.id)?.content,'legacy');
+   assert.deepEqual(next.listDispatchablePendingPrompts(),[]);
+   assert.equal(next.materializePendingPrompt(p.id,id(),id()),undefined);
+   const j=next.createJob(id(),a.c.id,undefined,selection);assert.equal(next.workflows.forEntity('job',j.id)?.id,old.id);
+   next.updateJob(j.id,'running');
+   const close=next.workflows.requestClose(j.id,next.workflows.assertJob(j.id).revision,evidence);
+   const late=next.createJob(id(),a.c.id,undefined,selection);
+   assert.equal(next.workflows.forEntity('job',late.id)?.id,old.id);
+   assert.equal(next.workflows.get(old.id)?.state,'active');
+   assert.throws(()=>next.workflows.requestClose(j.id,close.revision,evidence),/状态已变化/);
+   assert.throws(()=>finish(next,j.id),/待发/);
+   next.finishJob(j.id,a.c.id,'completed');next.workflows.settled(j.id);
+   next.updateJob(late.id,'running');finish(next,late.id);
+   assert.equal(next.workflows.forConversation(a.c.id)?.state,'completed');
+   assert.deepEqual(next.sqlite.prepare('PRAGMA foreign_key_check').all(),[]);
+ }finally{next.close();}
+});
+test('cancelling an unstarted follow-up releases capacity and another question keeps the same identity',t=>{
+ const {db,job}=fixture(t),a=job();db.updateJob(a.j.id,'running');
+ const w=db.workflows.assertJob(a.j.id);finish(db,a.j.id);
+ const follow=job(a.c.id);db.cancelQueuedJob(follow.j.id);db.workflows.reconcileUnstarted();
+ assert.equal(db.workflows.get(w.id)?.state,'aborted');
+ const retry=job(a.c.id);db.workflows.cancelQueued(w.id,a.c.user_id);
+ assert.equal(db.getJob(retry.j.id)?.status,'cancelled');
+ const other=job();db.updateJob(other.j.id,'running');finish(db,other.j.id);
+ const next=job(a.c.id);db.updateJob(next.j.id,'running');
+ assert.equal(db.workflows.assertJob(next.j.id).id,w.id);finish(db,next.j.id);
+});
+test('ownership refuses cross-tenant and unrelated anchors, unsettled executions and archived destinations',t=>{
+ const {db,job}=fixture(t),a=job(),other=id(),now=new Date().toISOString();
+ db.sqlite.prepare("INSERT INTO users(id,username,display_name,password_hash,status,role,created_at,updated_at) VALUES(?,?,?,'','active','member',?,?)").run(other,other,'other',now,now);
+ db.updateJob(a.j.id,'running');
+ for(const uid of [a.c.user_id,other]){
+   const target=db.createConversation(id(),'unrelated',selection,uid);
+   assert.equal(db.workflows.ownsJob(target.id,a.j.id),false);
+   assert.throws(()=>db.createWakePlan({id:id(),conversationId:target.id,createdByJobId:a.j.id,mode:'time',label:'verify',
+     deadlineAt:now,successPrompt:'verify',failurePrompt:'verify',timeoutPrompt:'verify',selection}),/WORKFLOW_OWNER_MISMATCH/);
+   assert.equal(db.workflows.forConversation(target.id),undefined);
+ }
+ db.finishJob(a.j.id,a.c.id,'failed');assert.equal(db.workflows.canContinueAfter(a.c.id,a.j.id),false);
+ db.workflows.settled(a.j.id);assert.equal(db.workflows.canContinueAfter(a.c.id,a.j.id),true);
+ const next=job(a.c.id);db.updateJob(next.j.id,'running');finish(db,next.j.id);
+ db.sqlite.prepare('UPDATE conversations SET archived_at=? WHERE id=?').run(now,a.c.id);
+ assert.equal(db.workflows.canContinueAfter(a.c.id,next.j.id),false);
 });
 test('armed and triggered continuations still block closing, ordinary queued work stays intact',t=>{
  const {db,job}=fixture(t);const a=job();db.updateJob(a.j.id,'running');
@@ -124,7 +330,7 @@ test('armed and triggered continuations still block closing, ordinary queued wor
 test('unsuccessful execution never splits queued work or reports completion',t=>{
  const {db,job}=fixture(t);const a=job();db.updateJob(a.j.id,'running');const w=db.workflows.assertJob(a.j.id);
  const p=db.createPendingPrompt(id(),a.c.id,'next',selection);
- db.workflows.requestClose(a.j.id,db.workflows.assertJob(a.j.id).revision,evidence);
+ assert.throws(()=>db.workflows.requestClose(a.j.id,db.workflows.assertJob(a.j.id).revision,evidence),/待发/);
  db.finishJob(a.j.id,a.c.id,'failed');db.workflows.settled(a.j.id);
  assert.equal(db.workflows.get(w.id)!.state,'blocked');
  assert.equal(db.workflows.forEntity('pending',p.id)!.id,w.id);
@@ -465,4 +671,37 @@ test('automation wake releases the single slot and only its original verificatio
  exits.get(started[2])!();await app.waitForBackgroundTasks();
  assert.equal(started.length,3);assert.equal(app.db.workflows.get(owner.id)?.state,'completed');
  assert.equal(app.db.workflows.forEntity('job',jobs[1].id)?.state,'completed');
+});
+
+for (const capacity of [-1,1]) test(`settled parent and linked wake retain one owner even with new input (capacity ${capacity})`, t=>{
+ const {db,job}=fixture(t,capacity), parent=job();
+ db.updateJob(parent.j.id,'running');
+ const owner=db.workflows.assertJob(parent.j.id).id;
+ const schedule=(label:string)=>db.createWakePlan({id:id(),conversationId:parent.c.id,createdByJobId:parent.j.id,mode:'time',label,deadlineAt:new Date(Date.now()+60000).toISOString(),successPrompt:label,failurePrompt:label,timeoutPrompt:label,selection,newConversation:true});
+ const child=schedule('child'),timer=schedule('timer');
+ db.finishJob(parent.j.id,parent.c.id,'completed');db.workflows.settled(parent.j.id);
+ const event=db.recordWakeEvent(child.id,'deadline','deadline',null,id());
+ const running=db.materializePendingPrompt(event.pendingPrompt!.id,id(),id())!;
+ db.updateJob(running.id,'running');
+ const input=db.createPendingPrompt(id(),parent.c.id,'supplement',selection);
+ db.workflows.reconcileUnstarted();
+ db.workflows.reconcileUnstarted();
+ const next=db.workflows.forConversation(parent.c.id)!;
+ assert.equal(next.id,owner);
+ assert.equal(db.workflows.forEntity('pending',input.id)?.id,next.id);
+ assert.equal(db.workflows.assertJob(running.id).id,owner);
+ assert.equal(db.workflows.forEntity('wake',timer.id)?.id,owner);
+ assert.equal(db.getWakePlan(timer.id)?.state,'armed');
+ const userJob=db.materializePendingPrompt(input.id,id(),id())!;
+ assert.equal(db.workflows.admissionBlock(parent.c.id)?.code,'workflow_running');
+ assert.throws(()=>db.updateJob(userJob.id,'running'),/WORKFLOW_EXECUTOR_UNSETTLED/);
+ assert.equal(db.workflows.forEntity('job',userJob.id)?.id,owner);
+ assert.equal(db.workflows.ownsJob(parent.c.id,running.id),false);
+ assert.equal(db.workflows.ownsJob(child.conversation_id,running.id),true);
+ const sibling=db.recordWakeEvent(timer.id,'timer','deadline',null,id());
+ const continuation=db.materializePendingPrompt(sibling.pendingPrompt!.id,id(),id())!;
+ db.workflows.reconcileUnstarted();
+ assert.match(db.workflows.block(timer.conversation_id)!,/其他会话/);
+ assert.throws(()=>db.updateJob(continuation.id,'running'),/WORKFLOW_EXECUTOR_UNSETTLED/);
+ assert.equal(db.workflows.assertJob(running.id).id,owner);
 });

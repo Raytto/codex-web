@@ -1,13 +1,12 @@
 import {voicePresentation, publicVoicePending} from './voice-presentation.js';
 import crypto from 'node:crypto';
-import { getEncoding } from 'js-tiktoken';
+import { contextTokens as encoding } from './context-tokens.js';
 import type { ConversationRow, StoredAgentSelection } from './db.js';
 import { DotError, DotStore, type DotEvent } from './dot-store.js';
 import type { VoiceProjectContext } from './voice-project-context.js';
 import { voiceIdentifierLiterals } from './voice-identifier-speech.js';
 
 const now = () => new Date().toISOString(), uuid = () => crypto.randomUUID();
-const encoding = getEncoding('o200k_base');
 export type VoiceHooks = {
   // Lifecycle storage keeps text metadata local; native history preheats in the existing execution queue.
   coldMetadataAvailable?: boolean;

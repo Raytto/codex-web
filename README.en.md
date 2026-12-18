@@ -10,9 +10,13 @@ Use it from a desktop or mobile browser, with conversations, files and execution
 
 [Quick start](#quick-start) · [Optional capabilities](#optional-capabilities) · [Documentation](#documentation) · [Cloud deployment runbook](AI_CLOUD_DEPLOYMENT_RUNBOOK.md)
 
-[Complete setup guide](docs/SETUP_GUIDE.en.md) · [Upgrade checks](docs/UPGRADE_20261208.md)
+[Complete setup guide](docs/SETUP_GUIDE.en.md) · [Upgrade checks](docs/UPGRADE_20261218.md)
 
-Latest update: reply choices above the composer, stable transcribing message slots, ordered guidance, draft image previews and storage contention recovery. Preserve local state/configuration and refresh open tabs after upgrading.
+Follow-ups, pending messages and voice guidance stay with the same task. Open a new conversation for independent work. Replies can show the model and reasoning effort actually used. Edit a queued message with multiple recordings. Transient recognition failures get up to five automatic retries. Where offered, switch providers for just one recording.
+
+This release adds rapid model and reasoning changes, 20-minute voice input, draft conflict recovery, resumable remote results and title retries.
+
+**Where do files live?** Local storage is the default. It needs no cloud setup and keeps reads fast and independent of a network connection. For large histories or a small disk, [choose an encrypted archive](docs/STORAGE_LIFECYCLE.md#destination) on your own Aliyun Drive in a dedicated folder. Verified, eligible files can free local space. Restores require connectivity and your decryption key, take time and may incur storage or traffic charges. Keep independent backups in either case.
 
 ## What you can do
 
@@ -199,7 +203,7 @@ The development URL is `http://127.0.0.1:5173/codex-web/`. The full application 
 | Project and personal tools | [Project boards](docs/features/PERSONAL_KANBAN.md) · [Opportunity cards](docs/OPPORTUNITY_CARDS.md) · [Judgment book](docs/JUDGMENT_BOOK.md) |
 | Reading and sharing | [Reader](docs/READER_PROGRESSIVE_LOADING.md) · [Public sharing](docs/PUBLIC_FILE_SHARING.md) · [Interactive HTML](docs/WEB_PRESENTATIONS.md) |
 | Other executors and models | [Remote Worker](remote-worker/README.md) · [Gemini / Antigravity](docs/MULTI_ENGINE.md) |
-| Most recent public feature update | [December 8, 2026 upgrade notes](docs/UPGRADE_20261208.md) |
+| Most recent public feature update | [Current upgrade notes](docs/UPGRADE_20261218.md) |
 
 This page follows the implementation on public `main`. Historical updates and migration details live in the linked guides.
 

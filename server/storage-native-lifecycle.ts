@@ -13,7 +13,7 @@ import {STORAGE_DAY} from './storage-lifecycle-policy.js';
 import {acquireCodexLifecycleLock,assertNoUnmanagedCodexRuntime} from './codex-lifecycle-lock.js';
 import {collectConversationLineage,readLineageInventory,mutateThreadIndex,validateRestoredLineage,indexPathKind,type ThreadLineage,type LineageInventory} from './conversation-lineage.js';
 import type {ColdManifest} from './conversation-cold-storage.js';
-import {nativeHistoryDefinition,nativeHistoryDigests,snapshotNativeHistoryPage,removeNativeHistoryParts,restoreNativeHistoryPage,
+import {nativeHistoryDefinition,nativeHistoryDigests,refreshPreparingHistory,snapshotNativeHistoryPage,removeNativeHistoryParts,restoreNativeHistoryPage,
   type NativeHistoryDefinition,type NativeHistoryDigest,type NativeHistoryPage} from './storage-native-partitions.js';
 
 type NativeUnit={id:string;user_id:string;conversation_id:string;created_at:number;last_used_at:number;retention_days:number;
@@ -125,6 +125,7 @@ export function validateLegacyNativeRollouts(home:string,requested:string,paths:
  * the final comparison, isolation and consistent restoration hold that lock. */
 export class StorageNativeLifecycle {
   readonly files:StorageFileLifecycle;
+  beforeIsolation?:(id:string,user:string,manifest:string)=>Promise<void>;
   constructor(readonly catalog:StorageCatalog,readonly chunks:StorageChunkStore,readonly roots:StorageRoots,readonly isolationRoot:string,
     readonly guardItem:(item:StorageItem,file:string)=>void){
     this.files=new StorageFileLifecycle(catalog,chunks,isolationRoot,(u,r)=>storageRoot(catalog,roots,u,r),guardItem);
@@ -149,7 +150,12 @@ export class StorageNativeLifecycle {
       trustedUsedAt:unit.last_used_at,timeBasis:'native-thread-business-time',recoveryDependency:unit.retention_days===60});
     this.catalog.link(unit.user_id,item.id,'native-conversation',unit.conversation_id);
     const prior=item.current_version?this.catalog.version(unit.user_id,item.current_version):null;
-    this.guardItem(item,file);const stat=fs.statSync(file),data=await this.chunks.archiveFile(unit.user_id,file,{firstSeenAt:item.enrolled_at});
+    this.guardItem(item,file);const stat=fs.statSync(file);
+    if(this.catalog.immediate && prior?.verified_at && stat.size===prior.logical_bytes && sha256Path(file)===prior.sha256){
+      this.catalog.reference(unit.user_id,prior.id,'native-unit',unit.id);
+      return {itemId:item.id,versionId:prior.id};
+    }
+    const data=await this.chunks.archiveFile(unit.user_id,file,{firstSeenAt:item.enrolled_at});
     const v=this.catalog.registerVersion(unit.user_id,item.id,data);
     const m:FileManifest={format:'pp-storage-file-v1',userId:unit.user_id,itemId:item.id,versionId:v.id,name,locator,
       sha256:data.sha256,bytes:data.bytes,mode:stat.mode&0o777,uid:stat.uid,gid:stat.gid,chunks:data.chunks.map(c=>c.id)};
@@ -167,6 +173,7 @@ export class StorageNativeLifecycle {
     const userId=String(c.user_id),home=this.home(userId);
     let unit=this.catalog.db.prepare(`SELECT * FROM storage_native_units WHERE conversation_id=? AND (state IN ('preparing','verified','isolating','isolated','evicting','cold') OR (? AND state='restored'))
       AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.lineage.threads') t WHERE json_extract(t.value,'$.id')=?) ORDER BY created_at DESC LIMIT 1`).get(conversationId,this.catalog.local24h?1:0,requested) as NativeUnit|undefined;
+    if(unit && unit.user_id!==userId)throw new Error('native_unit_owner_mismatch');
     if(unit?.state==='restored')unit=undefined;
     if(unit && ['isolated','evicting','cold'].includes(unit.state))return unit.id;
     if(unit?.state==='verified' && this.catalog.local24h){
@@ -186,7 +193,29 @@ export class StorageNativeLifecycle {
       }finally{unlock();}
     }
     let m:UnitManifest;
-    if(unit)m=this.manifest(unit,false);
+    if(unit){
+      m=this.manifest(unit,false);
+      if(unit.state==='preparing' && !unit.verified_at && !unit.isolated_at && !unit.removed_at && !m.complete && m.history){
+        const unlock=this.locked(home);
+        try{
+          const updated=refreshPreparingHistory(home,m.history,m.digests,{userId,threadIds:m.lineage.threads.map(t=>t.id),engineVersion});
+          if(updated){
+            // Never append new-schema pages to old cursors. Prior versions
+            // remain referenced, and verified rollouts are retained by ID.
+            const old=unit,next={...m,history:updated.history,digests:updated.digests,parts:[]};
+            this.catalog.transaction(()=>{
+              const result=this.catalog.db.prepare(`UPDATE storage_native_units SET manifest_json=?,manifest_sha256=?
+                WHERE id=? AND user_id=? AND state='preparing' AND verified_at IS NULL AND manifest_sha256=?`)
+                .run(JSON.stringify(next),digest(next),old.id,userId,old.manifest_sha256);
+              if(!result.changes)throw new Error('native_unit_preparation_changed');
+              this.catalog.audit(userId,null,null,'native_history_preparation_refreshed',0,
+                {unit:old.id,priorManifest:old.manifest_sha256,priorPages:m.parts.length,migration:updated.history.schema.some(s=>s.name==='thread_history_projection_state' && s.sql.includes('items_revision'))?11:10,schema:updated.history.schemaSha256});
+            });
+            m=next;
+          }
+        }finally{unlock();}
+      }
+    }
     else{
       const release=this.locked(home);
       try{
@@ -232,7 +261,15 @@ export class StorageNativeLifecycle {
         const previous=this.catalog.local24h?this.catalog.db.prepare(`SELECT * FROM storage_native_units WHERE user_id=? AND state='restored'
           AND EXISTS(SELECT 1 FROM json_each(manifest_json,'$.lineage.threads') t WHERE json_extract(t.value,'$.id')=?) ORDER BY created_at DESC LIMIT 1`).get(userId,requested) as NativeUnit|undefined:undefined;
         if(previous)known=Math.max(known,previous.restored_at??0);
-        if(!(options.prepareOnly&&previous) && known+(previous?STORAGE_DAY:options.cachePressure?15*60_000:retention*STORAGE_DAY)>this.catalog.now())return null;
+        // Some legacy restores predate native units. Only a fully imported
+        // family may skip first admission. New relatives keep normal retention.
+        const legacyWarm=this.catalog.immediate && !previous && result.lineage.threads.every(t=>t.paths.every(relative=>
+          this.catalog.db.prepare(`SELECT 1 FROM storage_items i JOIN storage_legacy_members l ON l.item_id=i.id
+            AND l.user_id=i.user_id AND l.version_id=i.current_version JOIN storage_legacy_imports x ON x.subject_id=l.subject_id
+            AND x.generation=l.generation AND x.user_id=l.user_id AND x.kind=l.kind
+            WHERE l.kind='conversation' AND l.subject_id=? AND i.user_id=? AND i.locator_json=? AND x.verified_at IS NOT NULL`)
+            .get(conversationId,userId,JSON.stringify({root:'native',path:relative}))));
+        if(!legacyWarm && !(options.prepareOnly&&previous) && known+(previous?this.catalog.localHoldMs:options.cachePressure?15*60_000:retention*STORAGE_DAY)>this.catalog.now())return null;
         const id=crypto.randomUUID(),history=nativeHistoryDefinition(home,{userId,threadIds:result.lineage.threads.map(t=>t.id),engineVersion});
         const digests=history?nativeHistoryDigests(home,history):{};
         if(options.cachePressure && !this.catalog.local24h){
@@ -319,6 +356,10 @@ export class StorageNativeLifecycle {
         const lastUsed=Math.max(unit.last_used_at,...m.rollouts.map(p=>this.catalog.item(userId,p.itemId).last_used_at));
         if(lastUsed!==unit.last_used_at){this.catalog.db.prepare('UPDATE storage_native_units SET last_used_at=? WHERE id=?').run(lastUsed,unit.id);unit={...unit,last_used_at:lastUsed};}
       }
+      if(this.beforeIsolation){
+        const published=this.catalog.db.prepare('SELECT manifest_sha256 FROM storage_native_units WHERE id=? AND user_id=?').get(unit.id,userId);
+        await this.beforeIsolation(unit.id,userId,String(published?.manifest_sha256));
+      }
       // All bytes and the history/index unit are verified before the first
       // rollout is moved. Reused chunks make this phase local and bounded.
       const release=this.locked(home);
@@ -335,8 +376,75 @@ export class StorageNativeLifecycle {
       throw e;
     }
   }
+  /** A verified old generation can have new projection fields even while
+   * isolated. Preserve the original page references, upload only changed
+   * tables, then compare-and-swap the complete mapping. The final queue
+   * must publish and prove this new mapping before any local deletion. */
+  async refreshIsolatedHistory(id:string,userId:string,available:()=>void):Promise<boolean>{
+    const unit=this.catalog.db.prepare("SELECT * FROM storage_native_units WHERE id=? AND user_id=? AND state IN ('isolated','evicting')").get(id,userId) as NativeUnit|undefined;
+    if(!unit)return false;
+    const m=this.manifest(unit),home=this.home(userId);
+    if(!m.history)return false;
+    const inspect=()=>{
+      const unlock=this.locked(home);
+      try{
+        return refreshPreparingHistory(home,m.history!,m.digests,{userId,threadIds:m.lineage.threads.map(t=>t.id),engineVersion:process.env.STORAGE_ENGINE_VERSION||'unknown'});
+      }finally{unlock();}
+    };
+    const update=inspect();
+    if(!update?.populated)return false;
+    const {history,digests}=update;
+    const parts:Part[]=[];
+    for(const table of history.tables){
+      if(digests[table].sha256===m.digests[table].sha256){
+        parts.push(...m.parts.filter(p=>p.table===table));continue;
+      }
+      let cursor:SQLInputValue[]|null=null,rows=0;
+      const sum=crypto.createHash('sha256');
+      for(let n=0;;n++){
+        available();this.chunks.checkBudget();
+        const relative=`${unit.id}/upgrade-${digests[table].sha256}-${table}-${n}.jsonl`;
+        const directory=storageRoot(this.catalog,this.roots,userId,'native-snapshots');
+        fs.mkdirSync(directory,{recursive:true,mode:0o700});
+        const file=safeStorageMember(directory,relative);
+        fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
+        const unlock=this.locked(home);
+        let page:NativeHistoryPage;
+        try{
+          if(fs.existsSync(file))fs.unlinkSync(file);
+          page=snapshotNativeHistoryPage(home,history,table,cursor,file,Math.min(this.chunks.policy.chunkBytes,LEGACY_CHUNK_BYTES));
+        }finally{unlock();}
+        try{
+          const member=await this.prepareFile(unit,file,{root:'native-snapshots',path:relative},path.basename(relative));
+          const version=this.catalog.version(userId,member.versionId);
+          if(version.sha256!==page.sha256 || version.logical_bytes!==page.bytes)throw new Error('native_history_page_checksum');
+          const input=fs.createReadStream(file);
+          for await(const chunk of input)sum.update(chunk);
+          rows+=page.rows;
+          parts.push({...page,...member});
+          this.catalog.db.prepare("UPDATE storage_versions SET state='cold' WHERE id=?").run(member.versionId);
+        }finally{fs.unlinkSync(file);}
+        if(page.done)break;
+        cursor=page.cursor;
+      }
+      if(rows!==digests[table].rows || sum.digest('hex')!==digests[table].sha256)throw new Error('native_history_rows_conflict');
+    }
+    available();
+    const next={...m,history,digests,parts},unlock=this.locked(home);
+    try{
+      if(JSON.stringify(nativeHistoryDigests(home,history))!==JSON.stringify(digests))throw new Error('native_history_rows_conflict');
+      this.catalog.transaction(()=>{
+        const result=this.catalog.db.prepare(`UPDATE storage_native_units SET manifest_json=?,manifest_sha256=?,verified_at=?
+          WHERE id=? AND user_id=? AND state=? AND manifest_sha256=? AND verified_at=?`)
+          .run(JSON.stringify(next),digest(next),this.catalog.now(),id,userId,unit.state,unit.manifest_sha256,unit.verified_at);
+        if(!result.changes)throw new Error('native_unit_preparation_changed');
+        this.catalog.audit(userId,null,null,'native_isolated_history_refreshed',0,{unit:id,priorManifest:unit.manifest_sha256,manifest:digest(next)});
+      });
+    }finally{unlock();}
+    return true;
+  }
   purgeHistory(unit:NativeUnit,releaseReplicas?:()=>number):number{
-    if(!(this.catalog.local24h?['isolated','evicting','cold']:['isolated','evicting']).includes(unit.state) || !unit.isolated_at || (this.catalog.local24h?Math.max(unit.verified_at??0,unit.last_used_at,unit.restored_at??0)+STORAGE_DAY:unit.isolated_at+this.chunks.policy.graceMs)>this.catalog.now())return 0;
+    if(!(this.catalog.local24h?['isolated','evicting','cold']:['isolated','evicting']).includes(unit.state) || !unit.isolated_at || (this.catalog.local24h?Math.max(unit.verified_at??0,unit.last_used_at,unit.restored_at??0)+this.catalog.localHoldMs:unit.isolated_at+this.chunks.policy.graceMs)>this.catalog.now())return 0;
     const m=this.manifest(unit),home=this.home(unit.user_id),release=this.locked(home);
     try{
       for(const member of m.rollouts){const item=this.catalog.item(unit.user_id,member.itemId);

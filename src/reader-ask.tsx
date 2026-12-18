@@ -529,7 +529,7 @@ type ReaderPanelGeometry = { left: number; top: number; width: number; height: n
 type ReaderPanelDrag = ReaderPanelGeometry & { pointerId: number; startX: number; startY: number };
 type ReaderPanelResize = ReaderPanelGeometry & { pointerId: number; startX: number; startY: number; direction: "top-left" | "bottom-right" };
 
-export function ReaderAskBubble({ conversationId, conversationTitle, quoteExcerpt, quoteLabel, userInitials, open, closing, onClose }: {
+type ReaderAskBubbleProps = {
   conversationId: string;
   conversationTitle: string;
   quoteExcerpt: string;
@@ -538,7 +538,13 @@ export function ReaderAskBubble({ conversationId, conversationTitle, quoteExcerp
   open: boolean;
   closing?: boolean;
   onClose: () => void;
-}) {
+};
+
+export function ReaderAskBubble(props: ReaderAskBubbleProps) {
+  return <ReaderAskPanel key={props.conversationId} {...props} />;
+}
+
+function ReaderAskPanel({ conversationId, conversationTitle, quoteExcerpt, quoteLabel, userInitials, open, closing, onClose }: ReaderAskBubbleProps) {
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -550,6 +556,7 @@ export function ReaderAskBubble({ conversationId, conversationTitle, quoteExcerp
   const [voiceIds, setVoiceIds] = useState<string[]>([]);
   const [files, setFiles] = useState<File[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const sending = useRef(false);
   const [readerVoiceState, setReaderVoiceState] = useState<"idle" | "recording" | "transcribing">("idle");
   const [streamingContent, setStreamingContent] = useState("");
   const [activities, setActivities] = useState<Array<{ label?: string; kind?: string; detail?: string; status?: string }>>([]);
@@ -585,6 +592,8 @@ export function ReaderAskBubble({ conversationId, conversationTitle, quoteExcerp
   }, [conversationId, syncActivity]);
 
   const connectJob = useCallback((job: Job) => {
+    // A delayed send or activity response can arrive after switching readers.
+    if (!panelRef.current) return;
     if (lastJobIdRef.current === job.id && eventSourceRef.current?.readyState !== EventSource.CLOSED) return;
     eventSourceRef.current?.close();
     lastJobIdRef.current = job.id;
@@ -638,7 +647,7 @@ export function ReaderAskBubble({ conversationId, conversationTitle, quoteExcerp
     return () => window.cancelAnimationFrame(frame);
   }, [detail, loading, open]);
 
-  useEffect(() => () => { eventSourceRef.current?.close(); }, []);
+  useEffect(() => () => { eventSourceRef.current?.close(); eventSourceRef.current = null; }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -646,7 +655,7 @@ export function ReaderAskBubble({ conversationId, conversationTitle, quoteExcerp
       void api.conversationActivity(conversationId).then((activity) => {
         syncActivity(activity);
         if (activity.activeJob) connectJob(activity.activeJob);
-        if (!activity.activeJob && pendingQuestion) void refreshConversation().then(() => { setPendingQuestion(""); setPendingQuote(""); setSubmitting(false); });
+        if (!activity.activeJob && pendingQuestion && !sending.current) void refreshConversation().then(() => { setPendingQuestion(""); setPendingQuote(""); setSubmitting(false); });
       }).catch(() => undefined);
     }, 2_500);
     return () => window.clearInterval(timer);
@@ -671,11 +680,14 @@ export function ReaderAskBubble({ conversationId, conversationTitle, quoteExcerp
   async function send() {
     const message = input.trim();
     if (!message || submitting || !selection) return;
+    if (sending.current || closing || !open) return;
+    sending.current = true;
     const submittedQuote = quote;
     setSubmitting(true); setError(""); setPendingQuestion(message); setPendingQuote(submittedQuote); setInput(""); setStreamingContent("");
     window.requestAnimationFrame(() => { const container = historyRef.current; if (container) container.scrollTop = container.scrollHeight; });
     try {
       const result = await api.sendMessage(conversationId, message, files, quote, false, voiceIds, selection);
+      if (!panelRef.current) return;
       // The quoted passage is a one-shot context for this request. Clear it
       // only after the server accepts the message so a failed send can still
       // be retried without losing the user's reference.
@@ -687,8 +699,9 @@ export function ReaderAskBubble({ conversationId, conversationTitle, quoteExcerp
       else if (result.activeJob) connectJob(result.activeJob);
       else void api.conversationActivity(conversationId).then((activity) => { syncActivity(activity); if (activity.activeJob) connectJob(activity.activeJob); }).catch(() => undefined);
     } catch (reason) {
+      setInput((current) => current || input);
       setPendingQuestion(""); setPendingQuote(""); setSubmitting(false); setError(reason instanceof Error ? reason.message : "发送失败，请重试。");
-    }
+    } finally { sending.current = false; }
   }
 
   async function stop() {
@@ -832,7 +845,7 @@ export function ReaderAskBubble({ conversationId, conversationTitle, quoteExcerp
       model={selection?.model ?? ""}
       reasoningEffort={selection?.reasoningEffort ?? ""}
       agentOptions={agentOptions}
-      disabled={loading}
+      disabled={loading || closing || !selection}
       submitting={submitting}
       collapsed={composerCollapsed}
       canSend={Boolean(input.trim() && selection)}
@@ -851,7 +864,11 @@ export function ReaderAskBubble({ conversationId, conversationTitle, quoteExcerp
       onReasoningChange={(effort) => setSelection((current) => current ? { ...current, reasoningEffort: effort } : current)}
       onSend={() => void send()}
       onStop={() => void stop()}
-      onTranscript={(text, id) => { setInput((current) => current ? `${current}${/\s$/.test(current) ? "" : "\n"}${text}` : text); setVoiceIds((current) => [...current, id].slice(-20)); }}
+      onTranscript={(text, id, context) => {
+        const ids = context?.transcriptParts?.map((part) => part.transcriptionId) ?? [id];
+        setInput((current) => current ? `${current}${/\s$/.test(current) ? "" : "\n"}${text}` : text);
+        setVoiceIds((current) => [...new Set([...current, ...ids])].slice(-20));
+      }}
       onVoiceStateChange={setReaderVoiceState}
     />
   </aside>;

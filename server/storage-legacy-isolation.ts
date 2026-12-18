@@ -1,3 +1,4 @@
+import {isSqliteBusy} from './sqlite-contention.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -18,7 +19,7 @@ const time=(s:unknown)=>typeof s==='string' && Number.isFinite(Date.parse(s)) ? 
 
 /** Current state and last updated time are deliberately absent from this key.
  * Rewarming cannot hide or restart the grace period of an earlier generation. */
-export function importLegacyIsolation(db:DatabaseSync):{imported:number;issues:Array<{kind:string;id:string;reason:string}>} {
+export function importLegacyIsolation(db:DatabaseSync,only?:{kind:string;id:string;generation:number}):{imported:number;issues:Array<{kind:string;id:string;reason:string}>} {
   const issues:Array<{kind:string;id:string;reason:string}>=[];let imported=0;
   const put=(r:LegacyGeneration)=>{
     if(!r.isolated_path || !r.isolated_at || !r.verified_at || !/^[a-f0-9]{64}$/.test(r.archive_sha256)
@@ -32,10 +33,12 @@ export function importLegacyIsolation(db:DatabaseSync):{imported:number;issues:A
       || existing.archive_sha256!==r.archive_sha256 || existing.isolated_path!==r.isolated_path)throw new Error('legacy_generation_identity_conflict');
   };
   for(const kind of ['conversation','reader','voice'] as const){
+    if(only && only.kind!==kind)continue;
     const table=kind==='conversation'?'conversation_storage_audit':kind==='reader'?'reading_storage_audit':'voice_recording_storage_audit';
     const idColumn=kind==='conversation'?'conversation_id':kind==='reader'?'version_id':'transcription_id';
     const action=kind==='voice'?'archive_remote_verified':'remote_verify';
-    const rows=storageMetadataRows(db,`SELECT rowid AS _storage_rowid,${idColumn} AS id,generation,details_json,created_at FROM ${table} WHERE action=?`,[action]);
+    const rows=storageMetadataRows(db,`SELECT rowid AS _storage_rowid,${idColumn} AS id,generation,details_json,created_at FROM ${table} WHERE action=? ${only?'AND '+idColumn+'=? AND generation=?':''}`,
+      only?[action,only.id,only.generation]:[action]);
     for(const raw of rows){
       const id=String(raw.id),generation=Number(raw.generation);
       try{
@@ -63,7 +66,7 @@ export function importLegacyIsolation(db:DatabaseSync):{imported:number;issues:A
         put({kind,subject_id:id,generation,user_id:userId,manifest_json:manifest,manifest_sha256:manifestHash,remote_drive:drive,
           remote_path:remote,archive_sha256:sha,archive_bytes:bytes,verified_at:time(raw.created_at)!,isolated_path:isolatedPath,
           isolated_at:time(evict.created_at),purge_started_at:null,released_at:null,blocked_reason:null});
-      }catch(e){issues.push({kind,id,reason:e instanceof Error?e.message:'legacy_import_failed'});}
+      }catch(e){if(isSqliteBusy(e))throw e;issues.push({kind,id,reason:e instanceof Error?e.message:'legacy_import_failed'});}
     }
   }
   return {imported,issues};
@@ -80,7 +83,7 @@ export function legacyIsolationDue(db:DatabaseSync,now=Date.now(),graceDays=3):L
 }
 
 /** Read-only preflight: missing bytes alone never prove a historical release. */
-export function legacyIsolationState(db:DatabaseSync,row:LegacyGeneration,isolationRoot:string,now=Date.now()):{expected:string;missing:boolean;priorAt:number|null}{
+export function legacyIsolationState(db:DatabaseSync,row:LegacyGeneration,isolationRoot:string,now=Date.now(),committed=false):{expected:string;missing:boolean;priorAt:number|null}{
  const current=db.prepare('SELECT * FROM storage_legacy_generations WHERE kind=? AND subject_id=? AND generation=?').get(row.kind,row.subject_id,row.generation) as LegacyGeneration;
  if(!current)throw new Error('legacy_generation_missing');
  for(const key of ['user_id','manifest_sha256','remote_drive','remote_path','archive_sha256','archive_bytes','isolated_path','isolated_at'] as const)
@@ -99,8 +102,17 @@ export function legacyIsolationState(db:DatabaseSync,row:LegacyGeneration,isolat
       const idColumn=row.kind==='conversation'?'conversation_id':row.kind==='voice'?'transcription_id':'version_id';
       const prior=db.prepare(`SELECT created_at FROM ${table} WHERE ${idColumn}=? AND generation=? AND action='local_isolation_purged' ORDER BY created_at DESC LIMIT 1`).get(row.subject_id,row.generation);
       const priorAt=time(prior?.created_at),parent=path.dirname(expected),base=path.basename(expected);
-      const trash=fs.existsSync(parent)&&fs.readdirSync(parent).some(name=>name.startsWith(`.purged-${base}-`)||name.startsWith(`${base}.purged-`));
-      if(trash)throw new Error('legacy_isolation_trash_pending');
+      const trash=fs.existsSync(parent)?fs.readdirSync(parent).filter(name=>name.startsWith(`.purged-${base}-`)||name.startsWith(`${base}.purged-`)):[];
+      // The old voice purger renamed before its CAS and audit. Resume only
+      // the one exact generation with a canonical UUID suffix. Purge still
+      // requires the whole local hash, ownership, remote proof and locks.
+      if(committed && row.kind==='voice' && trash.length===1 && trash[0].startsWith(base+'.purged-')
+        && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(trash[0].slice(base.length+8))){
+        const file=safeStorageMember(root,path.relative(root,path.join(parent,trash[0])));
+        if(!fs.lstatSync(file).isFile())throw new Error('legacy_isolation_trash_pending');
+        return {expected:file,missing:false,priorAt};
+      }
+      if(trash.length)throw new Error('legacy_isolation_trash_pending');
       if(!current.purge_started_at&&(!priorAt||priorAt<(current.isolated_at??now)+3*STORAGE_DAY||priorAt>now))throw new Error('legacy_isolation_missing_unexplained');
  return {expected,missing:true,priorAt};
 }
@@ -108,17 +120,17 @@ export function legacyIsolationState(db:DatabaseSync,row:LegacyGeneration,isolat
 /** Existing subject lock is required. Caller reconciles live activity and
  * validates the exact remote immutable object before passing remoteVerified. */
 export function purgeLegacyGeneration(db:DatabaseSync,row:LegacyGeneration,options:{isolationRoot:string;remoteVerified:boolean;
-  now?:number;graceDays?:number;finalReadback?:boolean;reconcileMissingOnly?:boolean;guard?:(paths:string[])=>void}):{releasedBytes:number;alreadyMissing:boolean} {
+  now?:number;graceDays?:number;finalReadback?:boolean;committed?:boolean;reconcileMissingOnly?:boolean;guard?:(paths:string[])=>void}):{releasedBytes:number;alreadyMissing:boolean} {
   const now=options.now??Date.now(),grace=options.graceDays??3;
   try{
     const current=db.prepare('SELECT * FROM storage_legacy_generations WHERE kind=? AND subject_id=? AND generation=?').get(row.kind,row.subject_id,row.generation) as LegacyGeneration;
     for(const key of ['user_id','manifest_sha256','remote_drive','remote_path','archive_sha256','archive_bytes','isolated_path','isolated_at'] as const)
       if(current[key]!==row[key])throw new Error('legacy_generation_changed_before_purge');
     if(current.released_at)return {releasedBytes:0,alreadyMissing:true};
-    if(!options.remoteVerified || !current.verified_at || !current.isolated_at || grace<(options.finalReadback?1:3) || current.isolated_at+grace*STORAGE_DAY>now)throw new Error('legacy_purge_not_verified_or_due');
+    if(!options.remoteVerified || !current.verified_at || !current.isolated_at || grace<(options.committed?0:options.finalReadback?1:3) || current.isolated_at+grace*STORAGE_DAY>now)throw new Error('legacy_purge_not_verified_or_due');
     if(hash(current.manifest_json)!==current.manifest_sha256)throw new Error('legacy_manifest_hash');
     const m=JSON.parse(current.manifest_json);
-    const {expected,missing,priorAt}=legacyIsolationState(db,row,options.isolationRoot,now);
+    const {expected,missing,priorAt}=legacyIsolationState(db,row,options.isolationRoot,now,options.committed);
     if(options.reconcileMissingOnly&&!missing)throw new Error('legacy_isolation_reappeared');
     if(missing){
       db.exec('SAVEPOINT legacy_release_reconcile');
@@ -134,12 +146,14 @@ export function purgeLegacyGeneration(db:DatabaseSync,row:LegacyGeneration,optio
     const entries:Array<{relative:string;size:number;sha256:string}>=row.kind==='voice'?[{relative:'',size:m.size,sha256:m.sha256}]:m.entries.map((e:{kind?:string;relativePath:string;size:number;sha256:string})=>({
       relative:row.kind==='conversation'?`${e.kind}/${e.relativePath}`:e.relativePath,size:e.size,sha256:e.sha256}));
     const expectedFiles=new Map(entries.map(e=>[e.relative,e])),files:string[]=[];let bytes=0;
+    const directories:string[]=[],fingerprints=new Map<string,string>();
+    const fingerprint=(s:fs.Stats)=>[s.dev,s.ino,s.size,s.ctimeMs,s.mtimeMs,s.nlink].join(':');
     const walk=(file:string,relative:string)=>{
       const stat=fs.lstatSync(file);if(stat.isSymbolicLink())throw new Error('legacy_isolation_symlink');bytes+=stat.blocks*512;
-      if(stat.isDirectory()){for(const name of fs.readdirSync(file))walk(path.join(file,name),relative?`${relative}/${name}`:name);return;}
+      if(stat.isDirectory()){directories.push(file);for(const name of fs.readdirSync(file))walk(path.join(file,name),relative?`${relative}/${name}`:name);return;}
       const entry=expectedFiles.get(relative);
       if(!stat.isFile() || stat.nlink!==1 || !entry || stat.size!==entry.size || sha256Path(file)!==entry.sha256)throw new Error('legacy_isolation_member_changed');
-      files.push(file);expectedFiles.delete(relative);
+      fingerprints.set(file,fingerprint(stat));files.push(file);expectedFiles.delete(relative);
     };
     walk(expected,'');if(expectedFiles.size && !current.purge_started_at)throw new Error('legacy_isolation_member_missing');
     (options.guard??((paths:string[])=>paths.forEach(assertFileNotOpen)))(files);
@@ -150,11 +164,17 @@ export function purgeLegacyGeneration(db:DatabaseSync,row:LegacyGeneration,optio
       .run(now,row.kind,row.subject_id,row.generation);
     // Delete only this exact verified generation. The current conversation may
     // be local or on a later generation; no state=cold filter is used.
-    fs.rmSync(expected,{recursive:row.kind!=='voice'});
+    if(expected!==current.isolated_path && fs.existsSync(current.isolated_path!))throw new Error('legacy_isolation_reappeared');
+    for(const file of files){
+      if(fs.realpathSync(file)!==file || fingerprint(fs.lstatSync(file))!==fingerprints.get(file))throw new Error('legacy_isolation_member_changed');
+      fs.unlinkSync(file);
+    }
+    // A concurrent addition must survive. Never recursively delete a tree.
+    for(const directory of directories.reverse())fs.rmdirSync(directory);
     db.prepare('UPDATE storage_legacy_generations SET released_at=?,blocked_reason=NULL WHERE kind=? AND subject_id=? AND generation=?').run(now,row.kind,row.subject_id,row.generation);
-    if(row.kind==='conversation')db.prepare('UPDATE conversation_storage SET local_isolated_path=NULL WHERE conversation_id=? AND local_isolated_path=?').run(row.subject_id,expected);
-    else if(row.kind==='voice')db.prepare('UPDATE voice_transcriptions SET audio_local_isolated_path=NULL WHERE id=? AND audio_local_isolated_path=?').run(row.subject_id,expected);
-    else db.prepare('UPDATE reading_source_versions SET local_isolated_path=NULL WHERE id=? AND local_isolated_path=?').run(row.subject_id,expected);
+    if(row.kind==='conversation')db.prepare('UPDATE conversation_storage SET local_isolated_path=NULL WHERE conversation_id=? AND local_isolated_path=?').run(row.subject_id,current.isolated_path);
+    else if(row.kind==='voice')db.prepare('UPDATE voice_transcriptions SET audio_local_isolated_path=NULL WHERE id=? AND audio_local_isolated_path=?').run(row.subject_id,current.isolated_path);
+    else db.prepare('UPDATE reading_source_versions SET local_isolated_path=NULL WHERE id=? AND local_isolated_path=?').run(row.subject_id,current.isolated_path);
     db.prepare('INSERT INTO storage_audit(user_id,item_id,version_id,action,at,bytes,details_json) VALUES(?,NULL,NULL,?,?,?,?)')
       .run(row.user_id,'legacy_physically_released',now,bytes,JSON.stringify({kind:row.kind,id:row.subject_id,generation:row.generation}));
     return {releasedBytes:bytes,alreadyMissing:false};

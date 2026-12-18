@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canRunPendingPromptImmediately, modelMenuOptions, modelReasoningOptions, pendingPromptActionMode, reasoningForModel } from "../src/agent-model-options.js";
+import { modelMenuOptions, modelReasoningOptions, pendingPromptActionMode, reasoningForModel } from "../src/agent-model-options.js";
 import type { AgentOptions } from "../src/api.js";
 
 const options: AgentOptions = {
@@ -45,24 +45,31 @@ test("running requests never accept a queued prompt for a different model or eng
   assert.equal(pendingPromptActionMode(codexJob, "antigravity:gemini"), "queue");
   assert.equal(pendingPromptActionMode({ status: "running", agent_model: "antigravity:gemini" }, "antigravity:gemini"), "queue");
   assert.equal(pendingPromptActionMode({ status: "running", agent_model: "antigravity:gemini", reasoning_effort: "high" }, "antigravity:gemini", "high", true), "steer");
-  assert.equal(pendingPromptActionMode({ status: "running", agent_model: "antigravity:gemini", reasoning_effort: "high" }, "antigravity:gemini", "low", true), "queue");
-  assert.equal(canRunPendingPromptImmediately("steer", "codex-model", "codex-model"), true);
-  assert.equal(canRunPendingPromptImmediately("steer", "codex-other", "codex-model"), false);
-  assert.equal(canRunPendingPromptImmediately("steer", "antigravity:gemini", "codex-model"), false);
-  assert.equal(canRunPendingPromptImmediately("queue", "codex-model", "codex-model"), false);
-  assert.equal(canRunPendingPromptImmediately("insert", "antigravity:gemini"), true);
-  assert.equal(pendingPromptActionMode(null, "antigravity:gemini"), "insert");
+  assert.equal(pendingPromptActionMode({ status: "running", agent_model: "antigravity:gemini", reasoning_effort: "high" }, "antigravity:gemini", "low", true), "steer");
+  assert.equal(pendingPromptActionMode(null, "antigravity:gemini"), "queue");
+  assert.equal(pendingPromptActionMode(undefined, "codex-model"), "queue");
+  assert.equal(pendingPromptActionMode({ ...codexJob, status: "completed" }, "codex-model"), "queue");
   assert.equal(pendingPromptActionMode({ status: 'running', agent_model: 'claude:sonnet', reasoning_effort: 'high' }, 'claude:sonnet', 'high'), 'steer');
   assert.equal(pendingPromptActionMode({ status: 'running', agent_model: 'claude:sonnet', reasoning_effort: 'high' }, 'claude:opus', 'high'), 'queue');
-  assert.equal(pendingPromptActionMode({ status: 'running', agent_model: 'claude:sonnet', reasoning_effort: 'high' }, 'claude:sonnet', 'low'), 'queue');
+  assert.equal(pendingPromptActionMode({ status: 'running', agent_model: 'claude:sonnet', reasoning_effort: 'high' }, 'claude:sonnet', 'low'), 'steer');
   assert.equal(pendingPromptActionMode({ status: "running" }, "codex-model"), "queue");
 });
 
 
-test("steering fails closed for unknown engines and never ignores a queued effort change", () => {
-  assert.equal(pendingPromptActionMode({ status: "running", agent_model: "codex-model", reasoning_effort: "high" }, "codex-model", "low"), "queue");
-  assert.equal(canRunPendingPromptImmediately("steer", "codex-model"), false);
-  assert.equal(canRunPendingPromptImmediately("steer", "codex-model", "antigravity:gemini"), false);
-  assert.equal(canRunPendingPromptImmediately("steer", "codex-model", "codex-model", "high", "low"), false);
-  assert.equal(canRunPendingPromptImmediately("steer", "codex-model", "codex-model", "high", "high"), true);
+test("steering fails closed for unknown engines and lets explicit guidance inherit the destination effort", () => {
+  assert.equal(pendingPromptActionMode({ status: "running", agent_model: "codex-model", reasoning_effort: "high" }, "codex-model", "low"), "steer");
+  assert.equal(pendingPromptActionMode({ status: "queued" }, "codex-model"), "queue");
+  assert.equal(pendingPromptActionMode({ status: "queued", agent_model: "antigravity:gemini" }, "codex-model"), "queue");
+  const target = { status: "queued", agent_model: "codex-model", reasoning_effort: "high" };
+  assert.equal(pendingPromptActionMode(target, "codex-model", "low"), "steer");
+  assert.equal(pendingPromptActionMode(target, "codex-model", "high"), "steer");
+});
+
+test("explicit guidance leaves both the active depth and next selection intact", () => {
+  const running = {status:"running",agent_model:"fixture-model",reasoning_effort:"persistent"};
+  const next = {model:"fixture-model",effort:"high"};
+  assert.equal(pendingPromptActionMode(running, next.model, next.effort), "steer");
+  assert.equal(running.reasoning_effort, "persistent");
+  assert.equal(next.effort, "high");
+  assert.equal(pendingPromptActionMode(running, "gpt-another", "persistent"), "queue");
 });

@@ -1,1 +1,1 @@
-export const WORKER_VERSION = "1.22.9";
+export const WORKER_VERSION = "1.22.12";

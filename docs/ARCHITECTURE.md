@@ -85,3 +85,11 @@ The queue also tracks durable complete-task ownership, independent of individual
 Conversation lists now page IDs before hydration. Ordered attachment grouping is shared across history readers; voice history is projected once. Status subscribers share one read snapshot, recurring task workspaces load lazily, and dispatch caches owner counts within a single decision. These change read paths while preserving ownership and persisted history.
 
 Conversation creation now uses account/project/request-scoped receipts; draft recordings bind to the acknowledged conversation without changing the original browser draft scope. Final choices persist on their matching reply. Verification waits retain workflow ownership while releasing finite admission only after execution exit. Optional cold-storage proof/queue tables do not activate the 24-hour policy. See [release and migration checks](UPGRADE_20261213.md).
+
+## Selection, receipts and release (2026-12-18)
+
+Model/reasoning selection uses a per-scope queue with generation-aware reads and serial writes; late catalogue responses cannot replace newer local input. Remote reconciliation uses message lookup indexes. Each conversation retains its task across follow-ups and execution generations while voice reservations maintain click order and delivery receipts. Auxiliary title arguments are shared with the standalone Worker; an empty explicit model disables naming. Optional committed storage publication binds the portable metadata chain to exact object receipts before scoped reclamation. See [upgrade](UPGRADE_20261218.md).
+
+## Recovery boundaries
+
+Tab-local drafts use account and conversation scope. Revision conflicts keep local edits for explicit resolution. Upload leases protect active transfers during bounded storage maintenance. A remote result can remain in delivery after execution ends. The server grants individual file transfers, checks each receipt and exposes retry or stop separately from job execution. See [Worker recovery](../remote-worker/README.md) and [storage](STORAGE_LIFECYCLE.md#destination).

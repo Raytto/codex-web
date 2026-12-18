@@ -777,3 +777,9 @@ Apply the [upgrade checklist](docs/UPGRADE_20261020.md) after saving an operator
 First bring up the default `runtime` image and verify password login, persistence and isolation. Then optionally connect Gemini on the selected node following [MULTI_ENGINE](docs/MULTI_ENGINE.md). Keep its credentials local and configure naming only when desired. Apply [current migrations](docs/UPGRADE_20261025.md) on your own state; do not import another instance's data.
 
 Current upgrade and verification checklist: [voice, execution ownership and build update](docs/UPGRADE_20261114.md).
+
+## 本轮安装与升级检查
+
+升级前检查私有 `.env`。旧的 `OPENAI_TRANSCRIPTION_PROXY=direct` 已停用，请删除这一行或改为 `codex`，否则配置校验会拒绝启动。不用语音时，保持密钥和模型为空即可。使用 OpenAI 转写时，填写自己的 HTTP(S) 代理地址，或在 `codex` 模式下同时配置 `CODEX_PRIMARY_HTTP_PROXY` 和 `CODEX_BACKUP_HTTP_PROXY`（HTTP 地址带显式非默认端口）。Live 可另设 `CODEX_WEB_LIVE_PROXY_URL`，留空时也需要主备代理。后台词库复核需要执行环境的主备代理。这些路径均不自动改为直连。
+
+默认保留本地文件，免云盘配置且读取快。若要减少历史附件占用，按[宿主冷存储指南](docs/STORAGE_LIFECYCLE.md#destination)用 `deploy/configure-storage.py` 选择自己的云盘和专用目录。取回文件需要网络和密钥，先演练恢复，不自动开启清理。升级保留已有配置及密钥，按[迁移检查](docs/UPGRADE_20261218.md)验证。

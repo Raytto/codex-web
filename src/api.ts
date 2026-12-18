@@ -1,8 +1,12 @@
+import type {DraftReceipt} from "./draft-submit";
+import type { PendingVoiceEdit } from "./conversation/voice-draft-store";
 import type { ClaudeAccount, ClaudeAccountsState, ClaudeLogin as ClaudeAccountLogin } from '../server/claude-account-types';
 export type { ClaudeAccount, ClaudeAccountsState, ClaudeLogin as ClaudeAccountLogin } from '../server/claude-account-types';
 import { instance } from "./instance";
 import type { RecurringInput, RecurringTask, RecurringRun, Recurrence, RecurrencePreview } from "./recurring-types";
 import type { TranscriptionProvider } from "../server/transcription-config";
+import type { VoiceRetryProgress } from "../server/transcription-retry";
+export type { TranscriptionProvider, VoiceRetryProgress };
 import type { FeatureSelection } from "./feature-selection";
 export const BASE_PATH = instance.basePath;
 
@@ -27,6 +31,7 @@ export type DeploymentStatus = {
 export type Session = { authenticated: boolean; accountId?: string; username?: string; displayName?: string; csrfToken?: string; chatFontSize?: number; features?: FeatureSelection; projectMode?: boolean; dotEligible?: boolean; maintenance?: boolean; maintenancePhase?: MaintenancePhase };
 export type SystemStatus = {
   instanceId: string;
+  clientRevision?: string;
   maintenance: boolean;
   maintenancePhase: MaintenancePhase;
   message: string | null;
@@ -204,17 +209,44 @@ export type PublicFilePreview = {
   content: string | null;
 };
 export type Message = {
+  agent_model?: string;
+  reasoning_effort?: string;
+  resultDelivery?: {
+    jobId: string; retryAllowed?: boolean; generation: number; received: number; total: number; attempt: number; reason?: string; expiresAt: number;
+    state: "waiting" | "uncertain" | "sending" | "retrying" | "offline" | "paused" | "requested" | "blocked" | "missing" | "verifying" | "cancelled" | "expired";
+  };
   voice_delivery?: "direct" | "steer" | "insert" | null;
   voice_playback?: "confirmed" | "unconfirmed";
   id: string; role: "user" | "assistant" | "system"; content: string; quote_excerpt: string | null; is_scheduled?: number; attachment_references: string[]; created_at: string; files: WorkFile[];
 };
+export type VoiceProgress = {
+  retry?: VoiceRetryProgress | null;
+  provider?: TranscriptionProvider | null;
+  state: "processing" | "succeeded" | "failed" | "unknown";
+};
+export type PendingAction = { action: "steer"; targetJobId: string }
+  | { action: "steer"; targetPendingId: string; targetSlotAt: string }
+  | { action: "steer"; targetJobId?: never; targetPendingId?: never; targetSlotAt?: never };
 export type PendingPrompt = {
   steer_state?: "requested" | "sending" | "failed" | null;
   steer_error?: string | null;
   target_job_id?: string | null;
+  target_pending_id?: string | null;
+  target_slot_at?: string | null;
+  steer_expired?: number;
+  steer_continuation?: number;
+  steer_version?: number;
+  voice_editor?: number;
   steer_slot_at?: string | null;
   voiceDelegation?: boolean;
-  voiceSubmission?: { id: string; state: "queued" | "processing" | "failed" | "completed" | "cancelled"; error: string | null; steer_state: "requested" | "sending" | "failed" | null; steer_action: "steer" | "insert" | null; steer_error: string | null; slot_at?: string | null };
+  voiceSubmission?: Pick<VoiceProgress, "retry" | "provider"> & {
+    clipProgress?: { completed: number; total: number };
+    id: string; editable?: number; state: "queued" | "processing" | "failed" | "completed" | "cancelled";
+    error: string | null; canSwitch?: boolean | number; retryVersion?: number;
+    steer_state: "requested" | "sending" | "failed" | null; steer_action: "steer" | "insert" | null;
+    target_job_id?: string | null;
+    steer_error: string | null; slot_at?: string | null;
+  };
   id: string;
   conversation_id: string;
   content: string;
@@ -236,7 +268,7 @@ export type ComposerDraft = {
   created_at: string;
   updated_at: string;
 };
-export type Job = { id: string; status: string; conversation_id: string; agent_model?: string; reasoning_effort?: ReasoningEffort; error?: string | null; updated_at?: string; queuePosition?: number };
+export type Job = { id: string; message_id?: string | null; status: string; conversation_id: string; agent_model?: string; reasoning_effort?: ReasoningEffort; error?: string | null; updated_at?: string; queuePosition?: number };
 export type WakePlan = {
   id: string;
   conversation_id: string;
@@ -380,6 +412,7 @@ export type VoiceLexiconManagement = {
   suppressedCount: number;
   pending: number;
   submitted_pending: number;
+  suspended_reviews: number;
   processing: number;
   processed: number;
   failed_attempts: number;
@@ -412,6 +445,7 @@ export type JobEvent = {
   status?: string;
   queuePosition?: number;
   jobsAhead?: number;
+  inputAccepted?: boolean;
   starting?: boolean;
   message?: string;
   agents?: SubagentEventState[];
@@ -434,6 +468,8 @@ export type ConversationDetail = {
   editingPrompt: PendingPrompt | null;
   composerDraft: ComposerDraft | null;
   workflow?: {waitDetails?:{id:string;title:string;phase:string;reason:string;updatedAt:string;external:boolean;continuation:{owner_label:string;conversation_url:string;state:string;attempts:number;updated_at:string;detail:string}|null}|null;waitingFor?:string|null; id:string; state:string; phase:string; reason:string; seq:number; title:string; recovery?:{validation?:{checkpoint:string;ready:number;condition_state:string}|null;phase:"waiting_validation"|"terminal"|"executing"|"exit_unverified"|"waiting_capacity"|"pending_acceptance"|"waiting_continuation"|"ready_to_resume"}} | null;
+  voiceDelivery?: Record<string,string>;
+  voiceWait?: string | null;
   workflowCapacity?: number;
   wakePlan: WakePlan | null;
   wakeEvents: WakeEvent[];
@@ -447,6 +483,8 @@ export type ConversationRestorePending = { restoring: true; state: Conversation[
 export type ConversationActivation = { state: "local" | "metadata" | "restoring" | "error"; restoring: boolean; conversation: Conversation };
 export type ConversationActivity = {
   workflow?: ConversationDetail["workflow"];
+  voiceDelivery?: Record<string,string>;
+  voiceWait?: string | null;
   workflowCapacity?: number;
   conversationStatus: Conversation["status"];
   externalStatus: Conversation["external_status"];
@@ -480,7 +518,8 @@ export function resumableUploadEndpoint(): string { return `${BASE_PATH}/api/upl
 export function resumableUploadHeaders(): Record<string, string> { return csrfToken ? { "X-CSRF-Token": csrfToken } : {}; }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly retryAfterSeconds?: number, readonly changedDraft?: ComposerDraft|null,
+    readonly transcription?: { provider?: TranscriptionProvider; canSwitch?: boolean }) {
     super(message);
     this.name = "ApiError";
   }
@@ -524,9 +563,24 @@ const COMPOSER_REQUEST_TIMEOUT_MS = 45_000;
 const COMPOSER_UPLOAD_TIMEOUT_MS = 600_000;
 
 export type VoiceUploadOptions = {
+  clips?: ReadonlyArray<{id:string; fileName:string; blob:Blob; insertAt:number; providerOverride?:TranscriptionProvider}>;
+  // Only an explicit selection for this recording. Never use the account default here.
+  provider?: TranscriptionProvider;
+  recordingDurationMs?: number;
   onUploadProgress?: (percent: number | null) => void;
   onUploadComplete?: () => void;
 };
+
+function appendVoiceClips(body: FormData, field: "files" | "audio", audio: Blob, fileName: string, upload: VoiceUploadOptions) {
+  if (!upload.clips?.length) {
+    body.append(field, audio, fileName);
+    return;
+  }
+  for (const clip of upload.clips) body.append(field, clip.blob, clip.fileName);
+  body.set("clips", JSON.stringify(upload.clips.map(clip => ({
+    clientRecordingId: clip.id, insertAt: clip.insertAt, provider: clip.providerOverride,
+  }))));
+}
 
 // Byte transfer is distinct from server acceptance and cloud recognition.
 function voiceRequestWithUploadProgress<T>(path: string, body: FormData, options: VoiceUploadOptions): Promise<T> {
@@ -539,13 +593,27 @@ function voiceRequestWithUploadProgress<T>(path: string, body: FormData, options
     xhr.upload.onprogress = (event) => options.onUploadProgress?.(event.lengthComputable && event.total > 0
       ? Math.min(100, Math.max(0, Math.floor(event.loaded / event.total * 100))) : null);
     xhr.upload.onload = () => {
+      // Direct dictation keeps this request open through recognition. The
+      // asynchronous send path only waits for its durable queue receipt.
+      const duration = options.recordingDurationMs;
+      if (path === "/transcriptions" && body.has("requestId")) {
+        // Six calls at the two-minute minimum plus five waits already
+        // exceed the old ten-minute timeout, even for a short dictation.
+        const length = duration && Number.isFinite(duration) ? Math.max(0, duration) : 0;
+        const attempt = Math.max(120_000, Math.ceil(length * 3) + 30_000);
+        xhr.timeout = Math.min(3_600_000, 6 * attempt + 90_000);
+      } else if (path === "/transcriptions" && duration && Number.isFinite(duration)) {
+        xhr.timeout = Math.max(COMPOSER_UPLOAD_TIMEOUT_MS, Math.min(3_600_000, Math.ceil(duration * 3) + 60_000));
+      }
       options.onUploadProgress?.(100);
       options.onUploadComplete?.();
     };
     xhr.onload = () => {
-      let data: { error?: string } = {};
+      let data: { error?: string; code?:string; composerDraft?:ComposerDraft|null; provider?: TranscriptionProvider; canSwitch?: boolean } = {};
       try { data = JSON.parse(xhr.responseText); } catch { /* Report the response status below. */ }
-      if (xhr.status < 200 || xhr.status >= 300) reject(new ApiError(data.error || `请求失败 (${xhr.status})`, xhr.status));
+      if (xhr.status < 200 || xhr.status >= 300) reject(new ApiError(data.error || `请求失败 (${xhr.status})`, xhr.status, undefined,
+        data.code==="DRAFT_CHANGED" ? data.composerDraft : undefined,
+        path === "/transcriptions" ? { provider: data.provider, canSwitch: data.canSwitch } : undefined));
       else resolve(data as T);
     };
     xhr.onerror = () => reject(new Error("语音上传连接中断，录音已保留，请重试。"));
@@ -581,7 +649,13 @@ export async function request<T>(path: string, init: RequestInit = {}, options: 
       if (signal?.aborted) throw reason;
       return {};
     });
-    if (!response.ok && !options.allowStatuses?.includes(response.status)) throw new ApiError(body.error || `请求失败 (${response.status})`, response.status);
+    if (!response.ok && !options.allowStatuses?.includes(response.status)) {
+      const retryAfter = Number(response.headers.get("Retry-After") ?? body.retryAfterSeconds);
+      throw new ApiError(body.error || `请求失败 (${response.status})`, response.status,
+        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined,
+        body.code==="DRAFT_CHANGED" ? body.composerDraft : undefined,
+        path === "/transcriptions" ? { provider: body.provider, canSwitch: body.canSwitch } : undefined);
+    }
     return body as T;
   } catch (reason) {
     if (controller?.signal.aborted && !init.signal?.aborted) {
@@ -620,7 +694,7 @@ export const api = {
   session: (signal?: AbortSignal) => request<Session>("/auth/session", { cache: "no-store", signal }),
   login: (username: string, password: string) => request<Session>("/auth/login", { method: "POST", body: JSON.stringify({ username, password }) }),
   logout: () => request<{ ok: true }>("/auth/logout", { method: "POST" }),
-  systemStatus: () => request<SystemStatus>("/system/status"),
+  systemStatus: () => request<SystemStatus>("/system/status", {}, { timeoutMs: 10000 }),
   setCodexAutoReset: (executorId: string, accountId: string, enabled: boolean) => request<{ enabled: boolean }>(`/codex-accounts/${encodeURIComponent(accountId)}/auto-reset`, { method: "PATCH", body: JSON.stringify({ executorId, enabled }) }),
   codexResetHistory: (executorId: string) => request<{ records: import("../server/codex-reset-auto-use.js").AutoResetRecord[]; enabled: boolean; supported: boolean }>(`/codex-accounts/reset-history?executorId=${encodeURIComponent(executorId)}`),
   consumeCodexResetCredit: (executorId: string, accountId: string, attemptId: string) => request<import("../remote-worker/src/codex-reset-consumer.js").ResetConsumption>(`/codex-accounts/${encodeURIComponent(accountId)}/reset-credit`, { method: "POST", body: JSON.stringify({ executorId, attemptId }) }),
@@ -741,7 +815,9 @@ export const api = {
   createRemoteWorkerBootstrap: () => request<RemoteWorkerBootstrap>("/remote-worker-bootstrap", { method: "POST" }),
   featureSelection: (signal?: AbortSignal) => request<FeatureSelection>("/user-settings/features", { signal, cache: "no-store" }),
   updateFeatureSelection: (selection: FeatureSelection, signal?: AbortSignal) => request<FeatureSelection>("/user-settings/features", { method: "PUT", body: JSON.stringify(selection), signal }),
-  transcriptionProvider: (signal?: AbortSignal) => request<{ provider: TranscriptionProvider }>("/user-settings/transcription-provider", { cache: "no-store", signal }),
+  transcriptionProvider: (signal?: AbortSignal) => request<{ provider: TranscriptionProvider; available?: TranscriptionProvider[] }>("/user-settings/transcription-provider", { cache: "no-store", signal }, { timeoutMs: 10_000 }),
+  transcriptionProgress: (recordingId: string, signal?: AbortSignal) => request<VoiceProgress>(
+    `/transcriptions/${encodeURIComponent(recordingId)}/progress`, { signal }, { timeoutMs: 4_000 }),
   updateTranscriptionProvider: (provider: TranscriptionProvider) => request<{ provider: TranscriptionProvider }>("/user-settings/transcription-provider", { method: "PUT", body: JSON.stringify({ provider }) }),
   updateChatFontSize: (chatFontSize: number) => request<{ chatFontSize: number }>("/user-settings/chat-font-size", {
     method: "PUT", body: JSON.stringify({ chatFontSize }),
@@ -799,9 +875,9 @@ export const api = {
   triggerWake: (conversationId: string, wakePlanId: string) => request<{ status: string; wakePlan: WakePlan }>(
     `/conversations/${conversationId}/wake-plans/${wakePlanId}/trigger`, { method: "POST" },
   ),
-  saveConversationDraft: (id: string, content: string, quoteExcerpt = "", keepalive = false, voiceTranscriptionIds: string[] = []) => request<{ composerDraft: ComposerDraft | null }>(
+  saveConversationDraft: (id: string, content: string, quoteExcerpt = "", keepalive = false, voiceTranscriptionIds: string[] = [], expectedUpdatedAt?: string | null) => request<{ composerDraft: ComposerDraft | null; conflict?: boolean }>(
     `/conversations/${id}/draft`,
-    { method: "PUT", body: JSON.stringify({ content, quoteExcerpt, voiceTranscriptionIds }), keepalive }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
+    { method: "PUT", body: JSON.stringify({ content, quoteExcerpt, voiceTranscriptionIds, expectedUpdatedAt }), keepalive }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS, allowStatuses:[412] },
   ),
   uploadConversationDraftFiles: (id: string, files: File[], signal?: AbortSignal) => {
     const body = new FormData();
@@ -818,37 +894,70 @@ export const api = {
     `/conversations/${id}/draft/files/${fileId}`, { method: "DELETE" },
   ),
   deleteConversationDraft: (id: string) => request<void>(`/conversations/${id}/draft`, { method: "DELETE" }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS }),
-  sendMessage: (id: string, message: string, files: File[], quoteExcerpt = "", useComposerDraft = false, voiceTranscriptionIds: string[] = [], selection?: AgentSelection) => {
+  sendMessage: async (id: string, message: string, files: File[], quoteExcerpt = "", useComposerDraft = false, voiceTranscriptionIds: string[] = [], selection?: AgentSelection, receipt?:DraftReceipt) => {
     const body = new FormData();
+    // Network replays use the same body. A deliberate, identical follow-up
+    // gets a new ID, even when it references the same attachments.
+    body.set("requestId", crypto.randomUUID());
     body.set("message", message);
     body.set("quoteExcerpt", quoteExcerpt);
     if (useComposerDraft) body.set("useComposerDraft", "true");
+    if (useComposerDraft && receipt) body.set("draftReceipt",JSON.stringify(receipt));
     body.set("voiceTranscriptionIds", JSON.stringify(voiceTranscriptionIds));
     if (selection) {
       body.set("model", selection.model);
       body.set("reasoningEffort", selection.reasoningEffort);
     }
     files.forEach((file) => body.append("files", file));
-    return request<PendingMutationResponse>(`/conversations/${id}/messages`, { method: "POST", body }, { timeoutMs: files.length ? COMPOSER_UPLOAD_TIMEOUT_MS : COMPOSER_REQUEST_TIMEOUT_MS });
+    const result = await request<PendingMutationResponse>(`/conversations/${id}/messages`, { method: "POST", body }, { timeoutMs: files.length ? COMPOSER_UPLOAD_TIMEOUT_MS : COMPOSER_REQUEST_TIMEOUT_MS });
+    if (!result?.queued && !result?.needsInstruction && !result?.job?.id && !result?.pendingPrompt?.id)
+      throw new Error("发送回执未确认，请先核对本会话和待发送消息，避免重复发送。");
+    return result;
   },
-  sendVoiceMessage: (id: string, audio: Blob, fileName: string, clientRecordingId: string, message: string, quoteExcerpt: string, voiceTranscriptionIds: string[], upload: VoiceUploadOptions = {}) => {
+  sendPendingVoiceEdit: (id:string, promptId:string, edit:PendingVoiceEdit, audio:Blob, fileName:string,
+    recording:string, message:string, quoteExcerpt:string, upload:VoiceUploadOptions) => {
+    const body=new FormData();
+    appendVoiceClips(body, "files", audio, fileName, upload);
+    if (upload.provider) body.set("provider", upload.provider);
+    edit.files.forEach(file=>body.append("files",file));
+    body.set("clientRecordingId",recording);
+    body.set("message",message);
+    body.set("quoteExcerpt",quoteExcerpt);
+    body.set("expectedUpdatedAt",edit.expectedUpdatedAt);
+    body.set("insertAt",String(edit.insertAt));
+    body.set("removedFileIds",JSON.stringify(edit.removedFileIds));
+    body.set("voiceTranscriptionIds",JSON.stringify(edit.transcriptionIds));
+    return voiceRequestWithUploadProgress<{accepted:boolean; pendingPrompt:PendingPrompt|null}>(
+      "/conversations/"+id+"/pending-prompts/"+promptId+"/voice-edit",body,upload);
+  },
+  sendVoiceMessage: (id: string, audio: Blob, fileName: string, clientRecordingId: string, message: string, quoteExcerpt: string, voiceTranscriptionIds: string[], upload: VoiceUploadOptions = {}, receipt?:DraftReceipt) => {
     const body = new FormData();
-    body.set("audio", audio, fileName); body.set("clientRecordingId", clientRecordingId);
+    if(receipt) body.set("draftReceipt",JSON.stringify(receipt));
+    appendVoiceClips(body, "audio", audio, fileName, upload); body.set("clientRecordingId", clientRecordingId);
+    if (upload.provider) body.set("provider", upload.provider);
     body.set("message", message); body.set("quoteExcerpt", quoteExcerpt);
     body.set("voiceTranscriptionIds", JSON.stringify(voiceTranscriptionIds));
-    if (upload.onUploadProgress || upload.onUploadComplete) return voiceRequestWithUploadProgress<{ accepted: boolean; pendingPrompt: PendingPrompt | null }>(`/conversations/${id}/voice-messages`, body, upload);
-    return request<{ accepted: boolean; pendingPrompt: PendingPrompt | null }>(`/conversations/${id}/voice-messages`, { method: "POST", body }, { timeoutMs: COMPOSER_UPLOAD_TIMEOUT_MS });
+    if (upload.onUploadProgress || upload.onUploadComplete) return voiceRequestWithUploadProgress<{ accepted: boolean; pendingPrompt: PendingPrompt | null; replay?:boolean; composerDraft?:ComposerDraft|null }>(`/conversations/${id}/voice-messages`, body, upload);
+    return request<{ accepted: boolean; pendingPrompt: PendingPrompt | null; replay?:boolean; composerDraft?:ComposerDraft|null }>(`/conversations/${id}/voice-messages`, { method: "POST", body }, { timeoutMs: COMPOSER_UPLOAD_TIMEOUT_MS });
   },
-  retryVoiceMessage: (id: string, pendingId: string) => request<{ accepted: boolean }>(`/conversations/${id}/pending-prompts/${pendingId}/retry-voice`, { method: "POST" }),
+  retryVoiceMessage: (id: string, pendingId: string, submission: Pick<NonNullable<PendingPrompt["voiceSubmission"]>, "id" | "retryVersion">, provider?: TranscriptionProvider) =>
+    request<{ accepted: boolean }>(`/conversations/${id}/pending-prompts/${pendingId}/retry-voice`,
+      { method: "POST", body: JSON.stringify({ submissionId: submission.id, retryVersion: submission.retryVersion, provider }) },
+      { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS }),
   transcribeAudio: (audio: Blob, fileName: string, context: { conversationId?: string; projectId?: string; draftText?: string; attachmentNames?: string[]; purpose?: "composer" | "search"; clientRecordingId?: string } & VoiceUploadOptions = {}) => {
     const body = new FormData();
     body.set("audio", audio, fileName);
     body.set("conversationId", context.conversationId ?? "");
     body.set("projectId", context.projectId ?? "");
-    body.set("draftText", context.draftText ?? "");
+    if (context.provider) body.set("provider", context.provider);
+    body.set("draftText", context.provider ? "" : context.draftText ?? "");
     body.set("purpose", context.purpose ?? "composer");
-    body.set("attachmentNames", JSON.stringify(context.attachmentNames ?? []));
+    body.set("attachmentNames", JSON.stringify(context.provider ? [] : context.attachmentNames ?? []));
     body.set("clientRecordingId", context.clientRecordingId ?? "");
+    // A browser replay carries the original multipart bytes. A user retry
+    // creates a new request for the same recording and therefore a new ID.
+    if (context.clientRecordingId && (context.purpose ?? "composer") === "composer")
+      body.set("requestId", crypto.randomUUID());
     if (context.onUploadProgress || context.onUploadComplete) return voiceRequestWithUploadProgress<{ text: string; transcriptionId: string }>("/transcriptions", body, context);
     return request<{ text: string; transcriptionId: string }>("/transcriptions", { method: "POST", body });
   },
@@ -859,22 +968,23 @@ export const api = {
   editPendingPrompt: (conversationId: string, promptId: string) => request<{ editingPrompt: PendingPrompt }>(
     `/conversations/${conversationId}/pending-prompts/${promptId}/edit`, { method: "POST" }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
   ),
-  restorePendingPrompt: (conversationId: string, promptId: string) => request<{ pendingPrompt: PendingPrompt | null; activeJob: Job | null }>(
-    `/conversations/${conversationId}/pending-prompts/${promptId}/restore`, { method: "POST" }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
+  restorePendingPrompt: (conversationId: string, promptId: string, expectedUpdatedAt?: string) => request<{ pendingPrompt: PendingPrompt | null; activeJob: Job | null }>(
+    `/conversations/${conversationId}/pending-prompts/${promptId}/restore`, { method: "POST", body: JSON.stringify({ expectedUpdatedAt }) }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
   ),
-  updatePendingPrompt: (conversationId: string, promptId: string, message: string, files: File[], removedFileIds: string[], quoteExcerpt = "", voiceTranscriptionIds: string[] = []) => {
+  updatePendingPrompt: (conversationId: string, promptId: string, message: string, files: File[], removedFileIds: string[], quoteExcerpt = "", voiceTranscriptionIds: string[] = [], expectedUpdatedAt?: string) => {
     const body = new FormData();
     body.set("message", message);
     body.set("quoteExcerpt", quoteExcerpt);
     body.set("removedFileIds", JSON.stringify(removedFileIds));
+    if (expectedUpdatedAt) body.set("expectedUpdatedAt",expectedUpdatedAt);
     body.set("voiceTranscriptionIds", JSON.stringify(voiceTranscriptionIds));
     files.forEach((file) => body.append("files", file));
     return request<PendingMutationResponse>(
       `/conversations/${conversationId}/pending-prompts/${promptId}`, { method: "PUT", body }, { timeoutMs: files.length ? COMPOSER_UPLOAD_TIMEOUT_MS : COMPOSER_REQUEST_TIMEOUT_MS },
     );
   },
-  deletePendingPrompt: (conversationId: string, promptId: string) => request<void>(
-    `/conversations/${conversationId}/pending-prompts/${promptId}`, { method: "DELETE" }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
+  deletePendingPrompt: (conversationId: string, promptId: string, expectedUpdatedAt?: string) => request<void>(
+    `/conversations/${conversationId}/pending-prompts/${promptId}`, { method: "DELETE", body: JSON.stringify({ expectedUpdatedAt }) }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
   ),
   choiceSession: (jobId: string) => request<{ token: string; replies: Array<{id:string;content:string}> }>(`/jobs/${jobId}/choice-session`),
   replyFinalChoice: (conversationId: string, jobId: string, messageId: string, question: number, option: string) =>
@@ -882,9 +992,19 @@ export const api = {
       method: "POST", body: JSON.stringify({ jobId, messageId, question, option }),
     }),
   replyChoice: (jobId: string, seq: number, question: number, option: string, token: string) => request<{ message: Message }>(`/jobs/${jobId}/choice`, { method: "POST", body: JSON.stringify({ seq, question, option, token }) }),
-  steerPendingPrompt: (conversationId: string, promptId: string, targetJobId?: string | null) => request<{ ok: true; mode: "steer" | "insert" | "deferred"; pendingPrompt?: PendingPrompt; turnId?: string; job?: Job }>(
-    `/conversations/${conversationId}/pending-prompts/${promptId}/steer`, { method: "POST", keepalive: true, body: JSON.stringify({ targetJobId }) }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
-  ),
+  steerPendingPrompt: async (conversationId: string, promptId: string, intent: PendingAction, expectedSteerVersion: number) => {
+    if (intent?.action !== "steer" || ("targetJobId" in intent && !intent.targetJobId)
+        || ("targetPendingId" in intent && (!intent.targetPendingId || !intent.targetSlotAt || intent.targetPendingId === promptId)))
+      throw new Error("引导目标已变化，请核对原会话后再试。");
+    const receipt = await request<{ ok: true; mode: "steer" | "deferred"; pendingPrompt?: PendingPrompt }>(
+      `/conversations/${conversationId}/pending-prompts/${promptId}/steer`, { method: "POST", keepalive: true,
+        body: JSON.stringify({ ...intent, expectedSteerVersion }) }, { timeoutMs: COMPOSER_REQUEST_TIMEOUT_MS },
+    );
+    if (!receipt?.ok || (receipt.mode !== "steer" && receipt.mode !== "deferred") ||
+        (receipt.pendingPrompt && (receipt.pendingPrompt.id !== promptId || receipt.pendingPrompt.conversation_id !== conversationId)))
+      throw new Error("引导回执未确认，请先核对本会话，避免重复发送。");
+    return receipt;
+  },
   cancelJob: (id: string) => request<{ ok: true }>(`/jobs/${id}/cancel`, { method: "POST" }),
   filePreview: (id: string, signal?: AbortSignal) => request<FilePreviewMetadata>(
     `/files/${encodeURIComponent(id)}/preview`, { signal },

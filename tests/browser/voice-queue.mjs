@@ -19,11 +19,11 @@ process.env.PLAYWRIGHT_BROWSERS_PATH = cache;
 const { chromium } = await import(playwrightRoot + '/index.mjs');
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const gates = [];
+const gateAt = index => gates[index] ??= deferred();
 let attempt = 0;
 TranscriptionService.prototype.transcribe = async () => {
   const current = attempt++;
-  const gate = deferred(); gates.push(gate);
-  await gate.promise;
+  await gateAt(current).promise;
   if (current === 1) throw new Error('Controlled recognition failure');
   return 'recognized queue fixture ' + current;
 };
@@ -67,7 +67,7 @@ try {
   }, { account: auth.accountId, project: project.id, id: conversation.id });
   await page.reload();
   const composer = () => page.locator('.composer:visible');
-  const queue = () => page.getByRole('region', { name: '待发送任务队列' });
+  const queue = () => page.getByRole('region', { name: '待发送消息队列' });
   const bubble = id => page.locator(`.message.user[data-message-id="${id}"]`);
   const row = id => queue().locator(`[data-pending-prompt-id="${id}"]`);
   const record = async text => {
@@ -79,14 +79,19 @@ try {
     assert.equal(ack.status(), 202);
     return (await ack.json()).pendingPrompt.id;
   };
-  const clickAction = async (id, name) => {
+  const clickAction = async (id, expectedTarget) => {
+    assert.equal(await row(id).getByRole('button', { name: /插入/ }).count(), 0);
     const [ack] = await Promise.all([
       page.waitForResponse(r => r.url().endsWith(id + '/steer')),
-      row(id).getByTitle(name === '引导' ? '立即引导当前任务' : '立即插入并发送这项任务').click(),
+      row(id).getByRole('button', { name: '引导', exact: true }).click(),
     ]);
     assert.equal(ack.status(), 202);
+    const body = ack.request().postDataJSON();
+    assert.deepEqual(body, { action: 'steer', ...expectedTarget, expectedSteerVersion: 0 });
+    assert.equal((await ack.json()).mode, 'deferred');
     await bubble(id).waitFor();
     assert.equal(await row(id).count(), 0);
+    return body;
   };
   const imageNames = ['red-wide.png', 'blue-tall.png'];
   for (const [index, name] of imageNames.entries()) {
@@ -122,13 +127,39 @@ try {
     assert.deepEqual(snapshot.map(card => card.name), imageNames);
     snapshots.push(snapshot);
   }
-  gates[0].resolve(); await instance.waitForBackgroundTasks();
+  // Both follow-ups are guided before any execution exists. A later
+  // recognition may finish before the first one, including across a retry.
+  const db = instance.db;
+  const task = db.workflows.forConversation(conversation.id).id;
+  const anchor = { targetPendingId: first, targetSlotAt: db.getPendingPrompt(first).voiceSubmission.slot_at };
+  assert.ok(anchor.targetSlotAt);
+  const current = () => db.listActiveJobsForConversation(conversation.id);
+  const steerPath = id => '/conversations/' + conversation.id + '/pending-prompts/' + id + '/steer';
+  const supplements = [];
+  for (const width of [360, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const id = await record('guide ' + width);
+    await row(id).getByText('正在转录').waitFor();
+    await page.screenshot({ path: output + '/pending-' + width + '.png' });
+    const request = await clickAction(id, anchor);
+    assert.equal((await api('POST', steerPath(id), request)).mode, 'deferred');
+    assert.equal(db.getPendingPrompt(id).target_pending_id, first);
+    assert.equal(current().length, 0);
+    supplements.push(id);
+  }
+  gateAt(2).resolve(); gateAt(1).resolve();
+  await bubble(supplements[0]).getByRole('button', { name: '重试识别' }).click();
+  await bubble(supplements[0]).getByText('正在转录', { exact: false }).first().waitFor();
+  gateAt(3).resolve();
+  await bubble(supplements[1]).getByText('已转录，等待前序').waitFor();
+  assert.equal(current().length, 0);
+  gateAt(0).resolve(); await instance.waitForBackgroundTasks();
   await firstBubble.getByText('已转录，等待发送').waitFor();
   await paragraph.getByText('recognized queue fixture 0', { exact: true }).waitFor();
   const job = instance.db.materializePendingPrompt(first, crypto.randomUUID(), crypto.randomUUID());
   assert.equal(job.message_id, first);
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await firstBubble.getByText('已发送').waitFor();
+  await firstBubble.getByText('已排队').waitFor();
   assert.equal(await firstBubble.count(), 1);
   assert.ok(await nodes.evaluate(group => group.every(n => n.isConnected)));
   for (const [index, width] of [390, 1440].entries()) {
@@ -137,45 +168,47 @@ try {
   }
   report.checks.push('voice_only_content_with_two_pictures_same_bubble_nodes_links_and_geometry_on_mobile_and_desktop');
   await page.setViewportSize({ width: 390, height: 844 });
-  const insert = await record('insert');
-  await row(insert).getByText('正在转录').waitFor();
-  assert.equal(await bubble(insert).count(), 0);
-  await clickAction(insert, '插入');
-  gates[1].resolve(); await instance.waitForBackgroundTasks();
-  await bubble(insert).getByRole('button', {name:'重试识别'}).click();
-  await bubble(insert).getByText('正在转录').waitFor();
-  gates[2].resolve(); await instance.waitForBackgroundTasks();
-  await bubble(insert).getByText('已发送').waitFor();
-  assert.equal(instance.db.listActiveJobsForConversation(conversation.id).length, 2);
-  report.checks.push('queued_voice_insert_at_click_keeps_position_through_retry');
-  instance.db.updateJob(job.id, 'running');
-  instance.db.updateConversation(conversation.id, { status: 'running' });
+  const deliveries = [];
+  instance.runner.steer = async (jobId, text) => {
+    assert.equal(jobId, job.id);
+    deliveries.push(text);
+    return crypto.randomUUID();
+  };
+  const queued = await record('queued guide');
+  await clickAction(queued, {targetJobId: job.id});
+  gateAt(4).resolve(); await instance.waitForBackgroundTasks();
+  assert.equal(current().length, 1);
+  assert.equal(deliveries.length, 0);
   await page.reload();
+  await bubble(queued).getByText(/等待引导|等待前序/).waitFor();
+  db.updateJob(job.id, 'running');
+  db.updateConversation(conversation.id, { status: 'running' });
+  await page.reload();
+  await firstBubble.getByText('已派发，等待线程确认').waitFor();
+  for (const id of [...supplements, queued]) await bubble(id).getByText('已引导').waitFor();
+  assert.deepEqual(deliveries.map(s => s.split('\n')[0]), ['guide 360','guide 1440','queued guide']);
+  assert.equal(db.workflows.assertJob(job.id).id, task);
+  assert.equal(current().length, 1);
+  report.checks.push('pending_and_queued_guides_bound_to_first_recording_after_retry_replay_and_reload');
   const ids = {};
   for (const key of ['C','A','B']) {
     ids[key] = await record('voice ' + key);
     await row(ids[key]).getByText('正在转录').waitFor();
   }
-  const deliveries = [];
-  instance.runner.steer = async (jobId, text) => {
-    assert.equal(jobId, job.id);
-    deliveries.push(text);
-    return 'fixture-turn';
-  };
-  for (const key of ['A','B','C']) await clickAction(ids[key], '引导');
-  gates[5].resolve(); gates[3].resolve();
+  for (const key of ['A','B','C']) await clickAction(ids[key], {targetJobId: job.id});
+  gateAt(7).resolve(); gateAt(5).resolve();
   for (const key of ['B','C']) {
     await bubble(ids[key]).getByText('已转录，等待前序').waitFor();
     assert.match(await bubble(ids[key]).innerText(), /recognized queue fixture/);
   }
-  assert.deepEqual(deliveries, []);
+  assert.equal(deliveries.length, 3);
   const order = () => page.locator('.message.user').evaluateAll(items => items.map(el => el.dataset.messageId));
   assert.deepEqual((await order()).slice(-3), [ids.A,ids.B,ids.C]);
   const other = (await api('POST', '/conversations', { projectId: project.id, reuseEmpty: false })).conversation;
   await page.goto(origin + '/?conversation=' + other.id);
   await composer().waitFor(); assert.equal(await bubble(ids.A).count(), 0);
-  gates[4].resolve(); await instance.waitForBackgroundTasks();
-  assert.deepEqual(deliveries.map(text => text.split('\n')[0]), ['voice A','voice B','voice C']);
+  gateAt(6).resolve(); await instance.waitForBackgroundTasks();
+  assert.deepEqual(deliveries.slice(3).map(text => text.split('\n')[0]), ['voice A','voice B','voice C']);
   await page.goto(origin + '/?conversation=' + conversation.id);
   await page.reload();
   for (const id of Object.values(ids)) {
@@ -189,20 +222,112 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   }
   report.checks.push('click_order_ABC_upload_CAB_completion_BCA_navigation_exactly_once_14_viewports');
-  const ended = await record('ended');
-  await clickAction(ended, '引导');
-  instance.db.finishJob(job.id, conversation.id, 'completed');
-  gates[6].resolve(); await instance.waitForBackgroundTasks();
-  await bubble(ended).getByText(/原任务已结束/).waitFor();
-  assert.equal(deliveries.length, 3);
-  assert.equal(instance.db.listMessages(conversation.id).length, 5);
-  report.checks.push('ended_target_keeps_text_and_recovery_without_misdirected_delivery');
+  const sendText = async (cid, text) => {
+    await composer().locator('textarea').fill(text);
+    const response = page.waitForResponse(r => r.url().endsWith('/conversations/' + cid + '/messages') && r.request().method() === 'POST');
+    await composer().getByRole('button', { name: '发送', exact: true }).click();
+    const ack = await response;
+    assert.equal(ack.status(), 202);
+    const raw = ack.request().postDataBuffer();
+    assert.ok(raw.toString().includes('name="requestId"'));
+    const replay = await context.request.post(ack.url(), {headers: {Origin:origin,'X-CSRF-Token':session.csrfToken,
+      'Content-Type':ack.request().headers()['content-type']},data:raw});
+    assert.equal((await replay.json()).replay,true);
+    return ack.json();
+  };
+  // A historical operation without a destination is rejected. An explicit
+  // re-selection keeps the text and its file under the same running owner.
+  await composer().locator('input[type=file]').setInputFiles({
+    name:'follow-up.txt',mimeType:'text/plain',buffer:Buffer.from('attachment')
+  });
+  await composer().getByRole('button', { name: '移除附件 follow-up.txt' }).waitFor();
+  const { pendingPrompt: note } = await sendText(conversation.id,'typed supplement');
+  assert.equal(note.files.length, 1);
+  const stale = await context.request.post(origin + '/api' + steerPath(note.id), {
+    data: {targetJobId:null}, headers: {Origin:origin,'X-CSRF-Token':session.csrfToken}
+  });
+  assert.equal(stale.status(),409);
+  assert.equal(current().length,1);
+  await page.reload();
+  const retry = row(note.id).getByRole('button',{name:'重新引导',exact:true});
+  await retry.waitFor();
+  assert.doesNotMatch(await row(note.id).innerText(), /插入/);
+  const [retried] = await Promise.all([page.waitForResponse(r => r.url().endsWith(note.id + '/steer')), retry.click()]);
+  assert.equal(retried.status(),202);
+  assert.deepEqual(retried.request().postDataJSON(), {action:'steer',targetJobId:job.id,expectedSteerVersion:1});
+  await bubble(note.id).getByText('已引导').waitFor();
+  assert.equal(db.getFile(note.files[0].id).message_id,note.id);
+  assert.equal(deliveries.length,7);
+  assert.equal(current().length,1);
+  report.checks.push('ambiguous_legacy_request_held_until_explicit_guide_text_attachment_preserved');
+  const evidence = {kind:'artifact',summary:'isolated fixture',functionalVerified:true,cleanupVerified:true,
+    backgroundWorkFinished:true,checks:[{name:'synthetic output',passed:true}]};
+  const close = id => db.workflows.requestClose(id,db.workflows.assertJob(id).revision,evidence);
+  const finish = id => { db.finishJob(id,conversation.id,'completed'); db.workflows.settled(id); };
+  close(job.id);
+  const ended = await record('during close');
+  await clickAction(ended, {targetJobId: job.id});
+  assert.equal(db.workflows.assertJob(job.id).state, 'active');
+  assert.throws(() => close(job.id), /待发|转写|引导/);
+  finish(job.id);
+  gateAt(8).resolve(); await instance.waitForBackgroundTasks();
+  await bubble(ended).getByText('已保留，等待本任务继续').waitFor();
+  assert.equal(deliveries.length, 7);
+  const resumed = db.materializePendingPrompt(ended, crypto.randomUUID(), crypto.randomUUID());
+  assert.equal(db.workflows.forEntity('job', resumed.id).id, task);
+  await page.reload();
+  await bubble(ended).getByText('已保留，等待本任务继续').waitFor();
+  assert.equal(await bubble(ended).count(), 1);
+  db.updateJob(resumed.id, 'running');
+  close(resumed.id);
+  finish(resumed.id);
+  assert.equal(db.workflows.get(task).state, 'completed');
+  await page.reload();
+  const { job: follow } = await sendText(conversation.id, 'follow-up');
+  assert.equal(db.workflows.forEntity('job', follow.id).id, task);
+  assert.equal(current().length, 1);
+  assert.equal(db.listMessages(conversation.id).filter(m => m.content === 'follow-up').length, 1);
+  // A stale phone asking to insert a recording must leave one reviewable
+  // message. Its explicit retry is a guide to this task, including on reload.
+  await page.setViewportSize({ width: 360, height: 720 });
+  const legacy = await record('old phone');
+  const declined = await context.request.post(origin + '/api' + steerPath(legacy), {
+    data: {action:'insert',targetJobId:null}, headers: {Origin:origin,'X-CSRF-Token':session.csrfToken}
+  });
+  assert.equal(declined.status(), 409);
+  gateAt(9).resolve(); await instance.waitForBackgroundTasks();
+  await page.reload();
+  const oldBubble = bubble(legacy);
+  const recover = oldBubble.getByRole('button',{name:'重新引导',exact:true});
+  await recover.waitFor();
+  assert.doesNotMatch(await oldBubble.innerText(), /插入/);
+  assert.equal(await oldBubble.getByRole('button',{name:'删除',exact:true}).count(), 1);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await page.screenshot({ path: output + '/legacy-review-360.png' });
+  const [guideAck] = await Promise.all([page.waitForResponse(r => r.url().endsWith(legacy + '/steer')), recover.click()]);
+  assert.equal(guideAck.status(), 202);
+  assert.deepEqual(guideAck.request().postDataJSON(), {action:'steer',targetJobId:follow.id,expectedSteerVersion:1});
+  assert.equal(current().length, 1);
+  const resumedDeliveries = [];
+  instance.runner.steer = async (jobId, text) => { resumedDeliveries.push([jobId,text]); return crypto.randomUUID(); };
+  db.updateJob(follow.id, 'running');
+  await oldBubble.getByText('已引导').waitFor();
+  assert.equal(resumedDeliveries.length, 1);
+  assert.equal(resumedDeliveries[0][0], follow.id);
+  assert.match(resumedDeliveries[0][1], /old phone\nrecognized queue fixture 9/);
+  assert.equal(await oldBubble.count(), 1);
+  report.checks.push('legacy_voice_held_until_explicit_review_then_guided_once_in_same_task_on_mobile');
+  await page.goto(origin + '/?conversation=' + other.id);
+  const { job: separate } = await sendText(other.id,'new task');
+  assert.notEqual(db.workflows.forEntity('job', separate.id).id, task);
+  assert.equal(db.listPendingPrompts(conversation.id).length, 0);
+  report.checks.push('closing_and_followup_reuse_same_task_replay_dedup_new_conversation_has_other_task');
   assert.deepEqual(report.pageErrors, []); report.ok = true;
 } catch (e) {
   report.error = String(e.stack); process.exitCode = 1;
   await page?.screenshot({ path: output + '/failure.png' }).catch(() => {});
 } finally {
-  clearTimeout(deadline); executionGate.resolve(); for (const gate of gates) gate.resolve();
+  clearTimeout(deadline); executionGate.resolve(); for (const gate of gates) gate?.resolve();
   await browser?.close(); instance.beginShutdown(); await instance.waitForBackgroundTasks();
   instance.remoteWorkers.close(); server.closeAllConnections(); await new Promise(r => server.close(r)); instance.db.close();
   fs.rmSync(root, { recursive: true, force: true });

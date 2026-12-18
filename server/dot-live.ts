@@ -1,3 +1,4 @@
+import {LivePacing,liveModel} from "./live-pacing.js";
 import { VoicePlaybackEvidence } from './voice-playback.js';
 import { formatConversationVoiceContext, VOICE_CONTEXT_DATA_PREFIX } from './voice-startup-context.js';
 import { VoiceMediaFence } from './voice-media-fence.js';
@@ -10,22 +11,21 @@ import { voiceIdentifierSpeechReference } from './voice-identifier-speech.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { getEncoding } from 'js-tiktoken';
+import { contextTokens as contextEncoding } from './context-tokens.js';
 import type { Server, Agent } from 'node:http';
 import WebSocket, { WebSocketServer } from 'ws';
-import proxyAgent from 'https-proxy-agent';
-
+import { probeOpenAIConnect } from './codex-egress.js';
+import { selectVoiceEgress, voiceProxyUrl, voiceProxyAgent, VoiceProxyError } from './voice-egress.js';
 import { DotError, DotStore } from './dot-store.js';
 import type { AppConfig } from './config.js';
 import type { SessionRow } from './db.js';
 export function liveConfigured(env = process.env): boolean {
     try {
         const url = new URL(env.CODEX_WEB_LIVE_ENDPOINT || '');
-        return env.CODEX_WEB_LIVE_ENABLED === 'true' && Boolean(env.CODEX_WEB_LIVE_MODEL?.trim()) && url.protocol === 'wss:' && !url.username && !url.password && Boolean(env.CODEX_WEB_LIVE_API_KEY_FILE && path.isAbsolute(env.CODEX_WEB_LIVE_API_KEY_FILE) && fs.statSync(env.CODEX_WEB_LIVE_API_KEY_FILE).isFile());
+        return env.CODEX_WEB_LIVE_ENABLED === 'true' && Boolean(env.CODEX_WEB_LIVE_MODEL?.trim()) && url.protocol === 'wss:' && !url.username && !url.password && !url.search && !url.hash && Boolean(env.CODEX_WEB_LIVE_API_KEY_FILE && path.isAbsolute(env.CODEX_WEB_LIVE_API_KEY_FILE) && fs.statSync(env.CODEX_WEB_LIVE_API_KEY_FILE).isFile());
     } catch { return false; }
 }
 const uuid = () => crypto.randomUUID();
-const contextEncoding = getEncoding('o200k_base');
 function liveContext(content:string) {
     // Live append events accept at most 500 tokens. Character counts are not
     // token bounds for multilingual results; leave room below the documented cap.
@@ -68,11 +68,12 @@ export class DotLiveGateway {
         if(protocolVersion!==VOICE_PROTOCOL_VERSION)throw new DotError(409,VOICE_REFRESH_MESSAGE);
         if(dialogueId!==undefined&&(typeof dialogueId!=='string'||!/^[-0-9a-f]{36}$/i.test(dialogueId)))throw new DotError(400,'通话标识无效，请重新开始通话。');
         const active=this.calls.get(session.user_id);
-        if(active&&!active.closing&&!takeover)throw new DotError(409,'另一端正在通话。请明确接管后重试。');
+        const dialogue=crypto.createHash('sha256').update(session.user_id+':'+scope.cid+':'+(dialogueId??uuid())).digest('hex');
+        if(active&&!active.closing&&!takeover&&!active.sameDialogue(session,scope.cid,dialogue))throw new DotError(409,'另一端正在通话。请明确接管后重试。');
         if(!liveConfigured())throw new DotError(503,'语音服务未配置。');
         for(const [k,v] of this.tickets)if(v.expires<Date.now())this.tickets.delete(k);
         const token=crypto.randomBytes(24).toString('base64url');
-        this.tickets.set(token,{session,expires:Date.now()+30000,takeover,conversationId:scope.cid,dialogueId:crypto.createHash('sha256').update(session.user_id+':'+scope.cid+':'+(dialogueId??uuid())).digest('hex')});
+        this.tickets.set(token,{session,expires:Date.now()+30000,takeover,conversationId:scope.cid,dialogueId:dialogue});
         return {ticket:token,path:`${this.config.basePath}/api/dot/live`,expiresIn:30,conversationId:scope.cid,protocolVersion:VOICE_PROTOCOL_VERSION};
     }
     attach(server: Server) { server.on('upgrade', (req, socket, head) => { if (req.url?.split('?')[0] !== `${this.config.basePath}/api/dot/live`)
@@ -82,7 +83,7 @@ export class DotLiveGateway {
     catch { } if (!ticket || ticket.expires < Date.now() || !origin || !this.store.db.getSession(ticket.session.token_hash)) {
         socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         return;
-    } try{this.scope(ticket.session,ticket.conversationId);}catch{socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');return;} const old = this.calls.get(ticket.session.user_id); if (old && !old.closing && !ticket.takeover) {
+    } try{this.scope(ticket.session,ticket.conversationId);}catch{socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');return;} const old = this.calls.get(ticket.session.user_id); if (old && !old.closing && !ticket.takeover && !old.sameDialogue(ticket.session,ticket.conversationId,ticket.dialogueId)) {
         socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');
         return;
     } this.wss.handleUpgrade(req, socket, head, ws => { const call = new DotCall(this, ticket.session, ws, ticket.conversationId, ticket.dialogueId); this.allCalls.add(call); this.calls.set(ticket.session.user_id, call); void (async () => { if (old)
@@ -99,7 +100,7 @@ export class DotCall {
     private playbackEvidence=new VoicePlaybackEvidence();
     private playbackDigest="";
     private attachPlayback?: (sessionId:string)=>void;
-    private agent?: ReturnType<typeof proxyAgent>;
+    private agent?: ReturnType<typeof voiceProxyAgent>;
     private callId = '';
     private started = false;
     private ended = false;
@@ -149,7 +150,12 @@ export class DotCall {
     private readonly queuedDelegations=new Set<string>();
     private readonly delegationTimers = new Set<NodeJS.Timeout>();
     private heartbeat?: NodeJS.Timeout;
-    private pingAt = 0;
+    private readonly pacing = new LivePacing();
+    private readonly model = liveModel(process.env.CODEX_WEB_LIVE_MODEL);
+    sameDialogue(session:SessionRow, cid:string, dialogueId:string) {
+        return this.session.user_id===session.user_id && this.session.token_hash===session.token_hash
+            && this.scope.cid===cid && dialogueId===this.dialogueId;
+    }
     private lastCaptureSeq = -1;
     private textTimer?: NodeJS.Timeout;
     private poll?: NodeJS.Timeout;
@@ -190,7 +196,9 @@ export class DotCall {
             this.send({ type: 'status', state: this.rotating ? 'reconnecting' : 'connecting', recoveryId:this.recoveryId });
             const signal = AbortSignal.timeout(25000);
             if (!liveConfigured()) throw new DotError(503, '语音服务未完整配置。');
-            const egress = { proxyUrl: process.env.CODEX_WEB_LIVE_PROXY_URL || null, kind: process.env.CODEX_WEB_LIVE_PROXY_URL ? 'configured-proxy' : 'direct' };
+            const explicit = process.env.CODEX_WEB_LIVE_PROXY_URL;
+            const egress = explicit ? { proxyUrl: voiceProxyUrl(explicit), kind: 'configured-proxy' } : await selectVoiceEgress(signal);
+            if (egress.kind === 'backup') await probeOpenAIConnect(egress.proxyUrl, 10000, signal);
             if (this.ended)
                 return;
             const key = fs.readFileSync(process.env.CODEX_WEB_LIVE_API_KEY_FILE || '', 'utf8').trim();
@@ -210,9 +218,10 @@ export class DotCall {
             this.delegation = null;
             this.delegationGenerations.clear();
             this.finalized = false;
-            this.agent = egress.proxyUrl ? proxyAgent(egress.proxyUrl) : undefined;
+            const agent = voiceProxyAgent(egress.proxyUrl);
+            this.agent = agent;
             this.scope.startCall(this.callId,egress.kind,checkpoint.id);
-            const ws = new WebSocket(process.env.CODEX_WEB_LIVE_ENDPOINT!, { agent: this.agent as unknown as Agent, headers: { Authorization: `Bearer ${key}` }, handshakeTimeout: 20000, followRedirects: false });
+            const ws = new WebSocket(process.env.CODEX_WEB_LIVE_ENDPOINT!, { agent: agent as unknown as Agent, headers: { Authorization: `Bearer ${key}` }, handshakeTimeout: 20000, followRedirects: false });
             this.upstream = ws;
             this.playbackEvidence=new VoicePlaybackEvidence();this.playbackDigest="";
             let sidebandAttempts=0;
@@ -220,7 +229,7 @@ export class DotCall {
                 if(this.ended||this.retiring||physical!==this.upstreamGeneration)return;
                 sidebandAttempts++;
                 if(!/^[-a-zA-Z0-9_]+$/.test(sessionId))return;
-                const side=new WebSocket(`wss://api.openai.com/v1/live/sessions/${sessionId}/attach`,{agent:this.agent as unknown as Agent,headers:{Authorization:`Bearer ${key}`},handshakeTimeout:10000});
+                const side=new WebSocket(`${process.env.CODEX_WEB_LIVE_ENDPOINT!.replace(/\/$/, '')}/${sessionId}/attach`,{agent:agent as unknown as Agent,headers:{Authorization:`Bearer ${key}`},handshakeTimeout:10000,followRedirects:false});
                 this.sideband=side;
                 side.on('message',raw=>{if(physical!==this.upstreamGeneration||this.ended)return;try{const e=JSON.parse(raw.toString());if(e.type==='session.output_audio.delta'){this.playbackEvidence.reflected(Buffer.from(String(e.delta??''),'base64'),e.start_ms,e.end_ms);this.scheduleFlush();}}catch{/* Missing evidence stays unconfirmed. */}});
                 side.on('error',()=>this.diagnostic('playback_evidence_unavailable'));
@@ -230,25 +239,32 @@ export class DotCall {
             ws.on('open', () => { if (this.ended || physical!==this.upstreamGeneration || this.retiring) {
                 ws.terminate();
                 return;
-            } this.up({ type: 'session.start', session: { model: process.env.CODEX_WEB_LIVE_MODEL!, instructions: (this.scope.dot?INSTRUCTIONS:CONVERSATION_VOICE_INSTRUCTIONS)+"\n"+RECOVERY_INSTRUCTIONS, input: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: startupContext }] }], audio: { format: { type: 'audio/pcm', rate: 24000 }, output: { voice: process.env.CODEX_WEB_LIVE_VOICE || 'marin' } }, delegation: { type: 'client' }, store: false } }); });
+            } this.up({ type: 'session.start', session: { model: this.model, instructions: (this.scope.dot?INSTRUCTIONS:CONVERSATION_VOICE_INSTRUCTIONS)+"\n"+RECOVERY_INSTRUCTIONS, input: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: startupContext }] }], audio: { format: { type: 'audio/pcm', rate: 24000 }, output: { voice: process.env.CODEX_WEB_LIVE_VOICE || 'marin' } }, delegation: { type: 'client' }, store: false } }); });
             ws.on('message', raw => { try {
                 if (physical!==this.upstreamGeneration || ws!==this.upstream) return;
+                this.pacing.received(Date.now());
                 this.event(JSON.parse(raw.toString()),physical);
             }
             catch {
                 this.send({ type: 'error', message: 'Live 事件处理失败；已保留任务与检查点。' });
                 void this.close('event_error');
             } });
-            ws.on('pong', () => { if(physical===this.upstreamGeneration)this.pingAt=0; });
+            ws.on('pong', () => { if(physical===this.upstreamGeneration)this.pacing.received(Date.now(),true); });
             clearInterval(this.heartbeat);
             this.heartbeat=setInterval(()=>{
                 if(this.ended||this.retiring||physical!==this.upstreamGeneration||!this.started)return;
-                if(this.pingAt && Date.now()-this.pingAt>15000){this.requireRecovery('upstream_unresponsive');return;}
-                if(!this.pingAt&&ws.readyState===WebSocket.OPEN){this.pingAt=Date.now();ws.ping();}
+                if(ws.readyState!==WebSocket.OPEN)return;
+                const action=this.pacing.heartbeat(Date.now());
+                if(action==='recover')this.requireRecovery('upstream_unresponsive');
+                else if(action==='probe')ws.ping();
             },500);
             ws.on('unexpected-response', (_req, res) => { res.resume(); this.send({ type: 'error', message: `Live 服务拒绝连接（HTTP ${res.statusCode}）。` }); ws.terminate(); });
-            ws.on('error', () => { if(physical!==this.upstreamGeneration || this.retiring)return; this.send({ type: 'error', message: 'Live 连接失败；已保留任务和检查点。' }); void this.close('transport_error'); });
-            ws.on('close', () => { if (physical===this.upstreamGeneration && !this.retiring && !this.rotating && !this.ended) {
+            ws.on('error', () => { if(physical!==this.upstreamGeneration || this.retiring)return; if(this.started){this.requireRecovery('upstream_disconnected');return;} this.send({ type: 'error', message: 'Live 连接失败；已保留任务和检查点。' }); void this.close('transport_error'); });
+            ws.on('close', code => {
+                if (physical!==this.upstreamGeneration || this.retiring || this.ended) return;
+                this.diagnostic('upstream_close',{reason:String(code)});
+                if (this.started) this.requireRecovery('upstream_disconnected');
+                else {
                 this.send({ type: 'status', state: 'failed' });
                 void this.close('upstream_disconnected');
             } });
@@ -262,7 +278,9 @@ export class DotCall {
                 } }, 2000);
         }
         catch (e) {
-            this.send({ type: 'error', message: e instanceof DotError ? e.message : 'Live 代理不可用或服务未配置，已停止连接。' });
+            const message = e instanceof VoiceProxyError ? '主备代理未配置或配置无效，已停止连接。'
+                : e instanceof DotError ? e.message : 'Live 代理不可用或服务未配置，已停止连接。';
+            this.send({ type: 'error', message });
             await this.close('connection_failed');
         } finally {this.starting=false;}
     }
@@ -277,7 +295,7 @@ export class DotCall {
             this.callerFloor=new VoiceCallerFloor();
             this.bargeIn=new VoiceBargeIn();this.bargeCandidateSeen=false;this.awaitingBargeInput=false;this.bargeReplyEpoch=-1;
             this.bargeStartedAt=0;this.bargeInputText='';this.assistantTail='';this.bargeResumeAnchor='';this.bargeMode='unclear';
-            this.suppressed = false; this.localBlocked=false;this.waitForSpeech=false;this.fence=undefined;this.inputHeld=false; this.recoveryPending=false; this.resumeRequested=false; this.pingAt=0;
+            this.suppressed = false; this.localBlocked=false;this.waitForSpeech=false;this.fence=undefined;this.inputHeld=false; this.recoveryPending=false; this.resumeRequested=false; this.pacing.reset(Date.now());
             this.rotating = false;
             this.store.sql.prepare(`UPDATE ${this.scope.callTable} SET state='active' WHERE id=?`).run(this.callId);
             this.diagnostic('protocol_bound',{protocolVersion:VOICE_PROTOCOL_VERSION});
@@ -302,7 +320,7 @@ export class DotCall {
         }
         else if (e.type === 'session.input_transcript.delta') {
             if(!this.scope.fragment('user',{...e,presentationVersion:1,dialogueId:this.dialogueId,outputEpoch:this.recoveryId,inputEpoch:this.inputEpoch},this.callId,this.birth))return;
-            this.transcripts.add('user',e,this.callId,this.birth);
+            this.transcripts.add('user',{...e,dialogue_id:this.dialogueId,output_epoch:this.inputEpoch,full_duplex:true},this.callId,this.birth);
             this.lastInput = Date.now();this.latestInputAt=Date.now();
             if(this.bargeCandidateSeen||this.awaitingBargeInput)this.bargeInputText=(this.bargeInputText+String(e.delta??'')).slice(-600);
             if(this.bargeIn.observe(String(e.delta??''))){
@@ -322,7 +340,7 @@ export class DotCall {
             if(!this.scope.fragment('assistant',{...e,withheld:this.suppressed||this.retiring,presentationVersion:1,dialogueId:this.dialogueId,outputEpoch:this.recoveryId},this.callId,this.birth))return;
             this.latestOutputAt=Date.now();
             if(!this.suppressed)this.assistantTail=(this.assistantTail+String(e.delta??'')).slice(-500);
-            this.transcripts.add('assistant',e,this.callId,this.birth,this.suppressed||this.retiring);
+            this.transcripts.add('assistant',{...e,dialogue_id:this.dialogueId,output_epoch:this.recoveryId},this.callId,this.birth,this.suppressed||this.retiring);
             if(!this.suppressed)this.send({ type: 'transcript', callId:this.callId, role: 'assistant', delta: e.delta });
             this.scheduleFlush();
         }
@@ -347,13 +365,18 @@ export class DotCall {
             this.send({ type: 'usage', usage: e.usage, finalized: true });
             this.upstream?.close();
         }
-        else if (e.type === 'error') {
+        else if (e.type === 'error' || e.type === 'session.error') {
             const code = String(e.error?.code ?? 'live_error').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 100);
             if (code === 'context_injection_incomplete' && (this.rotating || this.ended)) {
                 this.scope.event('live_context_pending', this.callId, JSON.stringify({ code, checkpointId: this.checkpointId }));
                 return;
             }
             this.diagnostic('upstream_error',{reason:code});
+            if(this.started && code==='input_audio_rate_limit_exceeded'){
+                this.send({type:'error',message:'网络拥堵，正在恢复通话。请核对最后一句，未识别的内容需要重说。'});
+                this.requireRecovery('upstream_unresponsive');
+                return;
+            }
             this.send({ type: 'error', message: code === 'credit_balance_exhausted' ? 'OpenAI API 余额不足。' : `Live 服务错误：${code}`, code });
             void this.close('upstream_error');
         }
@@ -398,8 +421,9 @@ export class DotCall {
         let timer=setTimeout(attempt,1300);this.delegationTimers.add(timer);
     }
     private diagnostic(phase:string, values:Record<string,unknown>={}) {
-        if(this.diagnosticCount++>=120&&!['upstream_error','call_close'].includes(phase))return;
+        if(this.diagnosticCount++>=120&&!['upstream_error','call_close','upstream_close','protocol_bound','physical_recovery'].includes(phase))return;
         const safe:Record<string,unknown>={phase,callId:this.callId,recoveryId:this.recoveryId,at:Date.now()};
+        if(phase==='protocol_bound')safe.model=this.model;
         for(const key of ['reason','rttMs','queuedMs','contextState','visibility','source','protocolVersion','inputFrames','maxInputFrames','trimmedSilenceFrames','audioAtMs','elapsedMs','inputEpoch']) {
             const v=values[key];if(typeof v==='number'&&Number.isFinite(v))safe[key]=Math.round(v);
             else if(typeof v==='string')safe[key]=v.replace(/[^a-zA-Z0-9_-]/g,'').slice(0,64);
@@ -464,6 +488,7 @@ export class DotCall {
     }
     private drainInput() {
         if(this.inputHeld||!this.started||this.retiring||!this.inputFrames.length||(this.upstream?.bufferedAmount??0)>64000)return;
+        if(!this.pacing.claim(Date.now(),Buffer.byteLength(this.inputFrames[0].audio,'base64')))return;
         const frame=this.inputFrames.shift()!;
         this.up({type:'session.input_audio.append',audio:frame.audio});this.lastForwardedSeq=frame.seq;
         // The last captured frame, not a later 200ms poll, completes this gate.
@@ -594,7 +619,7 @@ export class DotCall {
             for(let i=0;i<bytes.length;i+=2){const n=bytes.readInt16LE(i)/32768;power+=n*n;peak=Math.max(peak,Math.abs(n));}
             if(bytes.length>0&&peak<.02&&Math.sqrt(power/(bytes.length/2))<.004){this.trimmedSilenceFrames++;return;}
         }
-        if (this.inputHeld||this.inputFrames.length||(this.upstream?.bufferedAmount ?? 0)>64000) {
+        if (this.inputHeld||this.inputFrames.length||(this.upstream?.bufferedAmount ?? 0)>64000||!this.pacing.claim(Date.now(),bytes.length)) {
             this.inputFrames.push({audio:m.audio,seq:m.captureSeq});
             this.maxInputFrames=Math.max(this.maxInputFrames,this.inputFrames.length);
             if(this.inputFrames.length>200){this.send({type:'error',message:'上游持续无法接收语音，通话已停止，请完整重复未确认的要求。',code:'input_overflow'});void this.close('input_overflow');}
@@ -647,7 +672,7 @@ export class DotCall {
         void this.rotate(); }
     private stopUpstream() {
         if(this.stopping)return this.stopping;
-        this.retiring=true;this.started=false;this.inputHeld=false;this.inputFrames=[];this.fence=undefined;clearInterval(this.heartbeat);this.pingAt=0;
+        this.retiring=true;this.started=false;this.inputHeld=false;this.inputFrames=[];this.fence=undefined;clearInterval(this.heartbeat);
         this.stopping=(async()=>{
             clearTimeout(this.sidebandRetry);this.sideband?.close();this.sideband=undefined;
             clearTimeout(this.startupTimer);clearTimeout(this.textTimer);this.textTimer=undefined;this.flush();

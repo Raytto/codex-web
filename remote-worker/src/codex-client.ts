@@ -16,7 +16,7 @@ import { runDirectoryEnvironment, type RunDirectories } from "./run-directories.
 
 type JsonObject = Record<string, unknown>;
 type Pending = { resolve(value: unknown): void; reject(error: Error): void };
-type Callbacks = { signal: AbortSignal; onThreadStarted(threadId: string): void; onProgress(payload: unknown): void; onContextUsage(usage: ContextUsage): void; onQuotaUsage(usage: CodexQuotaUsage): void; onChangedFile(filePath: string): void };
+type Callbacks = { signal: AbortSignal; onThreadStarted(threadId: string): void; onProgress(payload: unknown): void; onContextUsage(usage: ContextUsage): void; onQuotaUsage(usage: CodexQuotaUsage): void; onChangedFile?(filePath: string): void };
 export type ThreadHeader = { id: string; updatedAt: number };
 export const PROJECT_SYNC_SOURCE_KINDS = ["cli", "vscode", "exec"] as const;
 export const CODEX_QUOTA_REFRESH_INTERVAL_MS = 30_000;
@@ -205,13 +205,12 @@ export class CodexExecution {
   private notification(method: string, params: JsonObject): void {
     if (method === "account/rateLimits/updated") { void this.refreshQuotaUsage(); return; }
     const belongsToRootThread = codexNotificationBelongsToThread(this.threadId, params);
-    // Descendant agents run on separate app-server threads. Their state must not
-    // replace the owning turn, but their file edits still belong to this job and
-    // must remain eligible for Remote Worker artifact upload.
+    // Legacy observers can consume changes from root and child threads.
+    // Managed delivery is independent of these progress notifications.
+    if (this.callbacks.onChangedFile && (method === "item/started" || method === "item/completed")) {
+      for (const changed of changedFilePaths(params)) this.callbacks.onChangedFile(changed);
+    }
     if (!belongsToRootThread) {
-      if (method === "item/started" || method === "item/completed") {
-        for (const changed of changedFilePaths(params)) this.callbacks.onChangedFile(changed);
-      }
       this.handleSubagentNotification(method, params);
       return;
     }
@@ -222,7 +221,6 @@ export class CodexExecution {
       const item = params.item as JsonObject | undefined; if (!item) return;
       this.registerSubagent(item);
       if (item.type === "agentMessage" && method === "item/completed" && typeof item.text === "string") this.finalResponse = item.text;
-      for (const changed of changedFilePaths(params)) this.callbacks.onChangedFile(changed);
       if (this.options.optionalCapabilities.workTextTools && method === "item/completed" && item.type === "mcpToolCall" && /lg[-_]text/i.test(String(item.server ?? ""))) {
         const state = classifyTextToolFailure({ status: item.status, result: item.result, error: item.error });
         if (state) this.callbacks.onProgress({ kind: "status", label: TEXT_TOOL_LABELS[state], textToolState: state });

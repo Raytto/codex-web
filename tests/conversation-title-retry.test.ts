@@ -166,7 +166,7 @@ test("Antigravity titles use the same Codex naming, retry and manual-title prote
   assert.match(String(calls[1][2]), /整理季度销售表格/);
   const audit = app.db.getLatestConversationTitleAudit(app.id)!;
   assert.equal(calls[1][4], "codex");
-  assert.equal(audit.model, "gpt-5.6-luna");
+  assert.equal(audit.model, "");
   assert.equal(audit.prompt_version, "codex-title-v1");
   assert.equal(JSON.parse(audit.context_json).conversationEngineId, "antigravity");
   assert.equal(audit.reasoning_effort, "low");

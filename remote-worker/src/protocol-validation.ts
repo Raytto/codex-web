@@ -23,6 +23,24 @@ export function parseServerMessage(value: string): Validation<ServerMessage> {
 export function isPersistableWorkerMessage(value: unknown): value is WorkerMessage {
   if (!record(value) || !shortString(value.type, 80) || value.type === "hello" || !isBoundedJson(value)) return false;
   switch (value.type) {
+    case "result_offer": {
+      const progress = value.progress;
+      if (!uuid(value.jobId) || !uuid(value.deliveryId) || !record(progress)
+        || !integer(progress.generation, 0, 1_000_000) || !integer(progress.attempt, 0, 6)
+        || !["ready", "retrying", "paused", "blocked", "missing"].includes(String(progress.state))
+        || !integer(progress.retryAt, 0, Number.MAX_SAFE_INTEGER)) return false;
+      if (progress.diagnostic !== undefined) {
+        const d = progress.diagnostic;
+        if (!record(d) || !["snapshot", "connect", "upload", "response", "download"].includes(String(d.stage))
+          || !shortString(d.code, 80, 1) || !/^[A-Z0-9_]+$/.test(d.code)
+          || !integer(d.bytes, 0, REMOTE_TRANSFER_MAX_FILE_BYTES) || !integer(d.elapsedMs, 0, Number.MAX_SAFE_INTEGER)
+          || !shortString(d.requestId, 80, 8) || !/^[a-zA-Z0-9_-]+$/.test(d.requestId)) return false;
+      }
+      const m = value.manifest;
+      return m === undefined || (record(m) && Array.isArray(m.omittedArtifacts) && workerEvent({ ...m, type: "completed" })
+        && recordArray(m.files, 256, f => shortString(f.name, 500, 1) && shortString(f.mimeType, 200, 1)
+          && integer(f.size, 0, REMOTE_TRANSFER_MAX_FILE_BYTES) && typeof f.sha256 === "string" && /^[a-f0-9]{64}$/.test(f.sha256)));
+    }
     case "heartbeat": return stringArray(value.activeJobs, 64, 200) && (value.retainedJobs === undefined || stringArray(value.retainedJobs, 64, 200));
     case "quota_usage": return quota(value.usage) && optionalUuid(value.accountId);
     case "thread_activity": return uuid(value.projectId) && thread(value.thread);
@@ -71,7 +89,12 @@ function isServerMessage(value: unknown): value is ServerMessage {
   switch (value.type) {
     case "node_transfer": return isTransferSpec(value.spec);
     case "credential_replace": return uuid(value.workerId) && uuid(value.credentialId) && secret(value.token);
-    case "authenticated": return uuid(value.workerId) && integer(value.heartbeatIntervalMs, 5_000, 60_000) && (value.migrationOnly === undefined || typeof value.migrationOnly === "boolean");
+    case "result_release":
+    case "result_request": return uuid(value.jobId) && uuid(value.deliveryId);
+    case "result_grant": return uuid(value.jobId) && uuid(value.deliveryId) && secret(value.token)
+      && integer(value.generation, 0, 1_000_000) && Array.isArray(value.confirmed) && value.confirmed.length <= 256
+      && value.confirmed.every(slot => integer(slot, 0, 255));
+    case "authenticated": return (value.resultDelivery === undefined || value.resultDelivery === 1) && uuid(value.workerId) && integer(value.heartbeatIntervalMs, 5_000, 60_000) && (value.migrationOnly === undefined || typeof value.migrationOnly === "boolean");
     case "thread_rollout_size": return uuid(value.requestId) && threadUuid(value.threadId);
     case "project_watch": return recordArray(value.projects, 200, (item) => exactKeys(item, ["id", "rootPath"]) && uuid(item.id) && shortString(item.rootPath, 4_096, 1));
     case "request_failed": return optionalUuid(value.requestId) && shortString(value.message, 2_000, 1);
@@ -129,8 +152,8 @@ function isServerMessage(value: unknown): value is ServerMessage {
 }
 
 function runRequest(value: unknown): value is RunRequest {
-  if (!record(value) || !exactKeys(value, ["jobId", "conversationId", "projectRoot", "codexThreadId", "agentSessionId", "agentAccountId", "prompt", "attachments", "transferToken", "selection", "optionalCapabilities", "accountSkills", "automation", "turnContext"])
-    || !uuid(value.jobId) || !uuid(value.conversationId) || !shortString(value.projectRoot, 4_096, 1)
+  if (!record(value) || !exactKeys(value, ["jobId", "resultDeliveryId", "conversationId", "projectRoot", "codexThreadId", "agentSessionId", "agentAccountId", "prompt", "attachments", "transferToken", "selection", "optionalCapabilities", "accountSkills", "automation", "turnContext"])
+    || !uuid(value.jobId) || !optionalUuid(value.resultDeliveryId) || !uuid(value.conversationId) || !shortString(value.projectRoot, 4_096, 1)
     || !(value.codexThreadId === null || shortString(value.codexThreadId, 200, 1)) || !shortString(value.prompt, 100_000, 1)
     || !(value.agentSessionId === undefined || value.agentSessionId === null || shortString(value.agentSessionId, 200, 1))
     || !optionalString(value.agentAccountId, 200)
@@ -286,7 +309,10 @@ const SERVER_MESSAGE_KEYS: Record<string, readonly string[]> = {
   node_transfer: ["type", "spec"],
   credential_replace: ["type", "workerId", "credentialId", "token"],
   run_release: ["type", "jobId"],
-  authenticated: ["type", "workerId", "heartbeatIntervalMs", "migrationOnly"],
+  result_grant: ["type", "jobId", "deliveryId", "token", "generation", "confirmed"],
+  result_release: ["type", "jobId", "deliveryId"],
+  result_request: ["type", "jobId", "deliveryId"],
+  authenticated: ["type", "workerId", "heartbeatIntervalMs", "migrationOnly", "resultDelivery"],
   project_watch: ["type", "projects"],
   request_failed: ["type", "requestId", "message"],
   thread_rollout_size: ["type", "requestId", "threadId"],

@@ -30,6 +30,26 @@ test("PARA order migration preserves existing board identities and survives reop
   reopened.close();
 });
 
+test("remote snapshot lookups stay indexed on an upgraded database", (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "remote-lookup-upgrade-"));
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const old = new AppDatabase(root, undefined, false);
+  old.sqlite.exec(`DROP INDEX jobs_message_idx; DROP INDEX files_message_idx;
+    DROP INDEX remote_thread_items_message_idx; DELETE FROM schema_migrations WHERE version=2026121401;`);
+  old.close();
+  const db = new AppDatabase(root, undefined, false);
+  try {
+    const plan = (sql: string) => db.sqlite.prepare("EXPLAIN QUERY PLAN " + sql).all().map(r => r.detail).join("\n");
+    const join = plan(`SELECT DISTINCT item.turn_id FROM remote_thread_items item
+      JOIN jobs job ON job.message_id=item.message_id
+      WHERE item.executor_id='e' AND item.thread_id='t' AND item.conversation_id='c'`);
+    assert.match(join, /SEARCH job USING (?:COVERING )?INDEX jobs_message_idx/);
+    for (const table of ["jobs", "files", "remote_thread_items"]) {
+      assert.match(plan(`SELECT 1 FROM ${table} WHERE message_id='m'`), /SEARCH .*message_idx/);
+    }
+  } finally { db.close(); }
+});
+
 test("new cross-layer schema changes are versioned and idempotent", (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-web-schema-migrations-"));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -118,6 +138,17 @@ test("new cross-layer schema changes are versioned and idempotent", (context) =>
     { version: 2026121002, name: "conversation-creation-receipts" },
     { version: 2026121003, name: "storage-final-verification-queue" },
     { version: 2026121101, name: "workflow-validation-waits" },
+    { version: 2026121401, name: "remote-message-lookup-indexes" },
+    { version: 2026121801, name: "storage-persistent-file-work" },
+    { version: 2026121802, name: "foreground-upload-capacity" },
+    { version: 2026121803, name: "storage-incremental-inventory" },
+    { version: 2026121804, name: "remote-result-deliveries" },
+    { version: 2026121805, name: "pending-voice-edits" },
+    { version: 2026121806, name: "voice-transcription-token-usage" },
+    { version: 2026121901, name: "voice-submission-retries" },
+    { version: 2026121902, name: "pending-steer-targets" },
+    { version: 2026121903, name: "conversation-workflow-ownership" },
+    { version: 2026121904, name: "reply-execution-selection" },
   ]);
   assert.deepEqual((first.sqlite.prepare("PRAGMA table_info(personal_memory_runs)").all() as Array<{name:string}>).filter(column => ["provider", "reasoning_effort", "runtime_verified"].includes(column.name)).map(column => column.name), ["provider", "reasoning_effort", "runtime_verified"]);
   const chunkEpoch=first.sqlite.prepare("SELECT updated_at FROM storage_scan_state WHERE name='file-chunk-policy-v2'").get()!.updated_at;

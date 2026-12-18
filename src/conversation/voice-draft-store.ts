@@ -1,9 +1,36 @@
+import type {DraftReceipt} from "../draft-submit";
+import type { TranscriptionProvider } from "../api";
+export type PendingVoiceEdit = {
+  expectedUpdatedAt: string;
+  insertAt: number;
+  files: File[];
+  removedFileIds: string[];
+  transcriptionIds: string[];
+};
+
+export type VoiceClip = {
+  id: string;
+  blob: Blob;
+  durationMs: number;
+  fileName: string;
+  insertAt: number;
+  providerOverride?: TranscriptionProvider;
+  recognized?: {transcriptionId: string; text: string};
+};
+
 export type VoiceDraftRecord = {
+  // A single atomic record owns all clips until the server acknowledges
+  // the entire batch. Old one-clip drafts need no database upgrade.
+  insertAt?: number;
+  following?: VoiceClip[];
+  recognized?: VoiceClip["recognized"];
+  failedClip?: number;
   id: string;
   accountId: string;
   scope: string;
   conversationId: string | null;
   pendingPromptId?: string | null;
+  edit?: PendingVoiceEdit;
   projectId: string | null;
   openingRequestId?: string;
   draftText: string;
@@ -15,6 +42,11 @@ export type VoiceDraftRecord = {
   durationMs: number;
   blob: Blob;
   sendAfterTranscription: boolean;
+  // Distinguish the last response from a choice the user made for this recording.
+  lastProvider?: TranscriptionProvider;
+  providerOverride?: TranscriptionProvider;
+  canSwitch?: boolean;
+  sendReceipt?: DraftReceipt;
   status: "ready" | "retryable";
   retryCount: number;
   lastError: string;
@@ -92,8 +124,9 @@ export async function listVoiceDrafts(accountId: string): Promise<VoiceDraftReco
   } finally { database.close(); }
 }
 
-export async function getVoiceDraft(accountId: string, scope: string, conversationId: string | null, openingRequestId?: string): Promise<VoiceDraftRecord | null> {
+export async function getVoiceDraft(accountId: string, scope: string, conversationId: string | null, openingRequestId?: string, pendingPromptId?: string | null): Promise<VoiceDraftRecord | null> {
   const candidates = (await listVoiceDrafts(accountId)).filter(row => row.scope === scope && row.conversationId === conversationId
+    && (pendingPromptId === undefined || (row.pendingPromptId ?? null) === pendingPromptId)
     && (conversationId !== null || row.openingRequestId === openingRequestId));
   candidates.sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
   return candidates[0] ?? null;

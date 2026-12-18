@@ -21,6 +21,9 @@ function fixture(){
   const store=new StorageChunkStore(c,policy,path.join(root,'scratch'),transport);
   const lifecycle=new StorageFileLifecycle(c,store,path.join(root,'isolation'),(u,r)=>{assert.equal(u,'alice');assert.equal(r,'conversation');return files;},()=>{if(busy)throw new Error('active_process');});
   const source=path.join(files,'sample.bin');fs.writeFileSync(source,crypto.randomBytes(12345),{mode:0o640});
+  // Set the fixture's starting permissions even when the service umask strips group bits.
+  fs.chmodSync(source,0o640);
+  assert.equal(fs.statSync(source).mode&0o777,0o640);
   const item=c.enroll({userId:'alice',scope:'conversation:c',sourceKey:'f',kind:'file',locator:{root:'conversation',path:'sample.bin'},name:'sample.bin',trustedUsedAt:now-100*STORAGE_DAY});
   return {root,c,db,lifecycle,source,item,advance:(ms:number)=>{now+=ms;},busy:(v:boolean)=>{busy=v;},close:()=>{db.close();fs.rmSync(root,{recursive:true,force:true});}};
 }

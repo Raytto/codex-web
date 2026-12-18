@@ -49,6 +49,21 @@ test("a due occurrence is atomic, unique across connections and survives reopeni
   assert.equal(job.agent_model, input.model);
   assert.equal(job.reasoning_effort, input.reasoningEffort);
 });
+test("editing a remote recurring model leaves the active job and next due time intact", t => {
+  const { db, store, project, task } = fixture(t);
+  db.sqlite.prepare("UPDATE projects SET executor_id=? WHERE id=?").run("remote:" + id(), project.id);
+  const cid = store.fire(LEGACY_USER_ID, task.id, start + 60000)!;
+  const job = db.materializePendingPrompt(db.listPendingPrompts(cid)[0].id, id(), id())!;
+  const before = store.get(LEGACY_USER_ID, task.id)!;
+  const saved = store.update(LEGACY_USER_ID, task.id, before.revision,
+    { ...input, model: "synthetic-followup-model", reasoningEffort: "high" }, "active", start + 70000)!;
+  assert.equal(saved.model, "synthetic-followup-model");
+  assert.equal(saved.reasoningEffort, "high");
+  assert.equal(saved.nextRunAt, before.nextRunAt);
+  assert.equal(saved.runCount, before.runCount);
+  assert.equal(db.getJob(job.id)?.agent_model, input.model);
+  assert.throws(() => store.update(LEGACY_USER_ID, task.id, before.revision, input, "active"), RecurringConflict);
+});
 test("stopping or failing a run never cancels future schedules; overlap and downtime cannot pile up", t => {
   const f = fixture(t), user = LEGACY_USER_ID;
   const c1 = f.store.fire(user, f.task.id, start + 60000)!;

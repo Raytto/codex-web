@@ -14,6 +14,22 @@ export function activateStorage24h(catalog:StorageCatalog,instanceId:string,auth
   });
 }
 
+export function activateImmediate(catalog:StorageCatalog,instanceId:string,authorization:string):void {
+  if(!authorization.trim() || authorization.length>512)throw new Error('storage_policy_activation_identity');
+  catalog.transaction(()=>{
+    const row=catalog.db.prepare("SELECT value_json FROM storage_scan_state WHERE name='local-protection-policy'").get();
+    const policy=row && JSON.parse(String(row.value_json));
+    if(!policy || policy.version!==LOCAL_POLICY || policy.instanceId!==instanceId || !instanceId)throw new Error('storage_policy_activation_conflict');
+    if(policy.release==='committed-v1')return;
+    if(policy.release)throw new Error('storage_policy_activation_conflict');
+    const value={...policy,release:'committed-v1',releaseAuthorization:authorization,releaseActivatedAt:catalog.now(),localHoldMs:0,rewarmMs:0};
+    catalog.db.prepare("UPDATE storage_scan_state SET value_json=?,updated_at=? WHERE name='local-protection-policy'").run(JSON.stringify(value),catalog.now());
+    catalog.db.prepare("UPDATE storage_final_queue SET next_attempt_at=0 WHERE state='pending'").run();
+    catalog.db.prepare("UPDATE storage_final_queue SET state='superseded' WHERE kind LIKE 'rewarm-%' AND state='pending'").run();
+    catalog.audit('__shared__',null,null,'immediate_release_activated',0,value);
+  });
+}
+
 /** Old independent observers may continue to record the previous safeAfter.
  * Translate ONLY a proven gap deadline; unknown/manual protections stay put.
  * Keep both the original audit and a policy-specific migration audit. */
@@ -72,7 +88,7 @@ export function migrateObservationWindows(catalog:StorageCatalog,limit=128):{sca
       }
     },'storage_observation_policy_new_gaps');
   }
-  catalog.db.prepare("INSERT INTO storage_scan_state VALUES('local-protection-migration',?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at")
+  if(saved?.value_json!==JSON.stringify(progress))catalog.db.prepare("INSERT INTO storage_scan_state VALUES('local-protection-migration',?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at")
     .run(JSON.stringify(progress),catalog.now());
   return {scanned,changed,pending:!progress.backfillComplete||auditFull};
 }

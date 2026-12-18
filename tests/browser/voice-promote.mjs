@@ -62,7 +62,7 @@ try {
   }, { account: auth.accountId, project: project.id, id: conversation.id });
   await page.reload();
   const composer = () => page.locator('.composer:visible');
-  const queue = () => page.getByRole('region', { name: '待发送任务队列' });
+  const queue = () => page.getByRole('region', { name: '待发送消息队列' });
   const noChatMessage = async () => assert.equal(await page.locator('.message.user').count(), 0, 'queued voice must not appear as a chat message');
   for (const [index, width] of [[0, 1440], [1, 390]]) {
     await page.setViewportSize({ width, height: 900 });
@@ -73,7 +73,8 @@ try {
       const button = [...document.querySelectorAll('.composer .send-button')].find(el => el.getBoundingClientRect().width);
       return button && !button.disabled;
     });
-    assert.equal(await composer().locator('textarea').isDisabled(), true);
+    assert.equal(await composer().locator('textarea').isEditable(), true);
+    assert.equal(await composer().getByRole('button', { name: '录音输入', exact: true }).isEnabled(), true);
     const ack = page.waitForResponse(r => r.url().endsWith('/voice-messages'));
     await composer().getByRole('button', { name: '发送', exact: true }).click();
     assert.equal((await ack).status(), 202);

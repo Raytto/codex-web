@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { getEncoding } from "js-tiktoken";
+import { contextTokens as encoder } from './context-tokens.js';
 
 const PERSONAL_DIRECTORY = "personal";
 const ENABLED_MARKER = "ENABLED";
@@ -13,7 +13,6 @@ const CORE_SECTION_TOKEN_BUDGET = 200;
 const RETRIEVAL_SECTION_TOKEN_BUDGET = 300;
 const TOKENIZER_INPUT_CHARACTERS_PER_TOKEN = 4;
 const MIN_RELEVANCE_SCORE = 3;
-const encoder = getEncoding("o200k_base");
 
 type ContextFileName = typeof CONTEXT_FILES[number];
 type ContextSection = {

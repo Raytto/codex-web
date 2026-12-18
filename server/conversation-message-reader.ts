@@ -1,8 +1,10 @@
 import type { AppDatabase, FileRow, MessagePage, MessageRow } from "./db.js";
 import { isDeliverablePath } from "./paths.js";
 import { voicePresentation } from "./voice-presentation.js";
+import { replySelections } from "./reply-selection.js";
 
-function attachFiles(messages: MessageRow[], files: FileRow[]) {
+function presentMessages(db: AppDatabase, conversationId: string, messages: MessageRow[], files: FileRow[]) {
+  const selections = replySelections(db.sqlite, conversationId, messages.filter(m => m.role === "assistant").map(m => m.id));
   const byMessage = new Map<string, FileRow[]>();
   for (const file of files) {
     if (!file.message_id || (file.kind !== "upload" && !isDeliverablePath(file.relative_path))) continue;
@@ -10,7 +12,10 @@ function attachFiles(messages: MessageRow[], files: FileRow[]) {
     if (group) group.push(file);
     else byMessage.set(file.message_id, [file]);
   }
-  return messages.map(message => ({ ...message, files: byMessage.get(message.id) ?? [] }));
+  return messages.map(message => ({
+    ...message, ...(message.role === "assistant" ? selections.get(message.id) : undefined),
+    files: byMessage.get(message.id) ?? [],
+  }));
 }
 
 function visibleHistory(db: AppDatabase, conversationId: string, voice: ReturnType<typeof voicePresentation>) {
@@ -22,9 +27,9 @@ function visibleHistory(db: AppDatabase, conversationId: string, voice: ReturnTy
 
 export function readConversationMessages(db: AppDatabase, conversationId: string) {
   const messages = visibleHistory(db, conversationId, voicePresentation(db, conversationId));
-  const files = db.sqlite.prepare("SELECT * FROM files WHERE conversation_id=? AND message_id IS NOT NULL ORDER BY created_at,id")
+  const files = db.sqlite.prepare("SELECT * FROM files WHERE conversation_id=? AND message_id IS NOT NULL ORDER BY created_at,rowid")
     .all(conversationId) as FileRow[];
-  return attachFiles(messages, files);
+  return presentMessages(db, conversationId, messages, files);
 }
 
 export function readConversationPage(db: AppDatabase, conversationId: string, beforeId?: string, limit = 30): MessagePage | undefined {
@@ -58,7 +63,7 @@ export function readConversationPage(db: AppDatabase, conversationId: string, be
   if (!messages.length) return { messages: [], hasMore: false, nextCursor: null };
   const ids = messages.map(message => message.id);
   const files = db.sqlite.prepare(`
-    SELECT * FROM files WHERE conversation_id=? AND message_id IN (${ids.map(() => "?").join(",")}) ORDER BY created_at,id
+    SELECT * FROM files WHERE conversation_id=? AND message_id IN (${ids.map(() => "?").join(",")}) ORDER BY created_at,rowid
   `).all(conversationId, ...ids) as FileRow[];
-  return { messages: attachFiles(messages, files), hasMore, nextCursor: hasMore ? messages[0].id : null };
+  return { messages: presentMessages(db, conversationId, messages, files), hasMore, nextCursor: hasMore ? messages[0].id : null };
 }
