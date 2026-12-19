@@ -42,7 +42,7 @@ test("waiting jobs observe a concurrent 429, recheck cancellation and bound inli
 });
 
 test("a rejected legacy PUT is not replayed, and the shared input GET honors an early Retry-After", async t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pp-pacing-"));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pp-pacing-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "result");
   fs.writeFileSync(source, Buffer.alloc(256 * 1024));
