@@ -50,7 +50,8 @@ function workbook(value: number): Buffer {
 }
 
 function sandbox(t: TestContext) {
-  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pp-output-"));
+  // Match the native paths returned by fs.promises.realpath when Windows TEMP uses an 8.3 alias.
+  const stateRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pp-output-")));
   t.after(() => fs.rmSync(stateRoot, { recursive: true, force: true }));
   const jobId = crypto.randomUUID(), deliveryId = crypto.randomUUID();
   const project = path.join(stateRoot, "project");

@@ -14,7 +14,8 @@ import { classifyTransferError, responseError, retryDelayMs, TransferError } fro
 import { isPersistableWorkerMessage, parseServerMessage } from "./protocol-validation.js";
 
 function fixture(t: TestContext, upload?: typeof uploadFile, origin = "https://worker.invalid") {
-  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pp-delivery-"));
+  // Match the native paths returned by fs.promises.realpath when Windows TEMP uses an 8.3 alias.
+  const stateRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pp-delivery-")));
   t.after(() => fs.rmSync(stateRoot, { recursive: true, force: true }));
   const workerId = crypto.randomUUID(), jobId = crypto.randomUUID(), deliveryId = crypto.randomUUID();
   const offers: ResultOffer[] = [], logs: string[] = [];
